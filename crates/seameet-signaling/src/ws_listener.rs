@@ -2,7 +2,10 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use seameet_core::SeaMeetError;
-use tokio::net::TcpListener;
+use std::net::SocketAddr;
+
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinSet;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, warn};
@@ -51,19 +54,29 @@ where
     }
 }
 
+/// How long a client may take to complete the WebSocket handshake.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// WebSocket transport listener backed by `tokio_tungstenite`.
 ///
-/// Accepts TCP connections, performs the WebSocket handshake, and returns
-/// [`IncomingConnection`]s ready for the signaling engine.
+/// Accepts TCP connections and runs each WebSocket handshake in its own
+/// task under [`HANDSHAKE_TIMEOUT`], so a slow or silent client only delays
+/// itself. Returns [`IncomingConnection`]s ready for the signaling engine.
 pub struct WsListener {
     listener: TcpListener,
+    handshakes: JoinSet<Option<IncomingConnection>>,
+    handshake_timeout: Duration,
 }
 
 impl WsListener {
     /// Binds a TCP listener on the given address and returns a new `WsListener`.
     pub async fn bind(addr: &str) -> Result<Self, SeaMeetError> {
         let listener = TcpListener::bind(addr).await?;
-        Ok(Self { listener })
+        Ok(Self {
+            listener,
+            handshakes: JoinSet::new(),
+            handshake_timeout: HANDSHAKE_TIMEOUT,
+        })
     }
 
     /// Returns the local address the listener is bound to.
@@ -72,63 +85,79 @@ impl WsListener {
     }
 }
 
+async fn handshake(
+    stream: TcpStream,
+    addr: SocketAddr,
+    timeout: Duration,
+) -> Option<IncomingConnection> {
+    let ws = match tokio::time::timeout(timeout, tokio_tungstenite::accept_async(stream)).await {
+        Ok(Ok(ws)) => ws,
+        Ok(Err(e)) => {
+            warn!(%addr, "WebSocket handshake failed: {e}");
+            return None;
+        }
+        Err(_) => {
+            warn!(%addr, "WebSocket handshake timed out");
+            return None;
+        }
+    };
+
+    let (ws_sink, ws_stream) = ws.split();
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+
+    // Writer task: pumps from the mpsc channel into the WS sink, and
+    // periodically sends Ping frames so the read-side idle timer does
+    // not expire on live-but-quiet connections.
+    let mut sink = ws_sink;
+    let writer_task = tokio::spawn(async move {
+        let mut ping = tokio::time::interval(PING_INTERVAL);
+        ping.tick().await;
+        loop {
+            tokio::select! {
+                maybe = rx.recv() => match maybe {
+                    Some(text) => {
+                        if sink.send(Message::Text(text)).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                },
+                _ = ping.tick() => {
+                    if sink.send(Message::Ping(Vec::new())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    Some(IncomingConnection {
+        reader: Box::new(WsReader {
+            stream: ws_stream,
+            idle_timeout: IDLE_TIMEOUT,
+        }),
+        writer: tx,
+        writer_handle: Some(writer_task.abort_handle()),
+    })
+}
+
 impl TransportListener for WsListener {
     async fn accept(&mut self) -> Option<IncomingConnection> {
         loop {
-            let (stream, addr) = match self.listener.accept().await {
-                Ok(v) => v,
-                Err(e) => {
-                    warn!("TCP accept error: {e}");
-                    continue;
-                }
-            };
-            debug!(%addr, "new TCP connection");
-
-            let ws = match tokio_tungstenite::accept_async(stream).await {
-                Ok(ws) => ws,
-                Err(e) => {
-                    warn!(%addr, "WebSocket handshake failed: {e}");
-                    continue;
-                }
-            };
-
-            let (ws_sink, ws_stream) = ws.split();
-            let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-
-            // Spawn writer task: pumps from mpsc channel into the WS sink, and
-            // periodically sends Ping frames so the read-side idle timer does
-            // not expire on live-but-quiet connections.
-            let mut sink = ws_sink;
-            let writer_task = tokio::spawn(async move {
-                let mut ping = tokio::time::interval(PING_INTERVAL);
-                ping.tick().await; // discard the immediate first tick
-                loop {
-                    tokio::select! {
-                        maybe = rx.recv() => match maybe {
-                            Some(text) => {
-                                if sink.send(Message::Text(text)).await.is_err() {
-                                    break;
-                                }
-                            }
-                            None => break,
-                        },
-                        _ = ping.tick() => {
-                            if sink.send(Message::Ping(Vec::new())).await.is_err() {
-                                break;
-                            }
-                        }
+            tokio::select! {
+                accepted = self.listener.accept() => match accepted {
+                    Ok((stream, addr)) => {
+                        debug!(%addr, "new TCP connection");
+                        self.handshakes.spawn(handshake(stream, addr, self.handshake_timeout));
+                    }
+                    Err(e) => warn!("TCP accept error: {e}"),
+                },
+                Some(done) = self.handshakes.join_next(), if !self.handshakes.is_empty() => {
+                    if let Ok(Some(conn)) = done {
+                        return Some(conn);
                     }
                 }
-            });
-
-            return Some(IncomingConnection {
-                reader: Box::new(WsReader {
-                    stream: ws_stream,
-                    idle_timeout: IDLE_TIMEOUT,
-                }),
-                writer: tx,
-                writer_handle: Some(writer_task.abort_handle()),
-            });
+            }
         }
     }
 }
@@ -166,5 +195,36 @@ mod tests {
 
         // Keep client end alive so the socket isn't closed prematurely.
         let _ = client_ws;
+    }
+
+    #[tokio::test]
+    async fn silent_client_does_not_block_other_handshakes() {
+        let mut listener = WsListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let _silent = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let client = tokio::spawn(async move {
+            tokio_tungstenite::connect_async(format!("ws://{addr}"))
+                .await
+                .map(|(ws, _)| ws)
+        });
+
+        let conn = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("accept must not wait for the silent client");
+        assert!(conn.is_some());
+        let _ws = client.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn stalled_handshake_times_out() {
+        let mut listener = WsListener::bind("127.0.0.1:0").await.unwrap();
+        listener.handshake_timeout = Duration::from_millis(100);
+        let addr = listener.local_addr().unwrap();
+
+        let _silent = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let result = tokio::time::timeout(Duration::from_millis(500), listener.accept()).await;
+        assert!(result.is_err(), "no connection is produced");
+        assert!(listener.handshakes.is_empty(), "the stalled handshake was dropped");
     }
 }
