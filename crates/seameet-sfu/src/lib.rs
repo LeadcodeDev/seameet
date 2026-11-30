@@ -9,7 +9,7 @@ use std::sync::Arc;
 use dashmap::DashMap;
 use media::*;
 use seameet_core::ParticipantId;
-use seameet_signaling::engine::{broadcast_room_status, SignalingHooks, SignalingState};
+use seameet_signaling::engine::{broadcast_room_status, SignalingHooks, SignalingState, WsSink};
 use seameet_signaling::SdpMessage;
 use str0m::bwe::Bitrate;
 use str0m::change::SdpOffer;
@@ -131,7 +131,7 @@ impl SignalingHooks for SfuServer {
         sdp: &SdpMessage,
         _raw: &str,
         pid: ParticipantId,
-        self_tx: &mpsc::UnboundedSender<String>,
+        self_tx: &WsSink,
         state: &Arc<RwLock<SignalingState>>,
     ) -> bool {
         match sdp {
@@ -709,7 +709,7 @@ impl SfuServer {
 mod tests {
     use super::*;
     use seameet_signaling::engine::{run_connection, SignalingState};
-    use seameet_signaling::transport::{ConnectionReader, IncomingConnection};
+    use seameet_signaling::transport::{ConnectionReader, IncomingConnection, OUTBOUND_QUEUE_CAP};
     use seameet_signaling::SdpMessage;
     use std::future::Future;
     use std::pin::Pin;
@@ -733,8 +733,8 @@ mod tests {
     /// A test peer: send messages via `tx`, receive server responses via `out_rx`.
     struct TestPeer {
         tx: mpsc::UnboundedSender<String>,
-        out_rx: mpsc::UnboundedReceiver<String>,
-        out_tx: mpsc::UnboundedSender<String>,
+        out_rx: mpsc::Receiver<String>,
+        out_tx: WsSink,
     }
 
     impl TestPeer {
@@ -802,7 +802,7 @@ mod tests {
 
         fn connect_peer(&self) -> (TestPeer, tokio::task::JoinHandle<()>) {
             let (in_tx, in_rx) = mpsc::unbounded_channel::<String>();
-            let (out_tx, out_rx) = mpsc::unbounded_channel::<String>();
+            let (out_tx, out_rx) = WsSink::channel(OUTBOUND_QUEUE_CAP);
 
             let out_tx_clone = out_tx.clone();
             let conn = IncomingConnection {
@@ -2775,5 +2775,45 @@ mod tests {
             }
             other => panic!("expected Ready, got {:?}", other),
         }
+    }
+
+    #[tokio::test]
+    async fn test_connection_closed_after_too_many_messages_before_join() {
+        let ctx = TestCtx::new().await;
+        let (peer, handle) = ctx.connect_peer();
+        for _ in 0..9 {
+            peer.send(&SdpMessage::MuteAudio {
+                from: pid(1),
+                room_id: "room1".into(),
+            });
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+            .await
+            .expect("connection must be closed")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_oversized_chat_is_rejected_and_not_stored() {
+        let ctx = TestCtx::new().await;
+        let (mut a, _ha) = ctx.connect_peer();
+        join_and_register(&ctx, &mut a, pid(1), "room1").await;
+        a.drain().await;
+
+        a.send(&SdpMessage::ChatMessage {
+            from: pid(1),
+            room_id: "room1".into(),
+            display_name: None,
+            content: "x".repeat(seameet_signaling::engine::MAX_CHAT_CONTENT_BYTES + 1),
+            timestamp: 0,
+            encrypted: false,
+            key_id: None,
+        });
+        match a.recv_skip_status().await {
+            SdpMessage::Error { code, .. } => assert_eq!(code, 413),
+            other => panic!("expected Error, got {:?}", other),
+        }
+        let st = ctx.state.read().await;
+        assert!(st.room("room1").unwrap().chat_history().is_empty());
     }
 }

@@ -5,16 +5,26 @@ use std::sync::Arc;
 
 use seameet_core::ParticipantId;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::RwLock;
 use tokio::time::Sleep;
 use tracing::{info, warn};
 
 use crate::message::{ParticipantStatus, SdpMessage};
 use crate::transport::IncomingConnection;
+#[cfg(test)]
+use crate::transport::OUTBOUND_QUEUE_CAP;
 use serde::{Deserialize, Serialize};
 
-/// Per-participant outbound channel.
-pub type WsSink = mpsc::UnboundedSender<String>;
+pub use crate::transport::WsSink;
+
+/// How long a connection may stay open without an admitted join.
+const JOIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Messages a connection may send before its join is admitted.
+const MAX_MESSAGES_BEFORE_JOIN: u32 = 8;
+
+/// Maximum size in bytes of a chat message's content.
+pub const MAX_CHAT_CONTENT_BYTES: usize = 8 * 1024;
 
 // ── Domain types ────────────────────────────────────────────────────────
 
@@ -63,7 +73,7 @@ impl Member {
 
     /// Sends a serialized message to this member. Returns `true` on success.
     pub fn send(&self, msg: &str) -> bool {
-        self.sink.send(msg.to_owned()).is_ok()
+        self.sink.send(msg.to_owned())
     }
 
     /// Returns a clone of the underlying sink.
@@ -418,7 +428,7 @@ impl Default for SignalingState {
 /// - [`max_room_members`](SignalingHooks::max_room_members): room capacity
 ///   (default: 25)
 /// - [`max_chat_history`](SignalingHooks::max_chat_history): chat history
-///   retention (default: 1000)
+///   retention (default: 200)
 /// - [`max_room_id_len`](SignalingHooks::max_room_id_len): room ID length
 ///   limit (default: 64)
 /// - [`max_display_name_len`](SignalingHooks::max_display_name_len): display
@@ -433,7 +443,7 @@ pub trait SignalingHooks: Send + Sync + 'static {
         sdp: &SdpMessage,
         raw: &str,
         pid: ParticipantId,
-        self_tx: &mpsc::UnboundedSender<String>,
+        self_tx: &WsSink,
         state: &Arc<RwLock<SignalingState>>,
     ) -> impl Future<Output = bool> + Send;
 
@@ -483,9 +493,9 @@ pub trait SignalingHooks: Send + Sync + 'static {
     }
 
     /// Maximum number of chat messages stored per room for late joiners.
-    /// Default: 1000.
+    /// Default: 200.
     fn max_chat_history(&self) -> usize {
-        1000
+        200
     }
 
     /// Maximum allowed length for room IDs.
@@ -525,7 +535,7 @@ impl SignalingHooks for NoopHooks {
         _sdp: &SdpMessage,
         _raw: &str,
         _pid: ParticipantId,
-        _self_tx: &mpsc::UnboundedSender<String>,
+        _self_tx: &WsSink,
         _state: &Arc<RwLock<SignalingState>>,
     ) -> bool {
         false
@@ -552,7 +562,7 @@ impl SignalingHooks for E2eeNoopHooks {
         _sdp: &SdpMessage,
         _raw: &str,
         _pid: ParticipantId,
-        _self_tx: &mpsc::UnboundedSender<String>,
+        _self_tx: &WsSink,
         _state: &Arc<RwLock<SignalingState>>,
     ) -> bool {
         false
@@ -886,12 +896,12 @@ mod tests {
         let room_id = "capacity-test-room";
 
         // Keep all sink halves alive so prune_stale does not evict members.
-        let mut _live_sinks: Vec<mpsc::UnboundedReceiver<String>> = Vec::new();
+        let mut _live_sinks: Vec<mpsc::Receiver<String>> = Vec::new();
 
         // Fill the room to `cap` members.
         for _ in 0..cap {
             let pid = ParticipantId::random();
-            let (sink_tx, sink_rx) = mpsc::unbounded_channel::<String>();
+            let (sink_tx, sink_rx) = WsSink::channel(OUTBOUND_QUEUE_CAP);
             _live_sinks.push(sink_rx);
             let join_msg = SdpMessage::Join {
                 participant: pid,
@@ -915,7 +925,7 @@ mod tests {
 
         // Attempt to join one more participant.
         let overflow_pid = ParticipantId::random();
-        let (overflow_tx, mut overflow_rx) = mpsc::unbounded_channel::<String>();
+        let (overflow_tx, mut overflow_rx) = WsSink::channel(OUTBOUND_QUEUE_CAP);
         let overflow_join = SdpMessage::Join {
             participant: overflow_pid,
             room_id: room_id.to_owned(),
@@ -981,37 +991,56 @@ pub async fn run_connection<H: SignalingHooks>(
     // arrives. If it fires, the connection is closed with an error.
     let mut e2ee_deadline: Option<Pin<Box<Sleep>>> = None;
 
+    let join_deadline = tokio::time::sleep(JOIN_TIMEOUT);
+    tokio::pin!(join_deadline);
+    let mut messages_before_join: u32 = 0;
+
     loop {
-        let msg = match e2ee_deadline.as_mut() {
-            Some(deadline) => tokio::select! {
-                biased;
-                _ = deadline => {
-                    let pid_str = participant_id
-                        .map(|p| p.to_string())
-                        .unwrap_or_else(|| "<unknown>".to_owned());
-                    warn!(
-                        participant = %pid_str,
-                        "E2EE handshake timed out — disconnecting"
-                    );
-                    let err = SdpMessage::Error {
-                        code: 403,
-                        message: "e2ee_required".into(),
-                    };
-                    if let Ok(json) = serde_json::to_string(&err) {
-                        let _ = tx.send(json);
-                    }
-                    // Yield briefly so the writer task drains the buffered
-                    // error frame to the WS sink before we abort it on the
-                    // disconnect path. Without this the client sees a raw
-                    // socket close instead of a structured 403.
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                    break;
+        let msg = tokio::select! {
+            biased;
+            _ = &mut join_deadline, if participant_id.is_none() => {
+                warn!("no admitted join before the join timeout — disconnecting");
+                break;
+            }
+            _ = tx.closed() => break,
+            _ = async {
+                match e2ee_deadline.as_mut() {
+                    Some(deadline) => deadline.await,
+                    None => std::future::pending().await,
                 }
-                msg = reader.recv() => msg,
-            },
-            None => reader.recv().await,
+            }, if e2ee_deadline.is_some() => {
+                let pid_str = participant_id
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| "<unknown>".to_owned());
+                warn!(
+                    participant = %pid_str,
+                    "E2EE handshake timed out — disconnecting"
+                );
+                let err = SdpMessage::Error {
+                    code: 403,
+                    message: "e2ee_required".into(),
+                };
+                if let Ok(json) = serde_json::to_string(&err) {
+                    let _ = tx.send(json);
+                }
+                // Yield briefly so the writer task drains the buffered
+                // error frame to the WS sink before we abort it on the
+                // disconnect path. Without this the client sees a raw
+                // socket close instead of a structured 403.
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                break;
+            }
+            msg = reader.recv() => msg,
         };
         let Some(msg) = msg else { break };
+
+        if participant_id.is_none() {
+            messages_before_join += 1;
+            if messages_before_join > MAX_MESSAGES_BEFORE_JOIN {
+                warn!("too many messages before join — disconnecting");
+                break;
+            }
+        }
 
         let sdp: SdpMessage = match serde_json::from_str(&msg) {
             Ok(m) => m,
@@ -1146,6 +1175,14 @@ pub async fn run_connection<H: SignalingHooks>(
         if let Err(reason) = check_bound_to_connection(&sdp, pid, &joined_room, &state).await {
             warn!(participant = %pid, kind = sdp.kind(), "dropped: {reason}");
             continue;
+        }
+
+        if let SdpMessage::ChatMessage { content, .. } = &sdp {
+            if content.len() > MAX_CHAT_CONTENT_BYTES {
+                warn!(participant = %pid, "dropped: chat message too long");
+                send_error(&tx, 413, "chat message too long");
+                continue;
+            }
         }
 
         if matches!(&sdp, SdpMessage::Leave { .. }) {

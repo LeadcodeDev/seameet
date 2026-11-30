@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use dashmap::DashMap;
 use seameet_core::ParticipantId;
+use seameet_signaling::engine::WsSink;
 use seameet_signaling::SdpMessage;
 use str0m::change::SdpOffer;
 use str0m::media::{MediaKind, Mid};
@@ -78,7 +79,7 @@ pub struct SourceSlot {
 #[derive(Clone)]
 pub struct SfuPeer {
     pub cmd_tx: mpsc::UnboundedSender<PeerCmd>,
-    pub ws_tx: mpsc::UnboundedSender<String>,
+    pub ws_tx: WsSink,
     /// Monotonic generation set when the media task is spawned.
     /// Used to avoid removing a replacement entry on task exit.
     pub gen: u64,
@@ -178,7 +179,7 @@ pub async fn run_media(
     own_audio_pt: u8,
     own_video_pt: u8,
     initial_mids: Vec<(Mid, MediaKind)>,
-    ws_tx: mpsc::UnboundedSender<String>,
+    ws_tx: WsSink,
     room_id: String,
     my_gen: u64,
 ) {
@@ -807,7 +808,7 @@ async fn drain_outputs(
     rtp_rx_count: &mut u64,
     new_media: &mut Vec<(Mid, MediaKind)>,
     ice_connected: &mut bool,
-    ws_tx: &mpsc::UnboundedSender<String>,
+    ws_tx: &WsSink,
     last_bwe_notify: &mut Instant,
     audio_levels: &mut HashMap<ParticipantId, f32>,
 ) -> Option<Instant> {
