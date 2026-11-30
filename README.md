@@ -319,7 +319,7 @@ Environment variables for the server:
 | -------------------- | ---------------------- | -------------------------------------------------------------------------------------------- |
 | `UDP_PORT`           | `10000`                | UDP port for RTP media                                                                       |
 | `PUBLIC_IP`          | auto-detect            | Public IP for ICE candidates (required behind NAT)                                           |
-| `SEAMEET_AUTH_TOKEN` | unset                  | Shared-secret expected in the `Join` message. **If unset, the server starts in OPEN mode.**  |
+| `SEAMEET_AUTH_TOKEN` | unset                  | Shared secret checked on `POST /rooms/:id/participants` and on the WebSocket `Join`. **If unset and no JWKS is configured, the server starts in OPEN mode.** |
 | `RUST_LOG`           | `meet=info,str0m=warn` | Log filter                                                                                   |
 
 ## Feature flags
