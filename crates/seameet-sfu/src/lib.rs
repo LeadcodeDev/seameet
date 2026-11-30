@@ -135,6 +135,18 @@ impl SignalingHooks for SfuServer {
         state: &Arc<RwLock<SignalingState>>,
     ) -> bool {
         match sdp {
+            SdpMessage::Answer { .. } | SdpMessage::Offer { to: Some(_), .. } => {
+                warn!(participant = %pid, kind = sdp.kind(), "peer-to-peer signaling refused under the SFU");
+                let err = SdpMessage::Error {
+                    code: 400,
+                    message: "peer-to-peer offer/answer is not supported by the SFU".into(),
+                };
+                if let Ok(json) = serde_json::to_string(&err) {
+                    let _ = self_tx.send(json);
+                }
+                true
+            }
+
             SdpMessage::Offer { sdp, .. } => {
                 let sess = self.sessions.read().await;
                 let has_media = sess.get(&pid).map(|s| s.has_media_task).unwrap_or(false);
@@ -1394,6 +1406,111 @@ mod tests {
         drop(sess);
         assert!(!ctx.hooks.rooms.read().await.contains_key("r2"));
         assert!(ctx.state.read().await.room("r2").is_none());
+    }
+
+    async fn join_plain(peer: &mut TestPeer, id: ParticipantId, room_id: &str) {
+        peer.send(&SdpMessage::Join {
+            participant: id,
+            room_id: room_id.into(),
+            display_name: None,
+            token: None,
+        });
+        peer.recv().await;
+    }
+
+    async fn member_state(ctx: &TestCtx, room_id: &str, id: ParticipantId) -> Option<(bool, bool)> {
+        let st = ctx.state.read().await;
+        st.room(room_id)
+            .and_then(|r| r.get(&id))
+            .map(|m| (m.media_state.audio_muted, m.media_state.screen_sharing))
+    }
+
+    #[tokio::test]
+    async fn test_messages_speaking_for_another_participant_are_dropped() {
+        let ctx = TestCtx::new().await;
+        let (mut a, _ha) = ctx.connect_peer();
+        let (mut b, _hb) = ctx.connect_peer();
+        join_plain(&mut a, pid(1), "r").await;
+        join_plain(&mut b, pid(2), "r").await;
+
+        a.send(&SdpMessage::Leave {
+            participant: pid(2),
+            room_id: "r".into(),
+        });
+        a.send(&SdpMessage::MuteAudio {
+            from: pid(2),
+            room_id: "r".into(),
+        });
+        a.send(&SdpMessage::ScreenShareStarted {
+            from: pid(2),
+            room_id: "r".into(),
+            track_id: 1,
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        assert_eq!(member_state(&ctx, "r", pid(2)).await, Some((false, false)));
+    }
+
+    #[tokio::test]
+    async fn test_messages_for_another_room_are_dropped() {
+        let ctx = TestCtx::new().await;
+        let (mut a, _ha) = ctx.connect_peer();
+        let (mut c, _hc) = ctx.connect_peer();
+        join_plain(&mut a, pid(1), "r").await;
+        join_plain(&mut c, pid(3), "other").await;
+        c.drain().await;
+
+        a.send(&SdpMessage::ChatMessage {
+            from: pid(1),
+            room_id: "other".into(),
+            display_name: None,
+            content: "hi".into(),
+            timestamp: 0,
+            encrypted: false,
+            key_id: None,
+        });
+        a.send(&SdpMessage::E2eePublicKey {
+            from: pid(1),
+            room_id: "other".into(),
+            public_key: "k".into(),
+        });
+        a.send(&SdpMessage::E2eeSenderKey {
+            from: pid(1),
+            to: pid(3),
+            room_id: "r".into(),
+            encrypted_key: "k".into(),
+            key_id: 1,
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        assert!(c.drain().await.is_empty());
+        let st = ctx.state.read().await;
+        assert!(st.room("other").unwrap().chat_history().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_client_answer_is_refused_by_sfu() {
+        let ctx = TestCtx::new().await;
+        let (mut a, _ha) = ctx.connect_peer();
+        let (mut b, _hb) = ctx.connect_peer();
+        join_plain(&mut a, pid(1), "r").await;
+        join_plain(&mut b, pid(2), "r").await;
+        b.drain().await;
+
+        a.send(&SdpMessage::Answer {
+            from: pid(1),
+            to: pid(2),
+            room_id: "r".into(),
+            sdp: "v=0".into(),
+        });
+
+        let code = loop {
+            if let SdpMessage::Error { code, .. } = a.recv_skip_status().await {
+                break code;
+            }
+        };
+        assert_eq!(code, 400);
+        assert!(b.drain().await.is_empty());
     }
 
     #[tokio::test]

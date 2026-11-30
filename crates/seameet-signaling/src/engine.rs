@@ -602,6 +602,33 @@ fn send_error(tx: &WsSink, code: u16, message: impl Into<String>) {
     }
 }
 
+/// Checks that a message after `join` speaks for this connection only:
+/// the claimed sender is the connection's participant, the room is the
+/// joined room, and any addressee is a member of that room.
+async fn check_bound_to_connection(
+    sdp: &SdpMessage,
+    pid: ParticipantId,
+    joined_room: &str,
+    state: &Arc<RwLock<SignalingState>>,
+) -> Result<(), &'static str> {
+    if sdp.sender() != Some(pid) {
+        return Err("sender is not the connection's participant");
+    }
+    if sdp.room_id() != Some(joined_room) {
+        return Err("room is not the connection's room");
+    }
+    if let Some(target) = sdp.target() {
+        let st = state.read().await;
+        let in_room = st
+            .room(joined_room)
+            .is_some_and(|room| room.get(&target).is_some());
+        if !in_room {
+            return Err("addressee is not in the connection's room");
+        }
+    }
+    Ok(())
+}
+
 // ── Dispatch ────────────────────────────────────────────────────────────
 
 /// Dispatches a single signaling message through the engine's default logic.
@@ -924,6 +951,7 @@ pub async fn run_connection<H: SignalingHooks>(
     } = conn;
 
     let mut participant_id: Option<ParticipantId> = None;
+    let mut joined_room = String::new();
 
     // Each connection gets a unique generation from a process-wide counter.
     // When the same participant reconnects, the new connection overwrites
@@ -1081,6 +1109,8 @@ pub async fn run_connection<H: SignalingHooks>(
                     break;
                 }
 
+                joined_room = room_id.clone();
+
                 // ── Arm the E2EE handshake deadline ────────────────────
                 if hooks.require_e2ee() {
                     e2ee_deadline =
@@ -1101,6 +1131,11 @@ pub async fn run_connection<H: SignalingHooks>(
             continue;
         }
 
+        if let Err(reason) = check_bound_to_connection(&sdp, pid, &joined_room, &state).await {
+            warn!(participant = %pid, kind = sdp.kind(), "dropped: {reason}");
+            continue;
+        }
+
         // Disarm the E2EE deadline as soon as we hear a public key from
         // this connection — the WS is bound to the participant, so any
         // `e2ee_public_key` arriving here originates from this peer.
@@ -1112,14 +1147,6 @@ pub async fn run_connection<H: SignalingHooks>(
         if !hooks.on_rate_check(pid).await {
             warn!(participant = %pid, kind = sdp.kind(), "rate limited");
             continue;
-        }
-
-        // ── Validate room_id on subsequent messages ────────────────────
-        if let Some(room_id) = sdp.room_id() {
-            let max_room_id = hooks.max_room_id_len();
-            if room_id.len() > max_room_id || room_id.is_empty() {
-                continue;
-            }
         }
 
         // Let hooks intercept the message first.
