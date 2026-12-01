@@ -20,6 +20,7 @@ sfu         = ["tungstenite", "dep:dashmap", "dep:str0m", "dep:bytes"]
 # carry media to remote browsers yet; use `SeaMeetServer` (feature `sfu`).
 room        = ["dep:str0m", "dep:rand", "dep:bytes", "dep:tokio-stream"]
 opus-ffi    = ["room", "dep:audiopus"]
+system-apps = ["sfu"]
 
 [dependencies]
 tokio             = { version = "1", features = ["rt", "net", "sync", "time", "macros"] }

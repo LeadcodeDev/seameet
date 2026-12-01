@@ -579,6 +579,7 @@ pub fn broadcast_room_status(state: &SignalingState, room_id: &str) {
             room_id: room_id.to_owned(),
             participants: room.participants_snapshot(),
             e2ee_required: state.e2ee_required(),
+            apps: Vec::new(),
         };
         if let Ok(json) = serde_json::to_string(&msg) {
             room.broadcast_all(&json);
