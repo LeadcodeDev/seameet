@@ -90,6 +90,8 @@ pub use crate::signaling::{WsSignaling, WsSignalingConfig};
 
 // ── Server ──────────────────────────────────────────────────────────────
 
+#[cfg(feature = "sfu")]
+pub use crate::signaling::engine::RateLimit;
 #[cfg(feature = "system-apps")]
 pub use apps::{
     AttachError, AttachedApp, Fingerprint, FrameDecryptor, FrameError, KeyError, SystemApps,

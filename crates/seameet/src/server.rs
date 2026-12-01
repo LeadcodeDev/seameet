@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::domain::{Admission, ParticipantId, SeaMeetError};
 use crate::sfu::{SfuConfig, SfuServer};
-use crate::signaling::engine::{run_connection, SignalingHooks, SignalingState};
+use crate::signaling::engine::{run_connection, RateLimit, SignalingHooks, SignalingState};
 use crate::signaling::transport::{IncomingConnection, TransportListener};
 use crate::signaling::ws_listener::WsListener;
 use crate::signaling::SdpMessage;
@@ -99,6 +99,7 @@ pub(crate) struct ClosureHooks<H: SignalingHooks> {
     inner: Arc<H>,
     auth_fn: Option<AuthFn>,
     rate_fn: Option<RateCheckFn>,
+    rate_limit: Option<RateLimit>,
     event_tx: broadcast::Sender<ServerEvent>,
     max_room_members: Option<usize>,
     max_chat_history: Option<usize>,
@@ -244,6 +245,10 @@ impl<H: SignalingHooks> SignalingHooks for ClosureHooks<H> {
         self.require_e2ee
     }
 
+    fn rate_limit(&self) -> Option<RateLimit> {
+        self.rate_limit
+    }
+
     fn e2ee_join_timeout(&self) -> std::time::Duration {
         self.e2ee_join_timeout
             .unwrap_or_else(|| self.inner.e2ee_join_timeout())
@@ -261,6 +266,7 @@ pub struct SeaMeetServerBuilder {
     bwe_kbps: Option<u32>,
     auth_fn: Option<AuthFn>,
     rate_fn: Option<RateCheckFn>,
+    rate_limit: Option<RateLimit>,
     allow_unauth_joins: bool,
     max_room_members: Option<usize>,
     max_chat_history: Option<usize>,
@@ -289,6 +295,7 @@ impl SeaMeetServerBuilder {
             bwe_kbps: None,
             auth_fn: None,
             rate_fn: None,
+            rate_limit: Some(RateLimit::default()),
             allow_unauth_joins: false,
             max_room_members: None,
             max_chat_history: None,
@@ -414,6 +421,11 @@ impl SeaMeetServerBuilder {
         self
     }
 
+    pub fn rate_limit(mut self, limit: Option<RateLimit>) -> Self {
+        self.rate_limit = limit;
+        self
+    }
+
     /// Require every participant to announce an E2EE key. When enabled, each
     /// peer must send a well-formed `e2ee_public_key` for its own room within
     /// [`Self::e2ee_join_timeout`] of its `Join`, or it is disconnected with
@@ -523,6 +535,7 @@ impl SeaMeetServerBuilder {
             inner: sfu,
             auth_fn: self.auth_fn,
             rate_fn: self.rate_fn,
+            rate_limit: self.rate_limit,
             event_tx: event_tx.clone(),
             max_room_members: self.max_room_members,
             max_chat_history: self.max_chat_history,
@@ -763,6 +776,35 @@ pub(crate) mod tests {
                 .expect("timed out waiting for ready")
                 .expect("sink closed");
             if let Ok(SdpMessage::Ready { .. }) = serde_json::from_str(&raw) {
+                return;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn builder_rate_limit_applies_to_connections() {
+        let server = SeaMeetServer::builder()
+            .ws_addr("127.0.0.1:0")
+            .udp_port(0)
+            .allow_unauthenticated_joins()
+            .rate_limit(Some(RateLimit::new(2, 1)))
+            .build()
+            .await
+            .unwrap();
+        let handler = server.connection_handler();
+        let (conn, in_tx, mut out_rx) = mock_connection();
+        tokio::spawn(async move { handler.handle(conn).await });
+        join_and_expect_ready(&in_tx, &mut out_rx).await;
+        for _ in 0..5 {
+            in_tx.send("not json".to_owned()).unwrap();
+        }
+        loop {
+            let raw = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+                .await
+                .expect("timeout")
+                .expect("closed");
+            if let Ok(SdpMessage::Error { code, .. }) = serde_json::from_str(&raw) {
+                assert_eq!(code, 429);
                 return;
             }
         }
