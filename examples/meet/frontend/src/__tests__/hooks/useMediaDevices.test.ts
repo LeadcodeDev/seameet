@@ -58,17 +58,42 @@ describe('useMediaDevices', () => {
     expect(result.current.videoEnabled).toBe(true)
   })
 
-  it('toggleVideo disables video track when on', async () => {
+  it('toggleVideo stops and removes the camera track when on (#42)', async () => {
     const { result } = renderHook(() => useMediaDevices({ initialVideoEnabled: true }))
     await flush()
 
     expect(result.current.videoEnabled).toBe(true)
+    const camera = result.current.localStream!.getVideoTracks()[0]
 
     await act(async () => {
       await result.current.toggleVideo()
     })
 
     expect(result.current.videoEnabled).toBe(false)
+    expect(camera.readyState).toBe('ended')
+    expect(result.current.localStream!.getVideoTracks()).toHaveLength(0)
+  })
+
+  it('toggleVideo acquires a new camera track when turned back on (#42)', async () => {
+    const { result } = renderHook(() => useMediaDevices({ initialVideoEnabled: true }))
+    await flush()
+    const first = result.current.localStream!.getVideoTracks()[0]
+
+    await act(async () => { await result.current.toggleVideo() })
+    await act(async () => { await result.current.toggleVideo() })
+
+    const tracks = result.current.localStream!.getVideoTracks()
+    expect(result.current.videoEnabled).toBe(true)
+    expect(tracks).toHaveLength(1)
+    expect(tracks[0].id).not.toBe(first.id)
+    expect(tracks[0].readyState).toBe('live')
+  })
+
+  it('does not keep the camera running when joining with video off (#42)', async () => {
+    const { result } = renderHook(() => useMediaDevices({ initialVideoEnabled: false }))
+    await flush()
+
+    expect(result.current.localStream!.getVideoTracks()).toHaveLength(0)
   })
 
   it('toggleAudio enables audio track when off', async () => {
