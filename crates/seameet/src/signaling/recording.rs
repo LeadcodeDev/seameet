@@ -5,6 +5,7 @@ use crate::domain::{ParticipantId, RecordingId, Role};
 use crate::signaling::engine::{Room, SignalingState};
 use crate::signaling::message::{RecordingStopReason, RoomRecording, SdpMessage};
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const RECORDING_REQUEST_CAP: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +27,7 @@ pub(crate) struct RoomRecordingState {
     pub started: Instant,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn error_json(code: u16, message: &str) -> Option<String> {
     serde_json::to_string(&SdpMessage::Error {
         code,
@@ -34,11 +36,13 @@ fn error_json(code: u16, message: &str) -> Option<String> {
     .ok()
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl SignalingState {
     pub(crate) fn set_recording_requests(&mut self, tx: mpsc::Sender<RecordingRequest>) {
         self.recording_requests = Some(tx);
     }
 
+    /// The caller must check `is_recording` first: an active recording is replaced.
     pub(crate) fn mark_recording(
         &mut self,
         room_id: &str,
@@ -124,7 +128,7 @@ mod tests {
 
     use tokio::sync::mpsc::error::TryRecvError;
     use tokio::sync::RwLock;
-    use tokio::time::timeout;
+    use tokio::time::{advance, timeout};
 
     use super::*;
     use crate::domain::Admission;
@@ -306,22 +310,21 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn marked_recording_is_listed_for_late_joiners() {
         let state = state();
         let (mut a, _) = joined(&state, Role::Host).await;
         let id = RecordingId::random();
-        let started = Instant::now()
-            .checked_sub(Duration::from_secs(120))
-            .expect("clock past 120 s");
-        assert!(state.write().await.mark_recording(ROOM, id, started));
+        assert!(state.write().await.mark_recording(ROOM, id, Instant::now()));
         let recording = loop {
             if let SdpMessage::RecordingStarted { recording, .. } = a.next().await {
                 break recording;
             }
         };
         assert_eq!(recording.recording_id, id);
-        assert!(recording.elapsed_ms >= 120_000);
+        assert_eq!(recording.elapsed_ms, 0);
+
+        advance(Duration::from_secs(120)).await;
 
         let pid = ParticipantId::random();
         let mut b = Client::connect(&state, NoopHooks);
