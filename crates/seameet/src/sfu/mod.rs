@@ -1,6 +1,6 @@
 pub mod media;
 
-pub use media::{ForwardedMedia, PeerCmd, Peers, RouteTable, SfuPeer};
+pub use media::{PeerCmd, Peers, RouteTable, SfuPeer};
 
 use std::collections::HashMap;
 use std::net::SocketAddr;

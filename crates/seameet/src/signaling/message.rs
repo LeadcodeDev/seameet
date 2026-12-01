@@ -23,6 +23,7 @@ pub struct ParticipantStatus {
 /// connection is answered with an `error` (code 409) and changes nothing.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum SdpMessage {
     /// Request to join a room.
     Join {
@@ -33,7 +34,7 @@ pub enum SdpMessage {
         /// Optional human-readable name for this participant.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         display_name: Option<String>,
-        /// Optional authentication token. Validated by [`SignalingHooks::on_authenticate`]
+        /// Optional authentication token. Validated by the server's `on_authenticate` hook
         /// if the server provides a custom implementation.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         token: Option<String>,

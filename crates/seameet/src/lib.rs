@@ -34,79 +34,70 @@
 //! ## Features
 //!
 //! - `tungstenite` (default): WebSocket signaling transport.
-//! - `sfu`: [`SeaMeetServer`] and the `sfu` module. Implies `tungstenite`.
-//! - `opus-ffi`, `vp8-ffi`: native codecs through FFI.
+//! - `sfu`: [`SeaMeetServer`] and the signaling engine. Implies `tungstenite`.
+//! - `opus-ffi`, `vp8-ffi`: native codecs through FFI for the `room` API.
 //! - `room`: experimental in-process `Room` API. It does not carry media to
 //!   remote browsers yet.
 
-pub mod codec;
-pub mod domain;
+#[cfg(feature = "room")]
+mod codec;
+mod domain;
 #[cfg(feature = "room")]
 pub mod pipeline;
 #[cfg(feature = "room")]
-pub mod room;
+mod room;
 #[cfg(feature = "room")]
 pub mod rtp;
-pub mod signaling;
+mod signaling;
 
 #[cfg(feature = "sfu")]
-pub mod sfu;
+mod server;
+#[cfg(feature = "sfu")]
+mod server_event;
+#[cfg(feature = "sfu")]
+mod sfu;
 
-// ── Core types ──────────────────────────────────────────────────────────
+// ── Ids, errors, events ─────────────────────────────────────────────────
 
-pub use crate::domain::{
-    EncodedAudio, EncodedVideo, ParticipantId, PcmFrame, RoomEvent, SeaMeetError, TrackDirection,
-    TrackHandle, TrackId, VideoFrame, VideoTrackKind,
-};
+pub use crate::domain::{ParticipantId, SeaMeetError};
 pub use uuid::Uuid;
 
-// ── Traits ──────────────────────────────────────────────────────────────
+// ── Wire protocol ───────────────────────────────────────────────────────
 
-pub use crate::domain::{AudioSource, Decoder, Encoder, Processor, ProcessorHint, VideoSource};
+pub use crate::signaling::message::ParticipantStatus;
+pub use crate::signaling::SdpMessage;
 
-// ── Codec implementations ───────────────────────────────────────────────
+// ── Transport, for connections accepted by the host ─────────────────────
 
+#[cfg(feature = "sfu")]
+pub use crate::signaling::transport::{ConnectionReader, IncomingConnection, WsSink};
+
+// ── WebSocket client ────────────────────────────────────────────────────
+
+pub use crate::signaling::SignalingBackend;
+#[cfg(feature = "tungstenite")]
+pub use crate::signaling::{WsSignaling, WsSignalingConfig};
+
+// ── Server ──────────────────────────────────────────────────────────────
+
+#[cfg(feature = "sfu")]
+pub use server::{ConnectionHandler, SeaMeetServer, SeaMeetServerBuilder, ShutdownHandle};
+#[cfg(feature = "sfu")]
+pub use server_event::ServerEvent;
+
+// ── Experimental in-process Room (feature `room`) ───────────────────────
+
+#[cfg(feature = "room")]
 pub use crate::codec::{
     AudioPassthrough, OpusDecoder, OpusEncoder, OpusEncoderConfig, Vp8Decoder, Vp8Encoder,
     Vp8EncoderConfig,
 };
-pub use crate::domain::Passthrough;
-
-// ── Signaling ───────────────────────────────────────────────────────────
-
-pub use crate::signaling::engine::{
-    dispatch as signaling_dispatch, run_connection, NoopHooks, SignalingHooks, SignalingState,
-    Room as SignalingRoom, Member, WsSink,
-};
-pub use crate::signaling::transport::{ConnectionReader, IncomingConnection, TransportListener};
-pub use crate::signaling::{SdpMessage, SignalingBackend};
-
-#[cfg(feature = "tungstenite")]
-pub use crate::signaling::{WsSignaling, WsSignalingConfig};
-#[cfg(feature = "tungstenite")]
-pub use crate::signaling::ws_listener::WsListener;
-
-// ── Pipeline (low-level escape hatch) ───────────────────────────────────
-
 #[cfg(feature = "room")]
-pub use crate::pipeline::{
-    InboundPipeline, MediaKind, Mid, OutboundPipeline, PeerCmd, PeerConnection, PeerEvent,
-    ProcessorChain,
+pub use crate::domain::{
+    AudioSource, Decoder, EncodedAudio, EncodedVideo, Encoder, Passthrough, PcmFrame, Processor,
+    ProcessorHint, TrackDirection, TrackHandle, TrackId, VideoFrame, VideoSource, VideoTrackKind,
 };
-
-// ── SFU ───────────────────────────────────────────────────────────────
-
-#[cfg(feature = "sfu")]
-pub mod server;
-#[cfg(feature = "sfu")]
-pub mod server_event;
-
-#[cfg(feature = "sfu")]
-pub use server::{ConnectionHandler, SeaMeetServer, ShutdownHandle};
-#[cfg(feature = "sfu")]
-pub use server_event::ServerEvent;
-
-// ── High-level facade ───────────────────────────────────────────────────
-
+#[cfg(feature = "room")]
+pub use crate::domain::RoomEvent;
 #[cfg(feature = "room")]
 pub use room::{Room, RoomConfig, RoomHandle};

@@ -83,11 +83,6 @@ impl ConnectionHandler {
             _ = self.shutdown.wait() => {}
         }
     }
-
-    /// The signaling state shared by every connection of this server.
-    pub fn state(&self) -> Arc<RwLock<SignalingState>> {
-        Arc::clone(&self.state)
-    }
 }
 
 // ── ClosureHooks<H> ─────────────────────────────────────────────────
@@ -270,6 +265,7 @@ pub struct SeaMeetServerBuilder {
     require_e2ee: bool,
     e2ee_join_timeout: Option<std::time::Duration>,
     listener: bool,
+    max_connections: usize,
 }
 
 impl SeaMeetServerBuilder {
@@ -293,6 +289,7 @@ impl SeaMeetServerBuilder {
             require_e2ee: false,
             e2ee_join_timeout: None,
             listener: true,
+            max_connections: crate::signaling::ws_listener::DEFAULT_MAX_CONNECTIONS,
         }
     }
 
@@ -300,6 +297,13 @@ impl SeaMeetServerBuilder {
 
     pub fn ws_addr(mut self, addr: impl Into<String>) -> Self {
         self.ws_addr = addr.into();
+        self
+    }
+
+    /// Caps simultaneously open WebSocket connections on the listener.
+    /// Default: 10 000.
+    pub fn max_connections(mut self, max: usize) -> Self {
+        self.max_connections = max;
         self
     }
 
@@ -492,7 +496,7 @@ impl SeaMeetServerBuilder {
         });
 
         let listener = if self.listener {
-            Some(WsListener::bind(&self.ws_addr).await?)
+            Some(WsListener::bind(&self.ws_addr).await?.with_max_connections(self.max_connections))
         } else {
             None
         };
@@ -535,6 +539,12 @@ impl SeaMeetServer {
     }
 
     /// The actual UDP port the SFU is listening on.
+    /// The address the WebSocket listener is bound to, or `None` when built
+    /// with `without_listener()`.
+    pub fn ws_local_addr(&self) -> Option<std::net::SocketAddr> {
+        self.listener.as_ref().and_then(|l| l.local_addr().ok())
+    }
+
     pub fn udp_port(&self) -> u16 {
         self.udp_port
     }
