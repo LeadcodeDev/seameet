@@ -15,6 +15,7 @@ interface CallContextValue {
   roomId: string
   localStream: MediaStream | null
   remotePeers: Map<string, RemotePeer>
+  localRole: 'host' | 'member'
   audioEnabled: boolean
   videoEnabled: boolean
   videoSettings: VideoSettings
@@ -348,6 +349,7 @@ export function CallProvider({ participantId, displayName, roomId, authToken, in
     roomId,
     localStream: media.localStream,
     remotePeers: webrtc.remotePeers,
+    localRole: webrtc.localRole,
     audioEnabled: media.audioEnabled,
     videoEnabled: media.videoEnabled,
     videoSettings: media.videoSettings,

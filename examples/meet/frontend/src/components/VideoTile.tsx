@@ -18,6 +18,7 @@ interface VideoTileProps {
   e2eeNotReady?: boolean
   isActiveSpeaker?: boolean
   verification?: VerificationStatus
+  isHost?: boolean
 }
 
 function getInitials(name: string): string {
@@ -30,7 +31,7 @@ function getInitials(name: string): string {
     .toUpperCase()
 }
 
-export const VideoTile = memo(function VideoTile({ stream, name, isLocal, audioEnabled, videoEnabled, isScreenShare, e2eeActive, e2eeNotReady, isActiveSpeaker, verification }: VideoTileProps) {
+export const VideoTile = memo(function VideoTile({ stream, name, isLocal, audioEnabled, videoEnabled, isScreenShare, e2eeActive, e2eeNotReady, isActiveSpeaker, verification, isHost }: VideoTileProps) {
   const videoRef = useRef<HTMLVideoElement>(null)
   const attachedTrackIdsRef = useRef<string>('')
 
@@ -136,6 +137,15 @@ export const VideoTile = memo(function VideoTile({ stream, name, isLocal, audioE
           className="absolute inset-0 flex items-center justify-center bg-black/70 text-white text-xs px-3 text-center"
         >
           <span>Établissement de la session chiffrée…</span>
+        </div>
+      )}
+
+      {isHost && (
+        <div
+          data-testid="host-badge"
+          className="absolute bottom-2 right-2 bg-primary text-primary-foreground rounded px-2 py-0.5 text-xs"
+        >
+          Host
         </div>
       )}
 

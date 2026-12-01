@@ -26,6 +26,7 @@ export type SignalingMessage =
         video_muted: boolean;
         screen_sharing: boolean;
         e2ee?: boolean;
+        role?: 'host' | 'member';
       }>;
       e2ee_required?: boolean;
     }
