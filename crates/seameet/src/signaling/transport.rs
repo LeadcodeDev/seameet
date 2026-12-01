@@ -51,6 +51,10 @@ impl WsSink {
         self.tx.is_closed()
     }
 
+    pub(crate) fn same_channel(&self, other: &WsSink) -> bool {
+        self.tx.same_channel(&other.tx)
+    }
+
     /// Resolves when the receiving half is gone.
     pub async fn closed(&self) {
         self.tx.closed().await

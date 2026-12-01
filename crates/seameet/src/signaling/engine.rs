@@ -446,16 +446,22 @@ impl SignalingState {
     }
 
     pub(crate) fn evict(&mut self, id: &ParticipantId, room_id: &str, reason: Eviction) -> bool {
-        let in_room = self
+        let Some(member) = self
             .rooms
             .get(room_id)
-            .is_some_and(|room| room.members.contains_key(id));
-        if !in_room {
+            .and_then(|room| room.members.get(id))
+        else {
+            return false;
+        };
+        let Some(claim) = self.connection_gens.get_mut(id) else {
+            return false;
+        };
+        if claim.sink.is_closed() || !claim.sink.same_channel(&member.sink) {
             return false;
         }
-        self.connection_gens
-            .get_mut(id)
-            .and_then(|claim| claim.evict.take())
+        claim
+            .evict
+            .take()
             .is_some_and(|evict| evict.send(reason).is_ok())
     }
 
@@ -2053,6 +2059,28 @@ pub(crate) mod tests {
         assert!(check_bound_to_connection(&msg, a, "room", 1, &state)
             .await
             .is_err());
+    }
+
+    #[test]
+    fn evict_ignores_a_ghost_membership_from_an_older_connection() {
+        let mut st = SignalingState::new();
+        let a = ParticipantId::random();
+        let (old_sink, old_rx) = WsSink::channel(OUTBOUND_QUEUE_CAP);
+        let (old_superseded, _old_superseded_rx) = oneshot::channel();
+        assert!(st.claim_connection(a, 1, &old_sink, false, old_superseded));
+        st.join(a, "a", old_sink, None, Role::Member);
+
+        let (live_sink, _live_rx) = WsSink::channel(OUTBOUND_QUEUE_CAP);
+        let (superseded, mut superseded_rx) = oneshot::channel();
+        assert!(st.claim_connection(a, 2, &live_sink, false, superseded));
+        st.join(a, "b", live_sink, None, Role::Member);
+        drop(old_rx);
+
+        assert!(!st.evict(&a, "a", Eviction::Kicked));
+        assert_eq!(st.close_room("a"), 0);
+        assert!(superseded_rx.try_recv().is_err());
+        assert!(st.evict(&a, "b", Eviction::Kicked));
+        assert!(matches!(superseded_rx.try_recv(), Ok(Eviction::Kicked)));
     }
 
     async fn drain(client: &mut Client, window: std::time::Duration) -> Vec<SdpMessage> {
