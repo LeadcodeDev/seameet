@@ -61,6 +61,17 @@ pub enum SinkError {
     Backend(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
+pub(crate) fn redact(error: &SinkError) -> &'static str {
+    match error {
+        SinkError::InvalidKey(_) => "invalid key",
+        SinkError::NotFound(_) => "not found",
+        SinkError::Backend(source) => match source.downcast_ref::<std::io::Error>() {
+            Some(io) if io.kind() == std::io::ErrorKind::TimedOut => "timed out",
+            _ => "storage backend error",
+        },
+    }
+}
+
 const FIRST_RETRY_DELAY: Duration = Duration::from_millis(250);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(8);
 pub(crate) const SHORT_RETRY_BUDGET: Duration = Duration::from_millis(1750);
@@ -137,7 +148,10 @@ mod tests {
         let key = key();
         let put = put_with_retry(&sink, &key, Bytes::from_static(b"x"), SHORT_RETRY_BUDGET);
         let result = tokio::time::timeout(Duration::from_secs(600), put).await;
-        assert!(matches!(result, Ok(Err(SinkError::Backend(_)))));
+        let Ok(Err(error)) = result else {
+            panic!("put did not fail");
+        };
+        assert_eq!(redact(&error), "timed out");
         assert_eq!(start.elapsed(), PUT_TIMEOUT);
     }
 

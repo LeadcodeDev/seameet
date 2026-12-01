@@ -115,6 +115,39 @@ impl RecordingSink for GatedSink {
     }
 }
 
+const ENDPOINT: &str = "https://s3.example.invalid/secret-bucket";
+
+#[derive(Clone, Default)]
+struct FinalPutFails {
+    inner: MemorySink,
+}
+
+impl RecordingSink for FinalPutFails {
+    type Writer = MemoryWriter;
+
+    async fn put(&self, key: &ObjectKey, body: Bytes) -> Result<(), SinkError> {
+        let complete = b"\"status\":\"complete\"";
+        if body.windows(complete.len()).any(|w| w == complete) {
+            return Err(SinkError::Backend(Box::new(std::io::Error::other(
+                ENDPOINT,
+            ))));
+        }
+        self.inner.put(key, body).await
+    }
+
+    async fn get(&self, key: &ObjectKey) -> Result<Bytes, SinkError> {
+        self.inner.get(key).await
+    }
+
+    async fn create(&self, key: &ObjectKey) -> Result<MemoryWriter, SinkError> {
+        self.inner.create(key).await
+    }
+
+    async fn delete_prefix(&self, prefix: &ObjectKey) -> Result<(), SinkError> {
+        self.inner.delete_prefix(prefix).await
+    }
+}
+
 fn roles(builder: SeaMeetServerBuilder) -> SeaMeetServerBuilder {
     builder
         .event_capacity(4096)
@@ -634,6 +667,40 @@ async fn sink_failure_stops_and_clears_the_banner() {
     })
     .await;
     assert_eq!(failed, id);
+}
+
+#[tokio::test]
+async fn finalisation_failure_is_reported_to_hosts_without_backend_text() {
+    let server = server(|b| roles(b).recording_sink(FinalPutFails::default())).await;
+    let mut events = server.events();
+    let mut a = Peer::join_with(&server, HOST).await;
+    let mut b = Peer::join(&server).await;
+    start(&a);
+    let id = started(&mut a).await;
+    stop(&a);
+    assert_eq!(stopped(&mut a).await, RecordingStopReason::Stopped);
+    let reason = event(&mut events, Duration::from_secs(10), |e| match e {
+        ServerEvent::RecordingFailed {
+            recording_id,
+            reason,
+            ..
+        } if recording_id == id => Some(reason),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        reason,
+        format!("finalise {id}/manifest.json: storage backend error")
+    );
+    assert_eq!(
+        error(&mut a, 500).await,
+        "recording: finalisation failed, recording kept"
+    );
+    participants(&mut b).await;
+    assert!(!b
+        .seen
+        .iter()
+        .any(|m| matches!(m, SdpMessage::Error { code: 500, .. })));
 }
 
 #[tokio::test]

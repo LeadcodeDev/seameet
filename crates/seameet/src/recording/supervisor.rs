@@ -28,6 +28,7 @@ use crate::signaling::message::RecordingStopReason;
 const STORAGE_FAILED: &str = "recording: storage failed, recording stopped";
 const WORKER_STOPPED: &str = "recorder worker stopped";
 const DEGRADED: &str = "recording: degraded, audio dropped";
+const FINALIZE_FAILED: &str = "recording: finalisation failed, recording kept";
 
 pub(crate) struct Context<S> {
     pub sink: Arc<S>,
@@ -241,7 +242,13 @@ async fn supervise<S: RecordingSink>(ctx: Arc<Context<S>>, recording: Recording)
                         }
                         Err(error) => {
                             warn!(%id, %error, "recording could not be finalised");
-                            failed(ctx, &room_id, id, error.to_string());
+                            ctx.state
+                                .read()
+                                .await
+                                .notify_hosts(&room_id, 500, FINALIZE_FAILED);
+                            let key = manifest_key(id);
+                            let reason = format!("finalise {key}: {}", error.redacted());
+                            failed(ctx, &room_id, id, reason);
                             return;
                         }
                     }

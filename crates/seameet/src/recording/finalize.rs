@@ -15,7 +15,9 @@ use super::manifest::{rfc3339_millis, Manifest, ManifestStatus, Segment, Track};
 use super::opus::{
     packet_samples, read_audio_packets, stream_serial, OggOpusWriter, FRAME_SAMPLES, SAMPLES_PER_MS,
 };
-use super::sink::{put_with_retry, RecordingSink, SinkError, SinkWriter, SHORT_RETRY_BUDGET};
+use super::sink::{
+    put_with_retry, redact, RecordingSink, SinkError, SinkWriter, SHORT_RETRY_BUDGET,
+};
 
 const MANIFEST_SUFFIX: &str = "/manifest.json";
 const WRITE_BATCH: usize = 64 * 1024;
@@ -53,6 +55,16 @@ fn track_end(track: &Track) -> u64 {
                 .map(|chunk| chunk.samples)
                 .sum::<u64>()
     })
+}
+
+impl FinalizeError {
+    pub(crate) fn redacted(&self) -> &'static str {
+        match self {
+            FinalizeError::Sink(error) => redact(error),
+            FinalizeError::Manifest(_) => "invalid manifest",
+            FinalizeError::NotAManifest(_) => "not a manifest key",
+        }
+    }
 }
 
 fn io_error(error: io::Error) -> SinkError {
