@@ -1,24 +1,27 @@
 //! Per-speaker room recording.
 
-#[allow(dead_code)]
+mod controller;
 mod finalize;
 mod fs;
-#[allow(dead_code)]
 mod ingest;
-#[allow(dead_code)]
 mod key;
-#[allow(dead_code)]
-mod sink;
-#[cfg(test)]
-#[allow(dead_code)]
-mod testing;
-
-#[allow(dead_code)]
 mod manifest;
-
-#[allow(dead_code)]
 mod opus;
+mod sink;
+mod storage;
+mod supervisor;
+#[cfg(test)]
+mod testing;
+#[cfg(test)]
+mod tests;
 
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::{broadcast, mpsc, oneshot, RwLock};
+use tracing::error;
+
+pub use finalize::FinalizeError;
 pub use fs::{FsSink, FsWriter};
 pub use key::ObjectKey;
 pub use manifest::{
@@ -26,3 +29,146 @@ pub use manifest::{
     TrackStatus,
 };
 pub use sink::{RecordingSink, SinkError, SinkWriter};
+
+use crate::apps::SystemApps;
+use crate::domain::{AppSpec, RecordingId};
+use crate::server_event::ServerEvent;
+use crate::sfu::tap::TapRegistry;
+use crate::signaling::engine::SignalingState;
+use crate::signaling::recording::RECORDING_REQUEST_CAP;
+use controller::{Command, Reply};
+use supervisor::Context;
+
+pub(crate) const RECORDER_APP_NAME: &str = "Recorder";
+pub(crate) const RECORDER_APP_PURPOSE: &str = "Records one audio track per participant";
+pub(crate) const ROSTER_TICK: Duration = Duration::from_millis(250);
+pub(crate) const COMMAND_CAP: usize = 64;
+pub(crate) const STORAGE_QUEUE_CAP: usize = 16;
+
+/// Failure of a recording request.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum RecordingError {
+    /// The server was built without a recording sink.
+    #[error("no recording sink configured")]
+    NoSink,
+    /// The room does not exist.
+    #[error("room {0} has no participant")]
+    RoomNotFound(String),
+    /// The room is already being recorded.
+    #[error("room {0} is already being recorded")]
+    AlreadyRecording(String),
+    /// The room is not being recorded.
+    #[error("room {0} is not being recorded")]
+    NotRecording(String),
+    /// Storage failure.
+    #[error(transparent)]
+    Sink(#[from] SinkError),
+    /// Finalisation failure.
+    #[error(transparent)]
+    Finalize(#[from] FinalizeError),
+    /// The recorder is no longer running.
+    #[error("the recorder has stopped")]
+    Stopped,
+}
+
+/// Starts and stops room recordings. Cheap to clone.
+#[derive(Clone)]
+pub struct Recordings {
+    commands: Option<mpsc::Sender<Command>>,
+    #[cfg(test)]
+    pub(crate) taps: TapRegistry,
+}
+
+impl Recordings {
+    pub(crate) fn disabled() -> Self {
+        Self {
+            commands: None,
+            #[cfg(test)]
+            taps: TapRegistry::default(),
+        }
+    }
+
+    /// Starts recording `room_id`, which must have at least one participant.
+    pub async fn start(&self, room_id: &str) -> Result<RecordingId, RecordingError> {
+        self.request(|reply| Command::Start {
+            room_id: room_id.to_owned(),
+            reply,
+        })
+        .await
+    }
+
+    /// Stops recording `room_id`. Returns once capture stopped; finalisation
+    /// reports through `RecordingFinished` or `RecordingFailed`.
+    pub async fn stop(&self, room_id: &str) -> Result<RecordingId, RecordingError> {
+        self.request(|reply| Command::Stop {
+            room_id: room_id.to_owned(),
+            reply,
+        })
+        .await
+    }
+
+    /// Finalises the recording whose manifest is at `manifest_key`, for example
+    /// one interrupted by a crash. A finished recording is returned as is.
+    pub async fn finalize(&self, manifest_key: &str) -> Result<Manifest, RecordingError> {
+        let key = ObjectKey::new(manifest_key)?;
+        self.request(|reply| Command::Finalize { key, reply }).await
+    }
+
+    async fn request<T>(
+        &self,
+        command: impl FnOnce(Reply<T>) -> Command,
+    ) -> Result<T, RecordingError> {
+        let commands = self.commands.as_ref().ok_or(RecordingError::NoSink)?;
+        let (reply, answer) = oneshot::channel();
+        commands
+            .send(command(reply))
+            .await
+            .map_err(|_| RecordingError::Stopped)?;
+        answer.await.map_err(|_| RecordingError::Stopped)?
+    }
+}
+
+pub(crate) struct RecorderDeps {
+    pub state: Arc<RwLock<SignalingState>>,
+    pub apps: SystemApps,
+    pub taps: TapRegistry,
+    pub events: broadcast::Sender<ServerEvent>,
+}
+
+pub(crate) type RecorderFactory = Box<dyn FnOnce(RecorderDeps) -> Recordings + Send>;
+
+pub(crate) fn spawn<S: RecordingSink>(sink: S, deps: RecorderDeps) -> Recordings {
+    let spec = match AppSpec::new(RECORDER_APP_NAME, RECORDER_APP_PURPOSE) {
+        Ok(spec) => spec,
+        Err(e) => {
+            error!(error = %e, "recorder app spec rejected, recording disabled");
+            return Recordings::disabled();
+        }
+    };
+    let (requests_tx, requests) = mpsc::channel(RECORDING_REQUEST_CAP);
+    let pending = match deps.state.try_write() {
+        Ok(mut state) => {
+            state.set_recording_requests(requests_tx);
+            None
+        }
+        Err(_) => Some(requests_tx),
+    };
+    let (commands_tx, commands) = mpsc::channel(COMMAND_CAP);
+    let recordings = Recordings {
+        commands: Some(commands_tx.clone()),
+        #[cfg(test)]
+        taps: Arc::clone(&deps.taps),
+    };
+    let ctx = Arc::new(Context {
+        sink: Arc::new(sink),
+        state: deps.state,
+        apps: deps.apps,
+        taps: deps.taps,
+        events: deps.events,
+        spec,
+        commands: commands_tx,
+    });
+    tokio::spawn(controller::run(ctx, commands, requests, pending));
+    recordings
+}

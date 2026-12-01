@@ -156,7 +156,7 @@ impl SfuServer {
         }))
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(not(feature = "recording"), allow(dead_code))]
     pub(crate) fn taps(&self) -> TapRegistry {
         Arc::clone(&self.taps)
     }
@@ -182,6 +182,22 @@ impl SfuServer {
 
     pub fn udp_local_addr(&self) -> SocketAddr {
         self.udp_local_addr
+    }
+
+    /// Returns the current room of a participant with its peers and audio tap,
+    /// resolved under one rooms lock so a closing room cannot hand out a stale tap.
+    async fn room_media_for(
+        &self,
+        pid: &ParticipantId,
+    ) -> Option<(String, Peers, Arc<tap::RoomTap>)> {
+        let sess = self.sessions.read().await;
+        let room_id = sess.get(pid)?.current_room_id.as_ref()?.clone();
+        drop(sess);
+
+        let rooms = self.rooms.read().await;
+        let peers = Arc::clone(&rooms.get(&room_id)?.peers);
+        let tap = room_tap(&self.taps, &room_id);
+        Some((room_id, peers, tap))
     }
 
     /// Returns the shared Peers map for a participant's current room.
@@ -222,7 +238,7 @@ impl SignalingHooks for SfuServer {
                 let has_media = sess.get(&pid).map(|s| s.has_media_task).unwrap_or(false);
                 drop(sess);
 
-                let Some(room_peers) = self.room_peers_for(&pid).await else {
+                let Some((media_room_id, room_peers, tap)) = self.room_media_for(&pid).await else {
                     send_offer_error(self_tx, 409, "offer before join");
                     return true;
                 };
@@ -405,13 +421,6 @@ impl SignalingHooks for SfuServer {
                 let socket_clone = Arc::clone(&self.socket);
                 let routes_clone = Arc::clone(&self.routes);
                 let ws_tx_clone = self_tx.clone();
-                let sess = self.sessions.read().await;
-                let media_room_id = sess
-                    .get(&pid)
-                    .and_then(|s| s.current_room_id.clone())
-                    .unwrap_or_default();
-                drop(sess);
-                let tap = room_tap(&self.taps, &media_room_id);
                 let sessions = Arc::clone(&self.sessions);
                 let all_peers = Arc::clone(&self.all_peers);
                 self.spawn_media(async move {
@@ -753,7 +762,8 @@ impl SignalingHooks for SfuServer {
                 room_peers.write().await.remove(&pid);
             }
             if *room_empty {
-                self.rooms.write().await.remove(room_id);
+                let mut rooms = self.rooms.write().await;
+                rooms.remove(room_id);
                 self.taps.remove_if(room_id, |_, t| !t.is_active());
             }
         }

@@ -1,0 +1,442 @@
+use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use bytes::Bytes;
+use tokio::sync::mpsc::error::SendError;
+use tokio::sync::{broadcast, mpsc, oneshot, RwLock};
+use tokio::task::JoinHandle;
+use tokio::time::{interval, Instant, MissedTickBehavior};
+use tracing::warn;
+
+use super::controller::{Command, Reply};
+use super::finalize::finalize;
+use super::ingest::{Decrypt, Ingest, IngestOutput, RecordingMeta};
+use super::key::{manifest_key, ObjectKey};
+use super::manifest::{Manifest, ManifestStatus, RecorderInfo};
+use super::sink::RecordingSink;
+use super::storage::{run_storage, StorageFailure, StorageJob};
+use super::{RecordingError, ROSTER_TICK, STORAGE_QUEUE_CAP};
+use crate::apps::{AttachError, AttachedApp, SystemApps};
+use crate::domain::{AppSpec, ParticipantId, RecordingId};
+use crate::server_event::ServerEvent;
+use crate::sfu::tap::{
+    room_tap, IngestMsg, RoomTap, RosterSnapshot, TapRegistry, TapSender, TAP_CAPACITY,
+};
+use crate::signaling::engine::SignalingState;
+use crate::signaling::message::RecordingStopReason;
+
+const STORAGE_FAILED: &str = "recording: storage failed, recording stopped";
+const WORKER_STOPPED: &str = "recorder worker stopped";
+
+pub(crate) struct Context<S> {
+    pub sink: Arc<S>,
+    pub state: Arc<RwLock<SignalingState>>,
+    pub apps: SystemApps,
+    pub taps: TapRegistry,
+    pub events: broadcast::Sender<ServerEvent>,
+    pub spec: AppSpec,
+    pub commands: mpsc::Sender<Command>,
+}
+
+pub(crate) enum Requester {
+    Api(Reply<RecordingId>),
+    Host(ParticipantId),
+}
+
+pub(crate) struct StopRequest {
+    pub reason: RecordingStopReason,
+    pub reply: Option<Reply<RecordingId>>,
+}
+
+pub(crate) struct Recording {
+    pub room_id: String,
+    pub id: RecordingId,
+    pub requester: Requester,
+    pub stop: oneshot::Receiver<StopRequest>,
+}
+
+struct Undecryptable {
+    participant: ParticipantId,
+    display_name: Option<String>,
+}
+
+struct TapGuard(Arc<RoomTap>);
+
+impl Drop for TapGuard {
+    fn drop(&mut self) {
+        self.0.clear();
+    }
+}
+
+type Storage = JoinHandle<Result<Option<Manifest>, StorageFailure>>;
+
+struct Live {
+    attached: AttachedApp,
+    tap: TapGuard,
+    ingest: mpsc::Sender<IngestMsg>,
+    storage: Storage,
+    notices: mpsc::UnboundedReceiver<Undecryptable>,
+    leftover: oneshot::Receiver<Manifest>,
+}
+
+enum Outcome {
+    Stop(StopRequest),
+    Fail(String),
+}
+
+pub(crate) async fn run<S: RecordingSink>(ctx: Arc<Context<S>>, recording: Recording) {
+    let room_id = recording.room_id.clone();
+    let id = recording.id;
+    supervise(&ctx, recording).await;
+    let _ = ctx.commands.send(Command::Ended { room_id, id }).await;
+}
+
+impl Requester {
+    async fn answer(
+        self,
+        state: &RwLock<SignalingState>,
+        result: Result<RecordingId, RecordingError>,
+    ) {
+        match (self, result) {
+            (Requester::Api(reply), result) => {
+                let _ = reply.send(result);
+            }
+            (Requester::Host(_), Ok(_)) => {}
+            (Requester::Host(by), Err(error)) => {
+                let message = format!("recording: {error}");
+                state.read().await.send_error_to(&by, 500, &message);
+            }
+        }
+    }
+}
+
+fn worker_name(id: RecordingId) -> String {
+    let id = id.to_string();
+    let short = id.split('-').next().unwrap_or(&id);
+    format!("seameet-rec-{short}")
+}
+
+fn undecryptable_message(notice: &Undecryptable) -> String {
+    let pid = notice.participant;
+    match &notice.display_name {
+        Some(name) => format!("recording: cannot decrypt audio from {name} ({pid})"),
+        None => format!("recording: cannot decrypt audio from {pid}"),
+    }
+}
+
+async fn supervise<S: RecordingSink>(ctx: &Context<S>, recording: Recording) {
+    let Recording {
+        room_id,
+        id,
+        requester,
+        mut stop,
+    } = recording;
+    let mut live = match begin(ctx, &room_id, id).await {
+        Ok(live) => live,
+        Err(error) => {
+            requester.answer(&ctx.state, Err(error)).await;
+            return;
+        }
+    };
+    requester.answer(&ctx.state, Ok(id)).await;
+    let _ = ctx.events.send(ServerEvent::RecordingStarted {
+        recording_id: id,
+        room_id: room_id.clone(),
+        manifest_key: manifest_key(id),
+    });
+
+    let mut tick = interval(ROSTER_TICK);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    tick.tick().await;
+    let outcome = loop {
+        tokio::select! {
+            _ = tick.tick() => {
+                let state = ctx.state.read().await;
+                match state.room(&room_id) {
+                    Some(room) if live.attached.is_attached() => {
+                        let _ = live.ingest.try_send(IngestMsg::Roster(RosterSnapshot {
+                            at: Instant::now(),
+                            participants: room.participants_snapshot(),
+                        }));
+                    }
+                    _ => break Outcome::Stop(StopRequest {
+                        reason: RecordingStopReason::RoomClosed,
+                        reply: None,
+                    }),
+                }
+            }
+            request = &mut stop => break Outcome::Stop(request.unwrap_or(StopRequest {
+                reason: RecordingStopReason::Stopped,
+                reply: None,
+            })),
+            Some(notice) = live.notices.recv() => {
+                let message = undecryptable_message(&notice);
+                ctx.state.read().await.notify_hosts(&room_id, 424, &message);
+            }
+            result = &mut live.storage => break Outcome::Fail(match result {
+                Ok(Ok(_)) => WORKER_STOPPED.to_owned(),
+                Ok(Err(failure)) => failure.reason,
+                Err(join) => join.to_string(),
+            }),
+        }
+    };
+
+    let Live {
+        attached,
+        tap,
+        ingest,
+        storage,
+        leftover,
+        ..
+    } = live;
+    drop(tap);
+    drop(stop);
+    let _ = ingest.send(IngestMsg::Stop { at: Instant::now() }).await;
+    drop(ingest);
+
+    match outcome {
+        Outcome::Stop(StopRequest { reason, reply }) => {
+            release(ctx, &room_id, id, reason, attached).await;
+            if let Some(reply) = reply {
+                let _ = reply.send(Ok(id));
+            }
+            let failure = match storage.await {
+                Ok(Ok(Some(mut manifest))) => {
+                    manifest.stop_reason = Some(reason);
+                    match finalize(&*ctx.sink, manifest, false).await {
+                        Ok(_) => {
+                            let _ = ctx.events.send(ServerEvent::RecordingFinished {
+                                recording_id: id,
+                                room_id: room_id.clone(),
+                                manifest_key: manifest_key(id),
+                            });
+                            return;
+                        }
+                        Err(error) => {
+                            warn!(%id, %error, "recording could not be finalised");
+                            failed(ctx, &room_id, id, error.to_string());
+                            return;
+                        }
+                    }
+                }
+                Ok(Ok(None)) => WORKER_STOPPED.to_owned(),
+                Ok(Err(failure)) => failure.reason,
+                Err(join) => join.to_string(),
+            };
+            ctx.state
+                .read()
+                .await
+                .notify_hosts(&room_id, 507, STORAGE_FAILED);
+            put_failed(ctx, id, leftover, reason, &failure).await;
+            failed(ctx, &room_id, id, failure);
+        }
+        Outcome::Fail(failure) => {
+            let reason = RecordingStopReason::Failed;
+            release(ctx, &room_id, id, reason, attached).await;
+            ctx.state
+                .read()
+                .await
+                .notify_hosts(&room_id, 507, STORAGE_FAILED);
+            put_failed(ctx, id, leftover, reason, &failure).await;
+            failed(ctx, &room_id, id, failure);
+        }
+    }
+}
+
+async fn begin<S: RecordingSink>(
+    ctx: &Context<S>,
+    room_id: &str,
+    id: RecordingId,
+) -> Result<Live, RecordingError> {
+    let mut attached =
+        ctx.apps
+            .attach(room_id, ctx.spec.clone())
+            .await
+            .map_err(|error| match error {
+                AttachError::RoomNotFound(room) => RecordingError::RoomNotFound(room),
+                AttachError::IdTaken => RecordingError::Stopped,
+            })?;
+    let Some(decryptor) = attached.take_decryptor() else {
+        attached.detach().await;
+        return Err(RecordingError::Stopped);
+    };
+    let started = Instant::now();
+    let started_utc = SystemTime::now();
+    let marked = {
+        let mut state = ctx.state.write().await;
+        let e2ee_required = state.e2ee_required();
+        state.mark_recording(room_id, id, started).then(|| {
+            (
+                e2ee_required,
+                state.room(room_id).map(|r| r.participants_snapshot()),
+            )
+        })
+    };
+    let Some((e2ee_required, Some(participants))) = marked else {
+        attached.detach().await;
+        return Err(RecordingError::RoomNotFound(room_id.to_owned()));
+    };
+
+    let dropped = Arc::new(AtomicU64::new(0));
+    let ingest = Ingest::new(
+        decryptor,
+        RecordingMeta {
+            id,
+            room_id: room_id.to_owned(),
+            started,
+            started_utc,
+            recorder: RecorderInfo {
+                app_id: attached.id(),
+                fingerprint: ctx.apps.fingerprint().to_string(),
+            },
+            e2ee_required,
+            dropped: Arc::clone(&dropped),
+        },
+    );
+    let initial = ingest.manifest_json();
+    let (ingest_tx, ingest_rx) = mpsc::channel(TAP_CAPACITY);
+    let (jobs, jobs_rx) = mpsc::channel(STORAGE_QUEUE_CAP);
+    let (notices_tx, notices) = mpsc::unbounded_channel();
+    let (leftover_tx, leftover) = oneshot::channel();
+    let worker_jobs = jobs.clone();
+    let spawned = std::thread::Builder::new()
+        .name(worker_name(id))
+        .spawn(move || work(ingest, ingest_rx, worker_jobs, notices_tx, leftover_tx));
+    if let Err(error) = spawned {
+        warn!(%id, %error, "recorder worker could not start");
+        release(ctx, room_id, id, RecordingStopReason::Failed, attached).await;
+        return Err(RecordingError::Stopped);
+    }
+    let storage = tokio::spawn(run_storage(
+        Arc::clone(&ctx.sink),
+        manifest_key(id),
+        jobs_rx,
+    ));
+    let _ = jobs.send(StorageJob::Manifest(initial)).await;
+    drop(jobs);
+    let _ = ingest_tx
+        .send(IngestMsg::Roster(RosterSnapshot {
+            at: started,
+            participants,
+        }))
+        .await;
+
+    let room_tap = room_tap(&ctx.taps, room_id);
+    if !room_tap.install(TapSender::new(ingest_tx.clone(), dropped, room_id)) {
+        warn!(%id, room = room_id, "recording tap already in use");
+        release(ctx, room_id, id, RecordingStopReason::Failed, attached).await;
+        return Err(RecordingError::AlreadyRecording(room_id.to_owned()));
+    }
+    Ok(Live {
+        attached,
+        tap: TapGuard(room_tap),
+        ingest: ingest_tx,
+        storage,
+        notices,
+        leftover,
+    })
+}
+
+async fn release<S: RecordingSink>(
+    ctx: &Context<S>,
+    room_id: &str,
+    id: RecordingId,
+    reason: RecordingStopReason,
+    attached: AttachedApp,
+) {
+    ctx.state
+        .write()
+        .await
+        .unmark_recording(room_id, id, reason);
+    attached.detach().await;
+}
+
+async fn put_failed<S: RecordingSink>(
+    ctx: &Context<S>,
+    id: RecordingId,
+    leftover: oneshot::Receiver<Manifest>,
+    reason: RecordingStopReason,
+    failure: &str,
+) {
+    let Ok(mut manifest) = leftover.await else {
+        return;
+    };
+    manifest.status = ManifestStatus::Failed;
+    manifest.stop_reason = Some(reason);
+    manifest.failure = Some(failure.to_owned());
+    let key: ObjectKey = manifest_key(id);
+    let Ok(json) = serde_json::to_vec(&manifest) else {
+        return;
+    };
+    if let Err(error) = ctx.sink.put(&key, Bytes::from(json)).await {
+        warn!(%key, %error, "failed recording manifest could not be stored");
+    }
+}
+
+fn failed<S>(ctx: &Context<S>, room_id: &str, id: RecordingId, reason: String) {
+    let _ = ctx.events.send(ServerEvent::RecordingFailed {
+        recording_id: id,
+        room_id: room_id.to_owned(),
+        reason,
+        manifest_key: manifest_key(id),
+    });
+}
+
+fn work<D: Decrypt>(
+    mut ingest: Ingest<D>,
+    mut rx: mpsc::Receiver<IngestMsg>,
+    jobs: mpsc::Sender<StorageJob>,
+    notices: mpsc::UnboundedSender<Undecryptable>,
+    leftover: oneshot::Sender<Manifest>,
+) {
+    let mut out = Vec::new();
+    loop {
+        match rx.blocking_recv() {
+            Some(IngestMsg::Packet(packet)) => ingest.on_packet(packet, &mut out),
+            Some(IngestMsg::Roster(roster)) => ingest.on_roster(roster, &mut out),
+            Some(IngestMsg::Stop { at }) => {
+                let manifest = ingest.finish(at, &mut out);
+                forward(&mut out, &jobs, &notices);
+                let finish = StorageJob::Finish(Box::new(manifest));
+                if let Err(SendError(StorageJob::Finish(manifest))) = jobs.blocking_send(finish) {
+                    let _ = leftover.send(*manifest);
+                }
+                return;
+            }
+            None => return,
+        }
+        forward(&mut out, &jobs, &notices);
+    }
+}
+
+fn forward(
+    out: &mut Vec<IngestOutput>,
+    jobs: &mpsc::Sender<StorageJob>,
+    notices: &mpsc::UnboundedSender<Undecryptable>,
+) {
+    for output in out.drain(..) {
+        match output {
+            IngestOutput::Chunk {
+                key,
+                bytes,
+                manifest,
+            } => {
+                let _ = jobs.blocking_send(StorageJob::Chunk {
+                    key,
+                    bytes,
+                    manifest,
+                });
+            }
+            IngestOutput::Undecryptable {
+                participant,
+                display_name,
+            } => {
+                let _ = notices.send(Undecryptable {
+                    participant,
+                    display_name,
+                });
+            }
+        }
+    }
+}

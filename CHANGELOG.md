@@ -11,6 +11,11 @@ adheres to [Semantic Versioning](https://semver.org/).
 - System identities (`SystemApps::attach`, feature `system-apps`): in-process
   room apps that receive E2EE sender keys and decrypt media frames;
   `room_status.apps`, `app_attached`, `app_detached`.
+- Per-participant audio recording (feature `recording`):
+  `SeaMeetServerBuilder::recording_sink`,
+  `SeaMeetServer::{start,stop,finalize}_recording`, `FsSink`, host-only
+  `start_recording`/`stop_recording`, `recording_started`/`recording_stopped`,
+  `room_status.recording`.
 
 ### Breaking
 

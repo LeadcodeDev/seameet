@@ -156,7 +156,14 @@ async fn write_track<S: RecordingSink>(
     }
     let cursor = ogg.granule();
     silence(writer, &mut ogg, gap_frames(cursor, total)).await?;
-    debug_assert_eq!(ogg.granule(), total);
+    if ogg.granule() != total {
+        warn!(
+            participant = %track.participant_id,
+            granule = ogg.granule(),
+            total,
+            "recording track does not end on the shared total"
+        );
+    }
     let tail = ogg.finish().map_err(io_error)?;
     writer.write(Bytes::from(tail)).await?;
     Ok(lost_ms)
@@ -464,6 +471,23 @@ mod tests {
             .into_iter()
             .filter(|k| k.starts_with(&prefix))
             .collect()
+    }
+
+    #[tokio::test]
+    async fn short_frames_do_not_panic() {
+        let sink = MemorySink::default();
+        let rid = RecordingId::random();
+        let mut w = OggOpusWriter::new(stream_serial(a()));
+        w.push(&[0x60, 1], 480).unwrap();
+        let key = chunk_key(rid, a(), 0, 0);
+        sink.put(&key, Bytes::from(w.finish().unwrap()))
+            .await
+            .unwrap();
+        let chunk = Chunk { key, samples: 480 };
+        let m = manifest(rid, 30, vec![track(a(), vec![segment(0, 0, vec![chunk])])]);
+        let m = finalize(&sink, m, false).await.unwrap();
+        assert_eq!(m.status, ManifestStatus::Complete);
+        assert!(sink.object(track_key(rid, a()).as_str()).is_some());
     }
 
     #[tokio::test]

@@ -1,4 +1,8 @@
 use crate::domain::ParticipantId;
+#[cfg(feature = "recording")]
+use crate::domain::RecordingId;
+#[cfg(feature = "recording")]
+use crate::recording::ObjectKey;
 
 /// Events emitted by [`super::SeaMeetServer`] during its lifetime.
 ///
@@ -33,5 +37,27 @@ pub enum ServerEvent {
     MessageReceived {
         participant: ParticipantId,
         message_type: String,
+    },
+    /// A recording started capturing the room.
+    #[cfg(feature = "recording")]
+    RecordingStarted {
+        recording_id: RecordingId,
+        room_id: String,
+        manifest_key: ObjectKey,
+    },
+    /// A recording stopped and its files and final manifest are stored.
+    #[cfg(feature = "recording")]
+    RecordingFinished {
+        recording_id: RecordingId,
+        room_id: String,
+        manifest_key: ObjectKey,
+    },
+    /// A recording failed; the chunks stored so far are kept.
+    #[cfg(feature = "recording")]
+    RecordingFailed {
+        recording_id: RecordingId,
+        room_id: String,
+        reason: String,
+        manifest_key: ObjectKey,
     },
 }

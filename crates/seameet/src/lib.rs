@@ -95,6 +95,11 @@ pub use apps::{
     AttachError, AttachedApp, Fingerprint, FrameDecryptor, FrameError, KeyError, SystemApps,
     SystemIdentityKey,
 };
+#[cfg(feature = "recording")]
+pub use recording::{
+    FinalizeError, FsSink, Manifest, ObjectKey, RecordingError, RecordingSink, Recordings,
+    SinkError,
+};
 #[cfg(feature = "sfu")]
 pub use server::{ConnectionHandler, SeaMeetServer, SeaMeetServerBuilder, ShutdownHandle};
 #[cfg(feature = "sfu")]

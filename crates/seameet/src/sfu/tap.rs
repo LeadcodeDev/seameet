@@ -16,7 +16,7 @@ use tokio::sync::mpsc::{self, error::TrySendError};
 #[cfg(feature = "recording")]
 use tracing::warn;
 
-#[allow(dead_code)]
+#[cfg_attr(not(feature = "recording"), allow(dead_code))]
 pub(crate) struct TappedPacket {
     pub from: ParticipantId,
     pub ssrc: u32,
@@ -50,22 +50,26 @@ pub(crate) fn tap_audio(
 }
 
 #[cfg(feature = "recording")]
-#[allow(dead_code)]
 pub(crate) const TAP_CAPACITY: usize = 4096;
 
 #[cfg(feature = "recording")]
-#[allow(dead_code)]
 pub(crate) struct RosterSnapshot {
     pub at: tokio::time::Instant,
     pub participants: Vec<ParticipantStatus>,
 }
 
 #[cfg(feature = "recording")]
-#[allow(dead_code)]
 pub(crate) enum IngestMsg {
     Packet(TappedPacket),
     Roster(RosterSnapshot),
     Stop { at: tokio::time::Instant },
+}
+
+#[cfg(feature = "recording")]
+enum Offered {
+    Sent,
+    Dropped(Option<(Arc<str>, u64)>),
+    Closed,
 }
 
 #[cfg(feature = "recording")]
@@ -77,7 +81,6 @@ pub(crate) struct TapSender {
 
 #[cfg(feature = "recording")]
 impl TapSender {
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(tx: mpsc::Sender<IngestMsg>, dropped: Arc<AtomicU64>, room_id: &str) -> Self {
         Self {
             tx,
@@ -86,13 +89,15 @@ impl TapSender {
         }
     }
 
-    fn send(&self, msg: IngestMsg) {
-        if let Err(TrySendError::Full(_)) = self.tx.try_send(msg) {
-            let previous = self.dropped.fetch_add(1, Ordering::Relaxed);
-            let dropped = previous + 1;
-            if previous == 0 || dropped.is_multiple_of(1000) {
-                let room = &*self.room_id;
-                warn!(room, dropped, "recording tap full, audio packet dropped");
+    fn send(&self, msg: IngestMsg) -> Offered {
+        match self.tx.try_send(msg) {
+            Ok(()) => Offered::Sent,
+            Err(TrySendError::Closed(_)) => Offered::Closed,
+            Err(TrySendError::Full(_)) => {
+                let previous = self.dropped.fetch_add(1, Ordering::Relaxed);
+                let dropped = previous + 1;
+                let log = previous == 0 || dropped.is_multiple_of(1000);
+                Offered::Dropped(log.then(|| (Arc::clone(&self.room_id), dropped)))
             }
         }
     }
@@ -112,12 +117,24 @@ impl RoomTap {
         if !self.active.load(Ordering::Relaxed) {
             return;
         }
-        if let Some(sender) = self.lock().as_ref() {
-            sender.send(IngestMsg::Packet(packet()));
+        let offered = {
+            let mut slot = self.lock();
+            let Some(sender) = slot.as_ref() else {
+                return;
+            };
+            let offered = sender.send(IngestMsg::Packet(packet()));
+            if let Offered::Closed = offered {
+                self.active.store(false, Ordering::Relaxed);
+                slot.take();
+            }
+            offered
+        };
+        if let Offered::Dropped(Some((room, dropped))) = offered {
+            let room = &*room;
+            warn!(room, dropped, "recording tap full, audio packet dropped");
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn install(&self, sender: TapSender) -> bool {
         let mut slot = self.lock();
         if slot.is_some() {
@@ -128,7 +145,6 @@ impl RoomTap {
         true
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn clear(&self) {
         let mut slot = self.lock();
         self.active.store(false, Ordering::Relaxed);
@@ -233,6 +249,16 @@ mod tests {
         tap.clear();
         assert!(!tap.is_active());
         assert!(rx.recv().await.is_none());
+    }
+
+    #[test]
+    fn closed_channel_deactivates_the_tap() {
+        let (tap, rx, _) = installed(8);
+        drop(rx);
+        tap.offer(packet);
+        assert!(!tap.is_active());
+        let (tx, _rx) = mpsc::channel(8);
+        assert!(tap.install(TapSender::new(tx, Arc::new(AtomicU64::new(0)), "room")));
     }
 
     #[test]
