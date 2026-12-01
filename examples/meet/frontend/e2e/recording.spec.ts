@@ -1,9 +1,10 @@
 import { test, expect } from '@playwright/test'
 import fs from 'node:fs'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { joinRoomWithMedia } from './helpers/room'
 
-const RECORDINGS_DIR = path.resolve(import.meta.dirname, '../../../../target/e2e-recordings')
+const RECORDINGS_DIR = fileURLToPath(new URL('../../../../target/e2e-recordings', import.meta.url))
 
 type TrackJson = {
   display_name: string | null
@@ -22,6 +23,8 @@ type ManifestJson = {
   tracks: TrackJson[]
 }
 
+let lastParseError = ''
+
 function findManifest(room: string): { manifest: ManifestJson; dir: string } | null {
   if (!fs.existsSync(RECORDINGS_DIR)) return null
   for (const entry of fs.readdirSync(RECORDINGS_DIR)) {
@@ -32,7 +35,8 @@ function findManifest(room: string): { manifest: ManifestJson; dir: string } | n
       if (manifest.room_id === room && manifest.status === 'complete') {
         return { manifest, dir: path.join(RECORDINGS_DIR, entry) }
       }
-    } catch {
+    } catch (e) {
+      lastParseError = `${file}: ${String(e)}`
       continue
     }
   }
@@ -68,7 +72,10 @@ test('three participants are recorded with one decrypted track each', async ({ b
     }
 
     await expect
-      .poll(() => findManifest(room) !== null, { timeout: 20_000 })
+      .poll(() => findManifest(room) !== null, {
+        timeout: 20_000,
+        message: `no complete manifest for ${room} in ${RECORDINGS_DIR}; last parse error: ${lastParseError || 'none'}`,
+      })
       .toBe(true)
     const found = findManifest(room)
     expect(found).not.toBeNull()

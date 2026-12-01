@@ -222,6 +222,11 @@ async fn main() {
         info!(bucket = %cfg.bucket, endpoint = ?cfg.endpoint, "recording: S3 sink");
         builder = builder.recording_sink(S3Sink::new(cfg).expect("S3 recording sink"));
     } else {
+        if var("SEAMEET_RECORDING_S3_BUCKET").is_ok_and(|b| !b.is_empty()) {
+            warn!(
+                "SEAMEET_RECORDING_S3_BUCKET is set but ACCESS_KEY_ID or SECRET_ACCESS_KEY is missing or empty; recording to the filesystem"
+            );
+        }
         builder = fs_recording(builder);
     }
     #[cfg(not(feature = "s3"))]
