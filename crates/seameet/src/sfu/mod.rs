@@ -416,7 +416,7 @@ impl SignalingHooks for SfuServer {
                 let audio_inflight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 let video_inflight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 let udp_inflight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                let ice_ufrag: Arc<str> = rtc.direct_api().local_ice_credentials().ufrag.into();
+                let ice_ufrag = media::shared_ufrag(&mut rtc);
                 let sfu_peer = SfuPeer {
                     cmd_tx,
                     ws_tx: self_tx.clone(),
@@ -424,7 +424,7 @@ impl SignalingHooks for SfuServer {
                     audio_inflight: std::sync::Arc::clone(&audio_inflight),
                     video_inflight: std::sync::Arc::clone(&video_inflight),
                     udp_inflight: std::sync::Arc::clone(&udp_inflight),
-                    ice_ufrag,
+                    ice_ufrag: Arc::clone(&ice_ufrag),
                 };
                 {
                     let mut p = room_peers.write().await;
@@ -468,6 +468,7 @@ impl SignalingHooks for SfuServer {
                         audio_inflight,
                         video_inflight,
                         udp_inflight,
+                        ice_ufrag,
                         peers_clone,
                         routes_clone,
                         own_audio_pt.unwrap_or(111),
@@ -1075,7 +1076,7 @@ mod tests {
                 audio_inflight: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 video_inflight: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 udp_inflight: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                ice_ufrag: "test".into(),
+                ice_ufrag: std::sync::Arc::new(std::sync::RwLock::new("test".into())),
             };
 
             let rooms = self.hooks.rooms.read().await;

@@ -96,8 +96,10 @@ pub struct SfuPeer {
     /// Used to gate video forwarding without affecting control commands or audio.
     pub video_inflight: Arc<AtomicUsize>,
     pub udp_inflight: Arc<AtomicUsize>,
-    pub ice_ufrag: Arc<str>,
+    pub ice_ufrag: SharedUfrag,
 }
+
+pub type SharedUfrag = Arc<std::sync::RwLock<Arc<str>>>;
 
 pub type Peers = Arc<RwLock<HashMap<ParticipantId, SfuPeer>>>;
 /// Maps remote UDP address → ParticipantId for efficient packet routing.
@@ -156,6 +158,28 @@ const STUN_PER_SOURCE: u32 = 20;
 const STUN_WINDOW: Duration = Duration::from_secs(1);
 const STUN_SOURCES_CAP: usize = 4096;
 
+pub(crate) fn shared_ufrag(rtc: &mut Rtc) -> SharedUfrag {
+    Arc::new(std::sync::RwLock::new(
+        rtc.direct_api().local_ice_credentials().ufrag.into(),
+    ))
+}
+
+fn ufrag_matches(shared: &std::sync::RwLock<Arc<str>>, ufrag: &[u8]) -> bool {
+    let current = shared
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    current.as_bytes() == ufrag
+}
+
+fn sync_local_ufrag(rtc: &mut Rtc, shared: &std::sync::RwLock<Arc<str>>) {
+    let ufrag = rtc.direct_api().local_ice_credentials().ufrag;
+    if !ufrag_matches(shared, ufrag.as_bytes()) {
+        *shared
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = ufrag.into();
+    }
+}
+
 fn stun_local_ufrag(data: &[u8]) -> Option<&[u8]> {
     let body = usize::from(u16::from_be_bytes(data.get(2..4)?.try_into().ok()?));
     let data = data.get(..STUN_HEADER_LEN + body)?;
@@ -182,18 +206,7 @@ struct StunLimiter {
 impl StunLimiter {
     fn allow(&mut self, source: SocketAddr, now: Instant) -> bool {
         if self.sources.len() >= STUN_SOURCES_CAP && !self.sources.contains_key(&source) {
-            if self
-                .pruned_at
-                .is_some_and(|t| now.saturating_duration_since(t) < STUN_WINDOW)
-            {
-                return false;
-            }
-            self.pruned_at = Some(now);
-            self.sources
-                .retain(|_, (start, _)| now.saturating_duration_since(*start) < STUN_WINDOW);
-            if self.sources.len() >= STUN_SOURCES_CAP {
-                return false;
-            }
+            self.make_room(now);
         }
         let (start, count) = self.sources.entry(source).or_insert((now, 0));
         if now.saturating_duration_since(*start) >= STUN_WINDOW {
@@ -205,6 +218,22 @@ impl StunLimiter {
         }
         *count += 1;
         true
+    }
+
+    fn make_room(&mut self, now: Instant) {
+        if !self
+            .pruned_at
+            .is_some_and(|t| now.saturating_duration_since(t) < STUN_WINDOW)
+        {
+            self.pruned_at = Some(now);
+            self.sources
+                .retain(|_, (start, _)| now.saturating_duration_since(*start) < STUN_WINDOW);
+        }
+        if self.sources.len() >= STUN_SOURCES_CAP {
+            if let Some(evicted) = self.sources.keys().next().copied() {
+                self.sources.remove(&evicted);
+            }
+        }
     }
 }
 
@@ -225,10 +254,12 @@ pub async fn udp_reader(socket: Arc<UdpSocket>, peers: Peers, routes: RouteTable
         let p = peers.read().await;
         let peer = match target_pid {
             Some(pid) => p.get(&pid),
-            None if is_stun(data) && limiter.allow(source, Instant::now()) => {
-                stun_local_ufrag(data)
-                    .and_then(|ufrag| p.values().find(|peer| peer.ice_ufrag.as_bytes() == ufrag))
-            }
+            None if is_stun(data) => stun_local_ufrag(data)
+                .and_then(|ufrag| {
+                    p.values()
+                        .find(|peer| ufrag_matches(&peer.ice_ufrag, ufrag))
+                })
+                .filter(|_| limiter.allow(source, Instant::now())),
             None => None,
         };
         if let Some(peer) = peer {
@@ -292,6 +323,7 @@ pub async fn run_media(
     audio_inflight: Arc<AtomicUsize>,
     video_inflight: Arc<AtomicUsize>,
     udp_inflight: Arc<AtomicUsize>,
+    ice_ufrag: SharedUfrag,
     peers: Peers,
     routes: RouteTable,
     own_audio_pt: u8,
@@ -591,6 +623,7 @@ pub async fn run_media(
                             &mut rtc, &socket, &pid, sdp,
                             reply_tx, &mut all_mids,
                         );
+                        sync_local_ufrag(&mut rtc, &ice_ufrag);
                         // Update own mids if needed.
                         for (mid, kind) in &new_mids {
                             match kind {
@@ -1606,7 +1639,7 @@ mod tests {
             audio_inflight: Arc::new(AtomicUsize::new(0)),
             video_inflight: Arc::new(AtomicUsize::new(0)),
             udp_inflight: Arc::new(AtomicUsize::new(0)),
-            ice_ufrag: ufrag.into(),
+            ice_ufrag: Arc::new(std::sync::RwLock::new(ufrag.into())),
         };
         (peer, cmd_rx)
     }
@@ -1660,6 +1693,7 @@ mod tests {
                 Arc::new(AtomicUsize::new(0)),
                 Arc::new(AtomicUsize::new(0)),
                 Arc::new(AtomicUsize::new(0)),
+                Arc::new(std::sync::RwLock::new("x".into())),
                 peers,
                 routes,
                 audio_pt,
@@ -1726,10 +1760,73 @@ mod tests {
         for i in 0..STUN_SOURCES_CAP {
             assert!(limiter.allow(source(i), t0));
         }
-        assert!(!limiter.allow(source(STUN_SOURCES_CAP), t0));
+        assert!(limiter.allow(source(STUN_SOURCES_CAP), t0));
         assert!(limiter.sources.len() <= STUN_SOURCES_CAP);
-        assert!(limiter.allow(source(STUN_SOURCES_CAP), t0 + STUN_WINDOW));
+        assert!(limiter.allow(source(STUN_SOURCES_CAP + 1), t0 + STUN_WINDOW));
         assert!(limiter.sources.len() <= STUN_SOURCES_CAP);
+    }
+
+    #[test]
+    fn stun_limiter_admits_new_sources_while_old_ones_stay_busy() {
+        let t0 = Instant::now();
+        let mut limiter = StunLimiter::default();
+        let source = |i: usize| SocketAddr::from(([10, 0, (i >> 8) as u8, i as u8], 1));
+        for step in 0..3u32 {
+            let now = t0 + STUN_WINDOW * step;
+            for i in 0..STUN_SOURCES_CAP {
+                limiter.allow(source(i), now);
+            }
+            let fresh = SocketAddr::from(([192, 168, 0, 1], 5000 + step as u16));
+            assert!(limiter.allow(fresh, now));
+            assert!(limiter.sources.len() <= STUN_SOURCES_CAP);
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_ice_restart_updates_the_routed_ufrag() {
+        use str0m::media::Direction;
+        let mut browser = str0m::Rtc::builder().build();
+        let mut changes = browser.sdp_api();
+        changes.add_media(MediaKind::Audio, Direction::SendRecv, None, None);
+        let (offer, pending) = changes.apply().unwrap();
+        let mut server = str0m::RtcConfig::new().build();
+        let answer = server.sdp_api().accept_offer(offer).unwrap();
+        browser.sdp_api().accept_answer(pending, answer).unwrap();
+        let shared = shared_ufrag(&mut server);
+        let before: Arc<str> = Arc::clone(&shared.read().unwrap());
+
+        let mut changes = browser.sdp_api();
+        changes.ice_restart(false);
+        let (offer, _) = changes.apply().unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let mut all_mids = Vec::new();
+        handle_renegotiation(
+            &mut server,
+            &socket,
+            &pid(1),
+            offer.to_sdp_string(),
+            reply_tx,
+            &mut all_mids,
+        );
+        sync_local_ufrag(&mut server, &shared);
+        let after: Arc<str> = Arc::clone(&shared.read().unwrap());
+        assert_ne!(before, after);
+        assert!(reply_rx
+            .await
+            .unwrap()
+            .contains(&format!("a=ice-ufrag:{after}\r\n")));
+
+        let reader_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let server_addr = reader_socket.local_addr().unwrap();
+        let (mut peer, mut rx) = test_peer("unused");
+        peer.ice_ufrag = Arc::clone(&shared);
+        let peers: Peers = Arc::new(RwLock::new(HashMap::from([(pid(1), peer)])));
+        tokio::spawn(udp_reader(reader_socket, peers, Arc::new(DashMap::new())));
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let check = stun_binding_for(format!("{after}:cli").as_bytes());
+        client.send_to(&check, server_addr).await.unwrap();
+        assert_eq!(recv_udp(&mut rx).await, check);
     }
 
     async fn recv_udp(rx: &mut mpsc::UnboundedReceiver<PeerCmd>) -> Vec<u8> {
