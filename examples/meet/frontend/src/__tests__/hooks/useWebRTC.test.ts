@@ -826,6 +826,58 @@ describe('useWebRTC recovery', () => {
   })
 })
 
+describe('useWebRTC screen share across a rebuild (#43)', () => {
+  const answer = async (result: { current: ReturnType<typeof useWebRTC> }) => {
+    await act(async () => {
+      result.current.handleMessage({ type: 'answer', from: 'server', to: 'p1', room_id: 'room-1', sdp: 'a' })
+      await new Promise(r => setTimeout(r, 20))
+    })
+  }
+  const ready = async (result: { current: ReturnType<typeof useWebRTC> }) => {
+    await act(async () => {
+      result.current.handleMessage({ type: 'ready', room_id: 'room-1', initiator: true, peers: [] })
+      await new Promise(r => setTimeout(r, 20))
+    })
+  }
+
+  it('restarts a live screen share on the new connection', async () => {
+    const { result, signaling } = renderWebRTC()
+    await ready(result)
+    await answer(result)
+    const screen = createMockStream(['video']) as unknown as MediaStream
+    await act(async () => { await result.current.startScreenShare(screen) })
+    await answer(result)
+    const startsBefore = signaling._sent.filter(m => m.type === 'screen_share_started').length
+
+    await ready(result)
+    expect(result.current.localScreenStream).toBeNull()
+    await answer(result)
+    await answer(result)
+
+    expect(signaling._sent.filter(m => m.type === 'screen_share_started').length).toBe(startsBefore + 1)
+    expect(result.current.localScreenStream).toBe(screen)
+    const pc = MockRTCPeerConnection.instances.at(-1)!
+    expect(pc.getTransceivers().some(t => t.sender.track === screen.getVideoTracks()[0])).toBe(true)
+  })
+
+  it('does not restart a screen share whose track ended', async () => {
+    const { result, signaling } = renderWebRTC()
+    await ready(result)
+    await answer(result)
+    const screen = createMockStream(['video']) as unknown as MediaStream
+    await act(async () => { await result.current.startScreenShare(screen) })
+    await answer(result)
+    screen.getVideoTracks()[0].stop()
+    const startsBefore = signaling._sent.filter(m => m.type === 'screen_share_started').length
+
+    await ready(result)
+    await answer(result)
+
+    expect(signaling._sent.filter(m => m.type === 'screen_share_started').length).toBe(startsBefore)
+    expect(result.current.localScreenStream).toBeNull()
+  })
+})
+
 describe('clampToBwe', () => {
   it('returns base when no BWE cap', () => {
     expect(clampToBwe(800_000, null)).toBe(800_000)

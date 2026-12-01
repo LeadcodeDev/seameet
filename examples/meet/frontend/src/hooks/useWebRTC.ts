@@ -91,6 +91,11 @@ export function useWebRTC({
   const localAudioTransceiverRef = useRef<RTCRtpTransceiver | null>(null)
   const localVideoTransceiverRef = useRef<RTCRtpTransceiver | null>(null)
   const [localScreenStream, setLocalScreenStream] = useState<MediaStream | null>(null)
+  const localScreenStreamRef = useRef<MediaStream | null>(null)
+  // A screen share that was live when the PeerConnection was rebuilt; it is
+  // started again once the new connection's initial answer is applied.
+  const screenShareToResumeRef = useRef<MediaStream | null>(null)
+  const startScreenShareRef = useRef<(stream: MediaStream) => Promise<void>>(async () => {})
 
   const routedMidsRef = useRef<Map<string, { audioMid: string; videoMid: string }>>(new Map())
 
@@ -356,6 +361,12 @@ export function useWebRTC({
     remotePeersRef.current.clear()
     routedMidsRef.current.clear()
     clearIceRestart()
+    const sharedScreen = localScreenStreamRef.current
+    screenTransceiverRef.current = null
+    localScreenStreamRef.current = null
+    setLocalScreenStream(null)
+    screenShareToResumeRef.current =
+      sharedScreen?.getVideoTracks().some(t => t.readyState === 'live') ? sharedScreen : null
     updateRemotePeersState()
 
     const pc = new RTCPeerConnection({
@@ -547,6 +558,11 @@ export function useWebRTC({
       try {
         await pc.setRemoteDescription({ type: 'answer', sdp: data.sdp })
         console.log('[WebRTC] answer applied')
+        const resume = screenShareToResumeRef.current
+        if (resume) {
+          screenShareToResumeRef.current = null
+          queueMicrotask(() => { void startScreenShareRef.current(resume) })
+        }
         const buffered = pendingIceRef.current
         pendingIceRef.current = []
         for (const init of buffered) {
@@ -733,6 +749,7 @@ export function useWebRTC({
       })
     }
 
+    localScreenStreamRef.current = screenStream
     setLocalScreenStream(screenStream)
     // Send signal BEFORE renegotiation so the SFU sets screen_share_active
     // before processing the renegotiation that adds the screen mid.
@@ -768,10 +785,14 @@ export function useWebRTC({
       } catch { /* ignore */ }
     }
     screenTransceiverRef.current = null
+    localScreenStreamRef.current = null
+    screenShareToResumeRef.current = null
     setLocalScreenStream(null)
     await renegotiate()
     console.log('[WebRTC] screen share stopped')
   }, [renegotiate])
+
+  startScreenShareRef.current = startScreenShare
 
   // Process message queue sequentially (like browser-demo's await handleSignalingMessage)
   const drainQueue = useCallback(async () => {
