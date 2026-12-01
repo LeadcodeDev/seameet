@@ -61,6 +61,8 @@ mod server;
 #[cfg(feature = "sfu")]
 mod server_event;
 #[cfg(feature = "sfu")]
+mod server_stats;
+#[cfg(feature = "sfu")]
 mod sfu;
 
 // ── Ids, errors, events ─────────────────────────────────────────────────
@@ -108,6 +110,8 @@ pub use server::{
 };
 #[cfg(feature = "sfu")]
 pub use server_event::ServerEvent;
+#[cfg(feature = "sfu")]
+pub use server_stats::ServerStats;
 
 // ── Experimental in-process Room (feature `room`) ───────────────────────
 

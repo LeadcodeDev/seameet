@@ -334,6 +334,11 @@ impl SignalingState {
         self.e2ee_required = required;
     }
 
+    pub(crate) fn occupancy(&self) -> (usize, usize) {
+        let participants = self.rooms.values().map(|r| r.members.len()).sum();
+        (self.rooms.len(), participants)
+    }
+
     /// Whether E2EE is mandatory for this server.
     pub fn e2ee_required(&self) -> bool {
         self.e2ee_required
