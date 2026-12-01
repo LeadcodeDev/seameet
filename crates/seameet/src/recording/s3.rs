@@ -1,0 +1,148 @@
+use std::sync::Arc;
+
+use bytes::Bytes;
+use futures_util::TryStreamExt;
+use object_store::aws::{AmazonS3, AmazonS3Builder};
+use object_store::buffered::BufWriter;
+use object_store::path::Path;
+use object_store::{Error as StoreError, ObjectStore, ObjectStoreExt, PutPayload};
+use tokio::io::AsyncWriteExt;
+
+use super::key::ObjectKey;
+use super::sink::{RecordingSink, SinkError, SinkWriter};
+
+const WRITER_CAPACITY: usize = 5 << 20;
+
+/// Connection settings of an [`S3Sink`].
+#[derive(Debug, Clone)]
+pub struct S3SinkConfig {
+    /// Bucket holding the recordings.
+    pub bucket: String,
+    /// Region used to sign requests.
+    pub region: String,
+    /// Custom endpoint; when set, requests are path-style.
+    pub endpoint: Option<String>,
+    /// Access key id.
+    pub access_key_id: String,
+    /// Secret access key.
+    pub secret_access_key: String,
+    /// Allows a plain `http` endpoint.
+    pub allow_http: bool,
+    /// Path prepended to every key.
+    pub prefix: Option<String>,
+}
+
+/// Sink storing objects in an S3-compatible bucket.
+pub struct S3Sink {
+    store: Arc<AmazonS3>,
+    prefix: Option<Path>,
+}
+
+/// Streamed upload: a single PUT when small, a multipart upload otherwise.
+pub struct S3Writer {
+    inner: BufWriter,
+    key: ObjectKey,
+}
+
+fn backend(e: StoreError) -> SinkError {
+    SinkError::Backend(Box::new(e))
+}
+
+fn lookup(key: &ObjectKey, e: StoreError) -> SinkError {
+    match e {
+        StoreError::NotFound { .. } => SinkError::NotFound(key.clone()),
+        e => backend(e),
+    }
+}
+
+impl S3Sink {
+    /// Builds a sink from `config`.
+    pub fn new(config: S3SinkConfig) -> Result<Self, SinkError> {
+        let mut builder = AmazonS3Builder::new()
+            .with_bucket_name(config.bucket)
+            .with_region(config.region)
+            .with_access_key_id(config.access_key_id)
+            .with_secret_access_key(config.secret_access_key)
+            .with_allow_http(config.allow_http);
+        if let Some(endpoint) = config.endpoint {
+            builder = builder
+                .with_endpoint(endpoint)
+                .with_virtual_hosted_style_request(false);
+        }
+        let prefix = config
+            .prefix
+            .as_deref()
+            .map(Path::parse)
+            .transpose()
+            .map_err(|e| SinkError::Backend(Box::new(e)))?;
+        Ok(Self {
+            store: Arc::new(builder.build().map_err(backend)?),
+            prefix,
+        })
+    }
+
+    fn path(&self, key: &ObjectKey) -> Path {
+        match &self.prefix {
+            Some(prefix) => Path::from(format!("{prefix}/{key}")),
+            None => Path::from(key.as_str()),
+        }
+    }
+}
+
+impl RecordingSink for S3Sink {
+    type Writer = S3Writer;
+
+    async fn put(&self, key: &ObjectKey, body: Bytes) -> Result<(), SinkError> {
+        self.store
+            .put(&self.path(key), PutPayload::from(body))
+            .await
+            .map(drop)
+            .map_err(backend)
+    }
+
+    async fn get(&self, key: &ObjectKey) -> Result<Bytes, SinkError> {
+        let result = self
+            .store
+            .get(&self.path(key))
+            .await
+            .map_err(|e| lookup(key, e))?;
+        result.bytes().await.map_err(|e| lookup(key, e))
+    }
+
+    async fn create(&self, key: &ObjectKey) -> Result<S3Writer, SinkError> {
+        let store: Arc<dyn ObjectStore> = self.store.clone();
+        Ok(S3Writer {
+            inner: BufWriter::with_capacity(store, self.path(key), WRITER_CAPACITY),
+            key: key.clone(),
+        })
+    }
+
+    async fn delete_prefix(&self, prefix: &ObjectKey) -> Result<(), SinkError> {
+        let path = self.path(prefix);
+        let mut listing = self.store.list(Some(&path));
+        while let Some(meta) = listing.try_next().await.map_err(backend)? {
+            self.store.delete(&meta.location).await.map_err(backend)?;
+        }
+        Ok(())
+    }
+}
+
+impl SinkWriter for S3Writer {
+    async fn write(&mut self, chunk: Bytes) -> Result<(), SinkError> {
+        self.inner
+            .put(chunk)
+            .await
+            .map_err(|e| lookup(&self.key, e))
+    }
+
+    async fn finish(mut self) -> Result<(), SinkError> {
+        self.inner
+            .shutdown()
+            .await
+            .map_err(|e| SinkError::Backend(Box::new(e)))
+    }
+
+    async fn abort(mut self) -> Result<(), SinkError> {
+        self.inner.abort().await.map_err(backend)
+    }
+}

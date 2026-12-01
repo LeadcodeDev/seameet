@@ -7,6 +7,8 @@ mod ingest;
 mod key;
 mod manifest;
 mod opus;
+#[cfg(feature = "recording-s3")]
+mod s3;
 mod sink;
 mod storage;
 mod supervisor;
@@ -28,6 +30,8 @@ pub use manifest::{
     Chunk, Event, EventKind, Manifest, ManifestStatus, Presence, RecorderInfo, Segment, Track,
     TrackStatus,
 };
+#[cfg(feature = "recording-s3")]
+pub use s3::{S3Sink, S3SinkConfig, S3Writer};
 pub use sink::{RecordingSink, SinkError, SinkWriter};
 
 use crate::apps::SystemApps;
