@@ -23,7 +23,7 @@ COPY --from=builder /build/target/release/meet /usr/local/bin/meet
 EXPOSE 3001/tcp
 EXPOSE 10000/udp
 
-ENV RUST_LOG=meet=info,str0m=warn
+ENV RUST_LOG=meet=info,seameet=info,tower_http=info,str0m=warn,str0m::rtp_=error
 
 # Production note: this image listens on plain ws://0.0.0.0:3001. Terminate
 # TLS upstream (nginx, Caddy, ALB, …) and forward to this container. Set

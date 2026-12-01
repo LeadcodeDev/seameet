@@ -12,6 +12,7 @@ use seameet::recording::FsSink;
 #[cfg(feature = "s3")]
 use seameet::recording::{S3Sink, S3SinkConfig};
 use seameet::{ParticipantId, Role, SeaMeetServer, SeaMeetServerBuilder};
+use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -123,15 +124,25 @@ fn fs_recording(builder: SeaMeetServerBuilder) -> SeaMeetServerBuilder {
     builder.recording_sink(FsSink::new(dir))
 }
 
+const DEFAULT_LOG_FILTER: &str =
+    "meet=info,seameet=info,tower_http=info,str0m=warn,str0m::rtp_=error";
+
+async fn drain_events<T: Clone>(mut events: broadcast::Receiver<T>, mut on_event: impl FnMut(T)) {
+    loop {
+        match events.recv().await {
+            Ok(event) => on_event(event),
+            Err(RecvError::Lagged(skipped)) => warn!(skipped, "server events lagged"),
+            Err(RecvError::Closed) => break,
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                "meet=info,tower_http=info,str0m=warn,str0m::rtp_=error"
-                    .parse()
-                    .expect("filter")
-            }),
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| DEFAULT_LOG_FILTER.parse().expect("filter")),
         )
         .init();
 
@@ -246,12 +257,7 @@ async fn main() {
     info!("UDP  → 0.0.0.0:{}", server.udp_port());
 
     // ── Background: SFU events ─────────────────────────────────────────
-    let mut events = server.events();
-    tokio::spawn(async move {
-        while let Ok(event) = events.recv().await {
-            info!(?event);
-        }
-    });
+    tokio::spawn(drain_events(server.events(), |event| info!(?event)));
 
     // ── HTTP server ────────────────────────────────────────────────────
     let origins =
@@ -299,8 +305,40 @@ async fn shutdown_signal() {
     info!("shutting down");
 }
 
-#[cfg(all(test, feature = "s3"))]
+#[cfg(test)]
 mod tests {
+    use super::{drain_events, DEFAULT_LOG_FILTER};
+    use tokio::sync::broadcast;
+    use tracing::Level;
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::EnvFilter;
+
+    #[test]
+    fn default_filter_shows_library_info() {
+        let filter: EnvFilter = DEFAULT_LOG_FILTER.parse().unwrap();
+        let subscriber = tracing_subscriber::registry().with(filter);
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(tracing::enabled!(target: "seameet::recording", Level::INFO));
+            assert!(tracing::enabled!(target: "seameet", Level::WARN));
+            assert!(!tracing::enabled!(target: "str0m", Level::INFO));
+        });
+    }
+
+    #[tokio::test]
+    async fn event_loop_survives_lag() {
+        let (tx, rx) = broadcast::channel(1);
+        tx.send(1).unwrap();
+        tx.send(2).unwrap();
+        tx.send(3).unwrap();
+        drop(tx);
+        let mut seen = Vec::new();
+        drain_events(rx, |event| seen.push(event)).await;
+        assert_eq!(seen, vec![3]);
+    }
+}
+
+#[cfg(all(test, feature = "s3"))]
+mod s3_tests {
     use super::s3_config;
     use std::collections::HashMap;
 
