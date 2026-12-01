@@ -71,3 +71,28 @@ export default defineConfig([
   },
 ])
 ```
+
+## Recording
+
+The example server records rooms per speaker. A host starts and stops a recording with the Record button. By default recordings go to the filesystem.
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `SEAMEET_RECORDING_DIR` | Filesystem sink root | `recordings` |
+| `SEAMEET_RECORDING_S3_BUCKET` | S3 bucket (requires `--features s3`) | unset |
+| `SEAMEET_RECORDING_S3_ENDPOINT` | Custom endpoint, for example `http://127.0.0.1:9000` | unset |
+| `SEAMEET_RECORDING_S3_REGION` | Signing region | `us-east-1` |
+| `SEAMEET_RECORDING_S3_ACCESS_KEY_ID` | Access key id | unset |
+| `SEAMEET_RECORDING_S3_SECRET_ACCESS_KEY` | Secret access key | unset |
+| `SEAMEET_RECORDING_S3_PREFIX` | Key prefix | unset |
+
+S3 is used only when the bucket and both keys are set. To try it against a local RustFS:
+
+```bash
+docker compose up -d rustfs && docker compose run --rm rustfs-init
+SEAMEET_RECORDING_S3_BUCKET=seameet \
+SEAMEET_RECORDING_S3_ENDPOINT=http://127.0.0.1:9000 \
+SEAMEET_RECORDING_S3_ACCESS_KEY_ID=seameet \
+SEAMEET_RECORDING_S3_SECRET_ACCESS_KEY=seameet-secret \
+cargo run -p meet --features s3
+```

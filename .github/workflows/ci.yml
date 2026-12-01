@@ -44,7 +44,7 @@ jobs:
         run: cargo fmt --all -- --check
       - name: clippy
         if: matrix.task == 'clippy'
-        run: cargo clippy --workspace --all-targets --locked --features seameet/room,seameet/recording-s3 -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked --features seameet/room,seameet/recording-s3,meet/s3 -- -D warnings
       - name: test
         if: matrix.task == 'test'
         run: cargo test --workspace --locked --features seameet/room,seameet/recording
