@@ -21,8 +21,18 @@ use tracing::{info, warn};
 
 // ── Configuration ─────────────────────────────────────────────────────
 
+/// Media socket and ICE candidate addresses. Every address comes from this
+/// configuration: the SFU reads no environment variable and probes no host.
 pub struct SfuConfig {
     pub udp_port: u16,
+    /// Address the UDP media socket binds to. Default: `0.0.0.0`.
+    pub udp_bind_ip: std::net::IpAddr,
+    /// Local address advertised as the host candidate and expected as the
+    /// destination of incoming media. Default: `udp_bind_ip` when it is a
+    /// specific address, otherwise `127.0.0.1`, which only works for clients
+    /// on the same machine.
+    pub host_ip: Option<std::net::IpAddr>,
+    /// Address advertised as an extra candidate, for a server behind NAT.
     pub public_ip: Option<std::net::IpAddr>,
     pub bwe_kbps: Option<u32>,
 }
@@ -31,9 +41,22 @@ impl Default for SfuConfig {
     fn default() -> Self {
         Self {
             udp_port: 10000,
+            udp_bind_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            host_ip: None,
             public_ip: None,
             bwe_kbps: None,
         }
+    }
+}
+
+impl SfuConfig {
+    /// The host candidate address resolved from the configuration.
+    pub fn resolved_host_ip(&self) -> std::net::IpAddr {
+        self.host_ip.unwrap_or(if self.udp_bind_ip.is_unspecified() {
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        } else {
+            self.udp_bind_ip
+        })
     }
 }
 
@@ -76,6 +99,8 @@ pub struct SfuServer {
     next_peer_gen: std::sync::atomic::AtomicU64,
     /// Optional BWE override from SfuConfig (kbps).
     bwe_kbps: Option<u32>,
+    host_ip: std::net::IpAddr,
+    public_ip: Option<std::net::IpAddr>,
     reader_abort: tokio::task::AbortHandle,
     media_tasks: std::sync::Mutex<tokio::task::JoinSet<()>>,
 }
@@ -83,7 +108,14 @@ pub struct SfuServer {
 impl SfuServer {
     pub async fn new(config: SfuConfig) -> Result<Arc<Self>, std::io::Error> {
         let shared_socket =
-            Arc::new(UdpSocket::bind(format!("0.0.0.0:{}", config.udp_port)).await?);
+            Arc::new(UdpSocket::bind((config.udp_bind_ip, config.udp_port)).await?);
+        let host_ip = config.resolved_host_ip();
+        if config.host_ip.is_none() && config.udp_bind_ip.is_unspecified() {
+            warn!(
+                %host_ip,
+                "no host_ip configured: ICE host candidate is loopback, remote clients need public_ip or host_ip"
+            );
+        }
         let udp_local_addr = shared_socket.local_addr()?;
 
         let all_peers: Peers = Arc::new(RwLock::new(HashMap::new()));
@@ -105,6 +137,8 @@ impl SfuServer {
             sessions: Arc::new(RwLock::new(HashMap::new())),
             next_peer_gen: std::sync::atomic::AtomicU64::new(1),
             bwe_kbps: config.bwe_kbps,
+            host_ip,
+            public_ip: config.public_ip,
             reader_abort: reader.abort_handle(),
             media_tasks: std::sync::Mutex::new(tokio::task::JoinSet::new()),
         }))
@@ -222,8 +256,7 @@ impl SignalingHooks for SfuServer {
                 }
 
                 // First offer — build Rtc with shared socket address.
-                let local_ip = local_ip().await;
-                let local_addr: SocketAddr = (local_ip, self.udp_local_addr.port()).into();
+                let local_addr: SocketAddr = (self.host_ip, self.udp_local_addr.port()).into();
 
                 let bwe = self
                     .config_bwe_kbps()
@@ -767,8 +800,7 @@ impl SfuServer {
     }
 
     fn public_ip(&self) -> Option<std::net::IpAddr> {
-        // Check PUBLIC_IP env var at runtime.
-        std::env::var("PUBLIC_IP").ok().and_then(|s| s.parse().ok())
+        self.public_ip
     }
 }
 
@@ -861,6 +893,8 @@ mod tests {
                 sessions: Arc::new(RwLock::new(HashMap::new())),
                 next_peer_gen: std::sync::atomic::AtomicU64::new(1),
                 bwe_kbps: None,
+                host_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                public_ip: None,
                 reader_abort: tokio::spawn(std::future::pending::<()>()).abort_handle(),
                 media_tasks: std::sync::Mutex::new(tokio::task::JoinSet::new()),
             });
@@ -1690,6 +1724,30 @@ mod tests {
         release_media_session(&ctx.hooks.sessions, &ctx.hooks.all_peers, pid(1), 2).await;
         assert!(!ctx.hooks.sessions.read().await.get(&pid(1)).unwrap().has_media_task);
         assert!(!ctx.hooks.all_peers.read().await.contains_key(&pid(1)));
+    }
+
+    #[test]
+    fn test_host_ip_comes_from_config() {
+        let mut config = SfuConfig::default();
+        assert_eq!(config.resolved_host_ip(), std::net::IpAddr::from([127, 0, 0, 1]));
+        config.udp_bind_ip = std::net::IpAddr::from([10, 0, 0, 5]);
+        assert_eq!(config.resolved_host_ip(), std::net::IpAddr::from([10, 0, 0, 5]));
+        config.host_ip = Some(std::net::IpAddr::from([192, 168, 1, 2]));
+        assert_eq!(config.resolved_host_ip(), std::net::IpAddr::from([192, 168, 1, 2]));
+    }
+
+    #[tokio::test]
+    async fn test_public_ip_is_advertised_without_env() {
+        let config = SfuConfig {
+            udp_port: 0,
+            udp_bind_ip: std::net::IpAddr::from([127, 0, 0, 1]),
+            public_ip: Some(std::net::IpAddr::from([203, 0, 113, 7])),
+            ..Default::default()
+        };
+        let sfu = SfuServer::new(config).await.unwrap();
+        assert_eq!(sfu.public_ip(), Some(std::net::IpAddr::from([203, 0, 113, 7])));
+        assert_eq!(sfu.udp_local_addr().ip(), std::net::IpAddr::from([127, 0, 0, 1]));
+        sfu.shutdown();
     }
 
     #[test]

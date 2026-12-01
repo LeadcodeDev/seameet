@@ -77,6 +77,14 @@ impl AuthProvider for SharedSecretAuth {
     }
 }
 
+/// The address of the interface that routes to the internet, found by
+/// connecting a UDP socket (no packet is sent). Used when `HOST_IP` is unset.
+fn lan_ip() -> Option<std::net::IpAddr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("8.8.8.8:80").ok()?;
+    socket.local_addr().ok().map(|a| a.ip())
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
@@ -134,6 +142,14 @@ async fn main() {
 
     if let Ok(ip) = var("PUBLIC_IP").and_then(|s| s.parse().map_err(|_| VarError::NotPresent)) {
         builder = builder.public_ip(ip);
+    }
+    let host_ip = var("HOST_IP")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .or_else(lan_ip);
+    if let Some(ip) = host_ip {
+        info!(%ip, "ICE host candidate");
+        builder = builder.host_ip(ip);
     }
 
     // The WebSocket `join` goes through the same `AuthProvider` as the HTTP
