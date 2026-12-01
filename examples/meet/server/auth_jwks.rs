@@ -147,9 +147,7 @@ impl JwksAuth {
             .keys
             .read()
             .map_err(|_| "key cache poisoned".to_owned())?;
-        let key = keys
-            .get(&kid)
-            .ok_or_else(|| format!("unknown kid {kid}"))?;
+        let key = keys.get(&kid).ok_or_else(|| format!("unknown kid {kid}"))?;
 
         let mut validation = Validation::new(Algorithm::RS256);
         validation.set_issuer(&[&self.config.issuer]);
@@ -199,7 +197,9 @@ fn parse_jwks(body: &str) -> Result<HashMap<String, DecodingKey>, String> {
             continue;
         }
         let Some(kid) = jwk.kid else { continue };
-        let (Some(n), Some(e)) = (jwk.n, jwk.e) else { continue };
+        let (Some(n), Some(e)) = (jwk.n, jwk.e) else {
+            continue;
+        };
         let key = DecodingKey::from_rsa_components(&n, &e)
             .map_err(|err| format!("jwk {kid} invalid rsa components: {err}"))?;
         out.insert(kid, key);

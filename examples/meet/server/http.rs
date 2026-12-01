@@ -93,10 +93,15 @@ async fn create_participant(
     headers: HeaderMap,
     Json(body): Json<CreateParticipantBody>,
 ) -> Response {
-    if room_id.is_empty() || room_id.len() > MAX_ROOM_ID_LEN
+    if room_id.is_empty()
+        || room_id.len() > MAX_ROOM_ID_LEN
         || room_id.chars().any(|c| c.is_control())
     {
-        return error(StatusCode::BAD_REQUEST, "invalid_room_id", "invalid room id");
+        return error(
+            StatusCode::BAD_REQUEST,
+            "invalid_room_id",
+            "invalid room id",
+        );
     }
 
     let display_name = body.display_name.as_deref().map(|name| {
@@ -153,11 +158,7 @@ pub fn authorize_join(
 }
 
 fn error(status: StatusCode, code: &str, message: &str) -> Response {
-    (
-        status,
-        Json(json!({ "error": code, "message": message })),
-    )
-        .into_response()
+    (status, Json(json!({ "error": code, "message": message }))).into_response()
 }
 
 #[cfg(test)]

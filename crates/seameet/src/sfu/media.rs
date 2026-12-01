@@ -4,11 +4,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
-use dashmap::DashMap;
 use crate::domain::ParticipantId;
 use crate::signaling::engine::WsSink;
 use crate::signaling::SdpMessage;
+use bytes::Bytes;
+use dashmap::DashMap;
 use str0m::change::SdpOffer;
 use str0m::media::{MediaKind, Mid};
 use str0m::net::Protocol;
@@ -19,7 +19,10 @@ use tokio::sync::{mpsc, oneshot, RwLock};
 use tracing::{debug, info, warn};
 
 pub enum PeerCmd {
-    UdpPacket { data: Vec<u8>, source: SocketAddr },
+    UdpPacket {
+        data: Vec<u8>,
+        source: SocketAddr,
+    },
     IceCandidate(String),
     Media(ForwardedMedia),
     RequestKeyframe,
@@ -206,7 +209,8 @@ pub async fn run_media(
     // When true, the next new video mid from renegotiation is assigned as screen mid.
     let mut screen_share_pending = false;
     let mut muted = false;
-    let mut muted_peers: std::collections::HashSet<ParticipantId> = std::collections::HashSet::new();
+    let mut muted_peers: std::collections::HashSet<ParticipantId> =
+        std::collections::HashSet::new();
     let mut media_started = false;
     let mut ice_connected = false;
     let mut connected_at: Option<Instant> = None;
@@ -871,8 +875,7 @@ async fn drain_outputs(
                     // Determine screen share by comparing SSRC against the
                     // screen mid's known SSRC (resolved from str0m).
                     let ssrc_raw: u32 = *pkt.header.ssrc;
-                    let is_screen = !is_audio
-                        && (screen_ssrc == Some(ssrc_raw));
+                    let is_screen = !is_audio && (screen_ssrc == Some(ssrc_raw));
 
                     if *rtp_rx_count <= 5 || *rtp_rx_count % 500 == 0 {
                         info!(
@@ -933,7 +936,9 @@ async fn drain_outputs(
                 }
                 Event::EgressBitrateEstimate(bwe) => {
                     let bitrate_bps = match &bwe {
-                        str0m::bwe::BweKind::Twcc(b) | str0m::bwe::BweKind::Remb(_, b) => b.as_u64(),
+                        str0m::bwe::BweKind::Twcc(b) | str0m::bwe::BweKind::Remb(_, b) => {
+                            b.as_u64()
+                        }
                     };
                     info!(participant = %pid, bitrate_bps, "BWE estimate");
                     if last_bwe_notify.elapsed() >= Duration::from_secs(2) {
@@ -957,7 +962,10 @@ async fn drain_outputs(
                 Event::IceConnectionStateChange(state) => {
                     debug!(participant = %pid, ?state, "ICE state");
                     use str0m::IceConnectionState;
-                    if matches!(state, IceConnectionState::Checking | IceConnectionState::New) {
+                    if matches!(
+                        state,
+                        IceConnectionState::Checking | IceConnectionState::New
+                    ) {
                         *ice_connected = false;
                     }
                 }
@@ -1006,17 +1014,13 @@ pub fn needs_renegotiation(
     // Count free audio and video mids (excluding own mids).
     let free_audio = all_mids
         .iter()
-        .filter(|(mid, kind)| {
-            matches!(kind, MediaKind::Audio) && !used_mids.contains(mid)
-        })
+        .filter(|(mid, kind)| matches!(kind, MediaKind::Audio) && !used_mids.contains(mid))
         .count()
         .saturating_sub(own_count.min(1)); // subtract 1 for own audio
 
     let free_video = all_mids
         .iter()
-        .filter(|(mid, kind)| {
-            matches!(kind, MediaKind::Video) && !used_mids.contains(mid)
-        })
+        .filter(|(mid, kind)| matches!(kind, MediaKind::Video) && !used_mids.contains(mid))
         .count()
         .saturating_sub(own_count.saturating_sub(1)); // subtract own video (+ screen if present)
 
@@ -1084,7 +1088,9 @@ fn get_or_create_slot<'a>(
                 .values()
                 .flat_map(|s| {
                     let mut v = vec![s.audio_mid, s.video_mid];
-                    if let Some(sm) = s.screen_mid { v.push(sm); }
+                    if let Some(sm) = s.screen_mid {
+                        v.push(sm);
+                    }
                     v
                 })
                 .collect();
@@ -1109,16 +1115,16 @@ fn get_or_create_slot<'a>(
         .values()
         .flat_map(|s| {
             let mut v = vec![s.audio_mid, s.video_mid];
-            if let Some(sm) = s.screen_mid { v.push(sm); }
+            if let Some(sm) = s.screen_mid {
+                v.push(sm);
+            }
             v
         })
         .collect();
 
     // Find a free audio mid and a free video mid.
     let free_audio = all_mids.iter().find(|(mid, kind)| {
-        matches!(kind, MediaKind::Audio)
-            && Some(*mid) != own_audio_mid
-            && !used_mids.contains(mid)
+        matches!(kind, MediaKind::Audio) && Some(*mid) != own_audio_mid && !used_mids.contains(mid)
     });
     let free_video = all_mids.iter().find(|(mid, kind)| {
         matches!(kind, MediaKind::Video)
@@ -1209,21 +1215,45 @@ fn write_forwarded_rtp(
     mid_seq_watermark: &HashMap<Mid, u64>,
 ) {
     let Some(slot) = get_or_create_slot(
-        media.source_pid, source_slots,
-        all_mids, own_audio_mid, own_video_mid, own_screen_mid, own_audio_pt, own_video_pt,
-        mid_seq_watermark, media.is_screen,
+        media.source_pid,
+        source_slots,
+        all_mids,
+        own_audio_mid,
+        own_video_mid,
+        own_screen_mid,
+        own_audio_pt,
+        own_video_pt,
+        mid_seq_watermark,
+        media.is_screen,
     ) else {
         warn!(source = %media.source_pid, "write_forwarded_rtp: no slot");
         return;
     };
 
     let (mid, next_seq, offset, pt) = if media.is_audio {
-        (slot.audio_mid, &mut slot.audio_tx_seq, &mut slot.audio_seq_offset, slot.audio_pt)
+        (
+            slot.audio_mid,
+            &mut slot.audio_tx_seq,
+            &mut slot.audio_seq_offset,
+            slot.audio_pt,
+        )
     } else if media.is_screen {
-        let Some(screen_mid) = slot.screen_mid else { return };
-        (screen_mid, &mut slot.screen_tx_seq, &mut slot.screen_seq_offset, slot.video_pt)
+        let Some(screen_mid) = slot.screen_mid else {
+            return;
+        };
+        (
+            screen_mid,
+            &mut slot.screen_tx_seq,
+            &mut slot.screen_seq_offset,
+            slot.video_pt,
+        )
     } else {
-        (slot.video_mid, &mut slot.video_tx_seq, &mut slot.video_seq_offset, slot.video_pt)
+        (
+            slot.video_mid,
+            &mut slot.video_tx_seq,
+            &mut slot.video_seq_offset,
+            slot.video_pt,
+        )
     };
 
     let current_seq = map_seq(media.seq_no, next_seq, offset);
@@ -1335,7 +1365,6 @@ pub fn patch_sdp_directions(sdp: &str) -> String {
     result
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1370,7 +1399,18 @@ mod tests {
             (mid("2"), MediaKind::Audio),
             (mid("3"), MediaKind::Video),
         ];
-        get_or_create_slot(pid(7), &mut slots, &all_mids, Some(mid("0")), Some(mid("1")), None, 111, 96, &no_watermarks(), false);
+        get_or_create_slot(
+            pid(7),
+            &mut slots,
+            &all_mids,
+            Some(mid("0")),
+            Some(mid("1")),
+            None,
+            111,
+            96,
+            &no_watermarks(),
+            false,
+        );
         let (ws_tx, mut ws_rx) = WsSink::channel(8);
         let mut announced = HashMap::new();
 
@@ -1400,8 +1440,16 @@ mod tests {
         let mut offset = None;
         assert_eq!(map_seq(5000, &mut next, &mut offset), 100);
         assert_eq!(map_seq(5001, &mut next, &mut offset), 101);
-        assert_eq!(map_seq(5004, &mut next, &mut offset), 104, "a gap stays a gap");
-        assert_eq!(map_seq(5002, &mut next, &mut offset), 102, "a late packet keeps its place");
+        assert_eq!(
+            map_seq(5004, &mut next, &mut offset),
+            104,
+            "a gap stays a gap"
+        );
+        assert_eq!(
+            map_seq(5002, &mut next, &mut offset),
+            102,
+            "a late packet keeps its place"
+        );
         assert_eq!(next, 105);
     }
 
@@ -1565,14 +1613,14 @@ a=recvonly\r\n";
 
     fn make_mids() -> Vec<(Mid, MediaKind)> {
         vec![
-            (mid("0"), MediaKind::Audio),  // own audio
-            (mid("1"), MediaKind::Video),  // own video
-            (mid("2"), MediaKind::Audio),  // slot for peer 1
-            (mid("3"), MediaKind::Video),  // slot for peer 1
-            (mid("4"), MediaKind::Audio),  // slot for peer 2
-            (mid("5"), MediaKind::Video),  // slot for peer 2
-            (mid("6"), MediaKind::Video),  // screen for peer 1
-            (mid("7"), MediaKind::Video),  // screen for peer 2
+            (mid("0"), MediaKind::Audio), // own audio
+            (mid("1"), MediaKind::Video), // own video
+            (mid("2"), MediaKind::Audio), // slot for peer 1
+            (mid("3"), MediaKind::Video), // slot for peer 1
+            (mid("4"), MediaKind::Audio), // slot for peer 2
+            (mid("5"), MediaKind::Video), // slot for peer 2
+            (mid("6"), MediaKind::Video), // screen for peer 1
+            (mid("7"), MediaKind::Video), // screen for peer 2
         ]
     }
 
@@ -1584,9 +1632,16 @@ a=recvonly\r\n";
         let own_video = Some(mid("1"));
 
         let slot = get_or_create_slot(
-            pid(1), &mut slots, &all_mids,
-            own_audio, own_video, None, 111, 96,
-            &no_watermarks(), false,
+            pid(1),
+            &mut slots,
+            &all_mids,
+            own_audio,
+            own_video,
+            None,
+            111,
+            96,
+            &no_watermarks(),
+            false,
         );
         assert!(slot.is_some());
         let slot = slot.unwrap();
@@ -1604,9 +1659,31 @@ a=recvonly\r\n";
         let own_video = Some(mid("1"));
 
         // Create slot
-        get_or_create_slot(pid(1), &mut slots, &all_mids, own_audio, own_video, None, 111, 96, &no_watermarks(), false);
+        get_or_create_slot(
+            pid(1),
+            &mut slots,
+            &all_mids,
+            own_audio,
+            own_video,
+            None,
+            111,
+            96,
+            &no_watermarks(),
+            false,
+        );
         // Get same slot again
-        let slot = get_or_create_slot(pid(1), &mut slots, &all_mids, own_audio, own_video, None, 111, 96, &no_watermarks(), false);
+        let slot = get_or_create_slot(
+            pid(1),
+            &mut slots,
+            &all_mids,
+            own_audio,
+            own_video,
+            None,
+            111,
+            96,
+            &no_watermarks(),
+            false,
+        );
         assert!(slot.is_some());
         assert_eq!(slot.unwrap().audio_mid, mid("2")); // same mid
         assert_eq!(slots.len(), 1); // still just one slot
@@ -1619,8 +1696,30 @@ a=recvonly\r\n";
         let own_audio = Some(mid("0"));
         let own_video = Some(mid("1"));
 
-        get_or_create_slot(pid(1), &mut slots, &all_mids, own_audio, own_video, None, 111, 96, &no_watermarks(), false);
-        get_or_create_slot(pid(2), &mut slots, &all_mids, own_audio, own_video, None, 111, 96, &no_watermarks(), false);
+        get_or_create_slot(
+            pid(1),
+            &mut slots,
+            &all_mids,
+            own_audio,
+            own_video,
+            None,
+            111,
+            96,
+            &no_watermarks(),
+            false,
+        );
+        get_or_create_slot(
+            pid(2),
+            &mut slots,
+            &all_mids,
+            own_audio,
+            own_video,
+            None,
+            111,
+            96,
+            &no_watermarks(),
+            false,
+        );
 
         assert_eq!(slots.len(), 2);
         let s1 = slots.get(&pid(1)).unwrap();
@@ -1637,28 +1736,52 @@ a=recvonly\r\n";
         let own_video = Some(mid("1"));
 
         let slot = get_or_create_slot(
-            pid(1), &mut slots, &all_mids,
-            own_audio, own_video, None, 111, 96,
-            &no_watermarks(), false,
-        ).unwrap();
+            pid(1),
+            &mut slots,
+            &all_mids,
+            own_audio,
+            own_video,
+            None,
+            111,
+            96,
+            &no_watermarks(),
+            false,
+        )
+        .unwrap();
         // Screen mid is NOT pre-assigned — it's assigned lazily when screen
         // share media actually arrives.
         assert!(slot.screen_mid.is_none());
 
         // A non-screen call must NOT assign a screen_mid even when a free video mid exists.
         let slot = get_or_create_slot(
-            pid(1), &mut slots, &all_mids,
-            own_audio, own_video, None, 111, 96,
-            &no_watermarks(), false,
-        ).unwrap();
+            pid(1),
+            &mut slots,
+            &all_mids,
+            own_audio,
+            own_video,
+            None,
+            111,
+            96,
+            &no_watermarks(),
+            false,
+        )
+        .unwrap();
         assert!(slot.screen_mid.is_none());
 
         // Only when actual screen media is forwarded does the lazy upgrade fire.
         let slot = get_or_create_slot(
-            pid(1), &mut slots, &all_mids,
-            own_audio, own_video, None, 111, 96,
-            &no_watermarks(), true,
-        ).unwrap();
+            pid(1),
+            &mut slots,
+            &all_mids,
+            own_audio,
+            own_video,
+            None,
+            111,
+            96,
+            &no_watermarks(),
+            true,
+        )
+        .unwrap();
         assert!(slot.screen_mid.is_some());
     }
 
@@ -1678,10 +1801,36 @@ a=recvonly\r\n";
         let own_video = Some(mid("1"));
 
         // 1. Create slot, then simulate a screen packet arriving (media_is_screen = true).
-        get_or_create_slot(pid(1), &mut slots, &all_mids, own_audio, own_video, None, 111, 96, &no_watermarks(), false);
-        let slot = get_or_create_slot(pid(1), &mut slots, &all_mids, own_audio, own_video, None, 111, 96, &no_watermarks(), true).unwrap();
+        get_or_create_slot(
+            pid(1),
+            &mut slots,
+            &all_mids,
+            own_audio,
+            own_video,
+            None,
+            111,
+            96,
+            &no_watermarks(),
+            false,
+        );
+        let slot = get_or_create_slot(
+            pid(1),
+            &mut slots,
+            &all_mids,
+            own_audio,
+            own_video,
+            None,
+            111,
+            96,
+            &no_watermarks(),
+            true,
+        )
+        .unwrap();
         let assigned_mid = slot.screen_mid;
-        assert!(assigned_mid.is_some(), "screen_mid should be Some after lazy upgrade");
+        assert!(
+            assigned_mid.is_some(),
+            "screen_mid should be Some after lazy upgrade"
+        );
 
         // 2. SourceScreenStopped handler: reset screen_mid to None.
         if let Some(slot) = slots.get_mut(&pid(1)) {
@@ -1689,33 +1838,58 @@ a=recvonly\r\n";
                 slot.screen_mid = None;
             }
         }
-        assert!(slots.get(&pid(1)).unwrap().screen_mid.is_none(), "screen_mid should be None after stop");
+        assert!(
+            slots.get(&pid(1)).unwrap().screen_mid.is_none(),
+            "screen_mid should be None after stop"
+        );
 
         // 3. Sharer restarts: get_or_create_slot re-assigns a free video mid.
         //    Before the call: had_screen_mid = false (None).
         let had_screen_mid_before = slots.get(&pid(1)).and_then(|s| s.screen_mid).is_some();
         assert!(!had_screen_mid_before);
 
-        let slot = get_or_create_slot(pid(1), &mut slots, &all_mids, own_audio, own_video, None, 111, 96, &no_watermarks(), true).unwrap();
+        let slot = get_or_create_slot(
+            pid(1),
+            &mut slots,
+            &all_mids,
+            own_audio,
+            own_video,
+            None,
+            111,
+            96,
+            &no_watermarks(),
+            true,
+        )
+        .unwrap();
         let gained_screen_mid = !had_screen_mid_before && slot.screen_mid.is_some();
 
-        assert!(slot.screen_mid.is_some(), "screen_mid should be re-assigned after restart");
-        assert!(gained_screen_mid, "gained_screen_mid must be true → screen_share_routed will fire");
+        assert!(
+            slot.screen_mid.is_some(),
+            "screen_mid should be re-assigned after restart"
+        );
+        assert!(
+            gained_screen_mid,
+            "gained_screen_mid must be true → screen_share_routed will fire"
+        );
     }
 
     #[test]
     fn test_slot_no_free_mids() {
         // Only own mids, no slots available
-        let all_mids = vec![
-            (mid("0"), MediaKind::Audio),
-            (mid("1"), MediaKind::Video),
-        ];
+        let all_mids = vec![(mid("0"), MediaKind::Audio), (mid("1"), MediaKind::Video)];
         let mut slots: HashMap<ParticipantId, SourceSlot> = HashMap::new();
 
         let slot = get_or_create_slot(
-            pid(1), &mut slots, &all_mids,
-            Some(mid("0")), Some(mid("1")), None, 111, 96,
-            &no_watermarks(), false,
+            pid(1),
+            &mut slots,
+            &all_mids,
+            Some(mid("0")),
+            Some(mid("1")),
+            None,
+            111,
+            96,
+            &no_watermarks(),
+            false,
         );
         assert!(slot.is_none());
     }
@@ -1728,21 +1902,57 @@ a=recvonly\r\n";
         // own(a,v) + peer1(a,v) + peer2(a,v) = 6 mids.
         // With only 6 mids, peer 3 has no free audio/video.
         let all_mids = vec![
-            (mid("0"), MediaKind::Audio),  // own audio
-            (mid("1"), MediaKind::Video),  // own video
-            (mid("2"), MediaKind::Audio),  // peer 1 audio
-            (mid("3"), MediaKind::Video),  // peer 1 video
-            (mid("4"), MediaKind::Audio),  // peer 2 audio
-            (mid("5"), MediaKind::Video),  // peer 2 video
+            (mid("0"), MediaKind::Audio), // own audio
+            (mid("1"), MediaKind::Video), // own video
+            (mid("2"), MediaKind::Audio), // peer 1 audio
+            (mid("3"), MediaKind::Video), // peer 1 video
+            (mid("4"), MediaKind::Audio), // peer 2 audio
+            (mid("5"), MediaKind::Video), // peer 2 video
         ];
         let mut slots: HashMap<ParticipantId, SourceSlot> = HashMap::new();
         let own_a = Some(mid("0"));
         let own_v = Some(mid("1"));
 
-        assert!(get_or_create_slot(pid(1), &mut slots, &all_mids, own_a, own_v, None, 111, 96, &no_watermarks(), false).is_some());
-        assert!(get_or_create_slot(pid(2), &mut slots, &all_mids, own_a, own_v, None, 111, 96, &no_watermarks(), false).is_some());
+        assert!(get_or_create_slot(
+            pid(1),
+            &mut slots,
+            &all_mids,
+            own_a,
+            own_v,
+            None,
+            111,
+            96,
+            &no_watermarks(),
+            false
+        )
+        .is_some());
+        assert!(get_or_create_slot(
+            pid(2),
+            &mut slots,
+            &all_mids,
+            own_a,
+            own_v,
+            None,
+            111,
+            96,
+            &no_watermarks(),
+            false
+        )
+        .is_some());
         // Peer 3 — no free audio/video mid
-        assert!(get_or_create_slot(pid(3), &mut slots, &all_mids, own_a, own_v, None, 111, 96, &no_watermarks(), false).is_none());
+        assert!(get_or_create_slot(
+            pid(3),
+            &mut slots,
+            &all_mids,
+            own_a,
+            own_v,
+            None,
+            111,
+            96,
+            &no_watermarks(),
+            false
+        )
+        .is_none());
     }
 
     // ── Slot reuse after peer removal ───────────────────────────────
@@ -1760,15 +1970,50 @@ a=recvonly\r\n";
         let own_v = Some(mid("1"));
 
         // Peer 1 takes the only available slot
-        assert!(get_or_create_slot(pid(1), &mut slots, &all_mids, own_a, own_v, None, 111, 96, &no_watermarks(), false).is_some());
+        assert!(get_or_create_slot(
+            pid(1),
+            &mut slots,
+            &all_mids,
+            own_a,
+            own_v,
+            None,
+            111,
+            96,
+            &no_watermarks(),
+            false
+        )
+        .is_some());
         // No room for peer 2
-        assert!(get_or_create_slot(pid(2), &mut slots, &all_mids, own_a, own_v, None, 111, 96, &no_watermarks(), false).is_none());
+        assert!(get_or_create_slot(
+            pid(2),
+            &mut slots,
+            &all_mids,
+            own_a,
+            own_v,
+            None,
+            111,
+            96,
+            &no_watermarks(),
+            false
+        )
+        .is_none());
 
         // Remove peer 1 → frees mid("2") and mid("3")
         slots.remove(&pid(1));
 
         // Now peer 2 can get a slot
-        let slot = get_or_create_slot(pid(2), &mut slots, &all_mids, own_a, own_v, None, 111, 96, &no_watermarks(), false);
+        let slot = get_or_create_slot(
+            pid(2),
+            &mut slots,
+            &all_mids,
+            own_a,
+            own_v,
+            None,
+            111,
+            96,
+            &no_watermarks(),
+            false,
+        );
         assert!(slot.is_some());
         let slot = slot.unwrap();
         assert_eq!(slot.audio_mid, mid("2"));
@@ -1790,14 +2035,38 @@ a=recvonly\r\n";
         let own_a = Some(mid("0"));
         let own_v = Some(mid("1"));
 
-        let slot = get_or_create_slot(pid(1), &mut slots, &all_mids, own_a, own_v, None, 111, 96, &no_watermarks(), false).unwrap();
+        let slot = get_or_create_slot(
+            pid(1),
+            &mut slots,
+            &all_mids,
+            own_a,
+            own_v,
+            None,
+            111,
+            96,
+            &no_watermarks(),
+            false,
+        )
+        .unwrap();
         assert!(slot.screen_mid.is_none()); // no free video mid for screen
 
         // A new video mid becomes available (renegotiation added it)
         all_mids.push((mid("4"), MediaKind::Video));
 
         // Re-access the slot with actual screen media — should pick up screen mid
-        let slot = get_or_create_slot(pid(1), &mut slots, &all_mids, own_a, own_v, None, 111, 96, &no_watermarks(), true).unwrap();
+        let slot = get_or_create_slot(
+            pid(1),
+            &mut slots,
+            &all_mids,
+            own_a,
+            own_v,
+            None,
+            111,
+            96,
+            &no_watermarks(),
+            true,
+        )
+        .unwrap();
         assert_eq!(slot.screen_mid, Some(mid("4")));
     }
 
@@ -1811,7 +2080,19 @@ a=recvonly\r\n";
         let own_v = Some(mid("1"));
         let own_s = Some(mid("6")); // reserve mid("6") as own screen
 
-        let slot = get_or_create_slot(pid(1), &mut slots, &all_mids, own_a, own_v, own_s, 111, 96, &no_watermarks(), false).unwrap();
+        let slot = get_or_create_slot(
+            pid(1),
+            &mut slots,
+            &all_mids,
+            own_a,
+            own_v,
+            own_s,
+            111,
+            96,
+            &no_watermarks(),
+            false,
+        )
+        .unwrap();
         // Slot should NOT use mid("6") for its video or screen
         assert_ne!(slot.video_mid, mid("6"));
         assert_ne!(slot.screen_mid, Some(mid("6")));
@@ -1827,15 +2108,59 @@ a=recvonly\r\n";
         let own_v = Some(mid("1"));
 
         // Initial creation — screen_mid is None (lazy).
-        get_or_create_slot(pid(1), &mut slots, &all_mids, own_a, own_v, None, 111, 96, &no_watermarks(), false);
-        get_or_create_slot(pid(2), &mut slots, &all_mids, own_a, own_v, None, 111, 96, &no_watermarks(), false);
+        get_or_create_slot(
+            pid(1),
+            &mut slots,
+            &all_mids,
+            own_a,
+            own_v,
+            None,
+            111,
+            96,
+            &no_watermarks(),
+            false,
+        );
+        get_or_create_slot(
+            pid(2),
+            &mut slots,
+            &all_mids,
+            own_a,
+            own_v,
+            None,
+            111,
+            96,
+            &no_watermarks(),
+            false,
+        );
 
         assert!(slots.get(&pid(1)).unwrap().screen_mid.is_none());
         assert!(slots.get(&pid(2)).unwrap().screen_mid.is_none());
 
         // Actual screen packets trigger lazy screen_mid assignment.
-        get_or_create_slot(pid(1), &mut slots, &all_mids, own_a, own_v, None, 111, 96, &no_watermarks(), true);
-        get_or_create_slot(pid(2), &mut slots, &all_mids, own_a, own_v, None, 111, 96, &no_watermarks(), true);
+        get_or_create_slot(
+            pid(1),
+            &mut slots,
+            &all_mids,
+            own_a,
+            own_v,
+            None,
+            111,
+            96,
+            &no_watermarks(),
+            true,
+        );
+        get_or_create_slot(
+            pid(2),
+            &mut slots,
+            &all_mids,
+            own_a,
+            own_v,
+            None,
+            111,
+            96,
+            &no_watermarks(),
+            true,
+        );
 
         let s1 = slots.get(&pid(1)).unwrap();
         let s2 = slots.get(&pid(2)).unwrap();
@@ -1847,11 +2172,19 @@ a=recvonly\r\n";
         assert_ne!(s1.screen_mid, s2.screen_mid);
         // No mid should be shared across slots
         let all_used: Vec<Mid> = vec![
-            s1.audio_mid, s1.video_mid, s1.screen_mid.unwrap(),
-            s2.audio_mid, s2.video_mid, s2.screen_mid.unwrap(),
+            s1.audio_mid,
+            s1.video_mid,
+            s1.screen_mid.unwrap(),
+            s2.audio_mid,
+            s2.video_mid,
+            s2.screen_mid.unwrap(),
         ];
         let unique: std::collections::HashSet<Mid> = all_used.iter().copied().collect();
-        assert_eq!(unique.len(), all_used.len(), "all mids should be unique across slots");
+        assert_eq!(
+            unique.len(),
+            all_used.len(),
+            "all mids should be unique across slots"
+        );
     }
 
     // ── Regression: screen_mid must only be assigned for real screen media ──
@@ -1869,16 +2202,49 @@ a=recvonly\r\n";
         let mut slots: HashMap<ParticipantId, SourceSlot> = HashMap::new();
 
         // Create a slot for a camera-only source (media_is_screen = false).
-        get_or_create_slot(pid(1), &mut slots, &all_mids, own_a, own_v, None, 111, 96, &no_watermarks(), false);
+        get_or_create_slot(
+            pid(1),
+            &mut slots,
+            &all_mids,
+            own_a,
+            own_v,
+            None,
+            111,
+            96,
+            &no_watermarks(),
+            false,
+        );
         // A second non-screen call must NOT assign a screen_mid, even though a free video mid exists.
-        get_or_create_slot(pid(1), &mut slots, &all_mids, own_a, own_v, None, 111, 96, &no_watermarks(), false);
+        get_or_create_slot(
+            pid(1),
+            &mut slots,
+            &all_mids,
+            own_a,
+            own_v,
+            None,
+            111,
+            96,
+            &no_watermarks(),
+            false,
+        );
         assert!(
             slots.get(&pid(1)).unwrap().screen_mid.is_none(),
             "non-screen media must not assign a screen_mid"
         );
 
         // Once actual screen media is forwarded, the screen_mid IS assigned.
-        get_or_create_slot(pid(1), &mut slots, &all_mids, own_a, own_v, None, 111, 96, &no_watermarks(), true);
+        get_or_create_slot(
+            pid(1),
+            &mut slots,
+            &all_mids,
+            own_a,
+            own_v,
+            None,
+            111,
+            96,
+            &no_watermarks(),
+            true,
+        );
         assert!(
             slots.get(&pid(1)).unwrap().screen_mid.is_some(),
             "screen media must assign a screen_mid"
@@ -1892,7 +2258,19 @@ a=recvonly\r\n";
         let all_mids = make_mids();
         let mut slots: HashMap<ParticipantId, SourceSlot> = HashMap::new();
 
-        let slot = get_or_create_slot(pid(1), &mut slots, &all_mids, Some(mid("0")), Some(mid("1")), None, 111, 96, &no_watermarks(), false).unwrap();
+        let slot = get_or_create_slot(
+            pid(1),
+            &mut slots,
+            &all_mids,
+            Some(mid("0")),
+            Some(mid("1")),
+            None,
+            111,
+            96,
+            &no_watermarks(),
+            false,
+        )
+        .unwrap();
         assert_eq!(slot.audio_tx_seq, 0);
         assert_eq!(slot.video_tx_seq, 0);
         assert_eq!(slot.screen_tx_seq, 0);
@@ -1905,13 +2283,37 @@ a=recvonly\r\n";
         let all_mids = make_mids();
         let mut slots: HashMap<ParticipantId, SourceSlot> = HashMap::new();
 
-        let slot = get_or_create_slot(pid(1), &mut slots, &all_mids, Some(mid("0")), Some(mid("1")), None, 111, 96, &no_watermarks(), false).unwrap();
+        let slot = get_or_create_slot(
+            pid(1),
+            &mut slots,
+            &all_mids,
+            Some(mid("0")),
+            Some(mid("1")),
+            None,
+            111,
+            96,
+            &no_watermarks(),
+            false,
+        )
+        .unwrap();
         assert_eq!(slot.audio_pt, 111);
         assert_eq!(slot.video_pt, 96);
 
         // Different PTs
         slots.clear();
-        let slot = get_or_create_slot(pid(1), &mut slots, &all_mids, Some(mid("0")), Some(mid("1")), None, 109, 100, &no_watermarks(), false).unwrap();
+        let slot = get_or_create_slot(
+            pid(1),
+            &mut slots,
+            &all_mids,
+            Some(mid("0")),
+            Some(mid("1")),
+            None,
+            109,
+            100,
+            &no_watermarks(),
+            false,
+        )
+        .unwrap();
         assert_eq!(slot.audio_pt, 109);
         assert_eq!(slot.video_pt, 100);
     }
@@ -1924,7 +2326,9 @@ a=recvonly\r\n";
         let mut sdp = String::new();
         for i in 0..15 {
             let kind = if i % 2 == 0 { "audio" } else { "video" };
-            sdp.push_str(&format!("m={kind} 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:{i}\r\n"));
+            sdp.push_str(&format!(
+                "m={kind} 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:{i}\r\n"
+            ));
         }
         let mids = parse_mids_from_sdp(&sdp);
         assert_eq!(mids.len(), 15);
@@ -1958,7 +2362,7 @@ m=video 9 UDP/TLS/RTP/SAVPF 100\r\n\
 a=mid:3\r\n";
         let (audio, video) = parse_pts_from_sdp(sdp);
         assert_eq!(audio, Some(111)); // first audio
-        assert_eq!(video, Some(96));  // first video
+        assert_eq!(video, Some(96)); // first video
     }
 
     // ── patch_sdp_directions edge cases ─────────────────────────────
@@ -1997,9 +2401,16 @@ a=mid:3\r\n";
         let mut slots: HashMap<ParticipantId, SourceSlot> = HashMap::new();
 
         let slot = get_or_create_slot(
-            pid(1), &mut slots, &all_mids,
-            Some(mid("0")), Some(mid("1")), None, 111, 96,
-            &no_watermarks(), false,
+            pid(1),
+            &mut slots,
+            &all_mids,
+            Some(mid("0")),
+            Some(mid("1")),
+            None,
+            111,
+            96,
+            &no_watermarks(),
+            false,
         );
         assert!(slot.is_none(), "should fail: free audio but no free video");
     }
@@ -2014,9 +2425,16 @@ a=mid:3\r\n";
         let mut slots: HashMap<ParticipantId, SourceSlot> = HashMap::new();
 
         let slot = get_or_create_slot(
-            pid(1), &mut slots, &all_mids,
-            Some(mid("0")), Some(mid("1")), None, 111, 96,
-            &no_watermarks(), false,
+            pid(1),
+            &mut slots,
+            &all_mids,
+            Some(mid("0")),
+            Some(mid("1")),
+            None,
+            111,
+            96,
+            &no_watermarks(),
+            false,
         );
         assert!(slot.is_none(), "should fail: free video but no free audio");
     }
@@ -2038,7 +2456,18 @@ a=mid:3\r\n";
         // Cycle: create → remove → create different peer → remove → create first again
         for round in 0..3 {
             let peer = pid(round as u128 + 1);
-            let slot = get_or_create_slot(peer, &mut slots, &all_mids, own_a, own_v, None, 111, 96, &no_watermarks(), false);
+            let slot = get_or_create_slot(
+                peer,
+                &mut slots,
+                &all_mids,
+                own_a,
+                own_v,
+                None,
+                111,
+                96,
+                &no_watermarks(),
+                false,
+            );
             assert!(slot.is_some(), "round {round}: should get slot");
             assert_eq!(slots.len(), 1);
             slots.remove(&peer);
@@ -2053,36 +2482,109 @@ a=mid:3\r\n";
         // 3 peer slots: each needs audio+video. Extra video mids are available
         // for screen but are NOT pre-assigned — only assigned on second access.
         let all_mids = vec![
-            (mid("0"), MediaKind::Audio),   // own audio
-            (mid("1"), MediaKind::Video),   // own video
-            (mid("2"), MediaKind::Audio),   // peer 1 audio
-            (mid("3"), MediaKind::Video),   // peer 1 video
-            (mid("4"), MediaKind::Audio),   // peer 2 audio
-            (mid("5"), MediaKind::Video),   // peer 2 video
-            (mid("6"), MediaKind::Audio),   // peer 3 audio
-            (mid("7"), MediaKind::Video),   // peer 3 video
-            (mid("8"), MediaKind::Video),   // extra screen video 1
-            (mid("9"), MediaKind::Video),   // extra screen video 2
-            (mid("10"), MediaKind::Video),  // extra screen video 3
+            (mid("0"), MediaKind::Audio),  // own audio
+            (mid("1"), MediaKind::Video),  // own video
+            (mid("2"), MediaKind::Audio),  // peer 1 audio
+            (mid("3"), MediaKind::Video),  // peer 1 video
+            (mid("4"), MediaKind::Audio),  // peer 2 audio
+            (mid("5"), MediaKind::Video),  // peer 2 video
+            (mid("6"), MediaKind::Audio),  // peer 3 audio
+            (mid("7"), MediaKind::Video),  // peer 3 video
+            (mid("8"), MediaKind::Video),  // extra screen video 1
+            (mid("9"), MediaKind::Video),  // extra screen video 2
+            (mid("10"), MediaKind::Video), // extra screen video 3
         ];
         let mut slots: HashMap<ParticipantId, SourceSlot> = HashMap::new();
         let own_a = Some(mid("0"));
         let own_v = Some(mid("1"));
 
         // First creation — no screen_mid.
-        get_or_create_slot(pid(1), &mut slots, &all_mids, own_a, own_v, None, 111, 96, &no_watermarks(), false);
-        get_or_create_slot(pid(2), &mut slots, &all_mids, own_a, own_v, None, 111, 96, &no_watermarks(), false);
-        get_or_create_slot(pid(3), &mut slots, &all_mids, own_a, own_v, None, 111, 96, &no_watermarks(), false);
+        get_or_create_slot(
+            pid(1),
+            &mut slots,
+            &all_mids,
+            own_a,
+            own_v,
+            None,
+            111,
+            96,
+            &no_watermarks(),
+            false,
+        );
+        get_or_create_slot(
+            pid(2),
+            &mut slots,
+            &all_mids,
+            own_a,
+            own_v,
+            None,
+            111,
+            96,
+            &no_watermarks(),
+            false,
+        );
+        get_or_create_slot(
+            pid(3),
+            &mut slots,
+            &all_mids,
+            own_a,
+            own_v,
+            None,
+            111,
+            96,
+            &no_watermarks(),
+            false,
+        );
         assert_eq!(slots.len(), 3, "all 3 peers should get slots");
-        assert!(slots.values().all(|s| s.screen_mid.is_none()), "no screen mids pre-assigned");
+        assert!(
+            slots.values().all(|s| s.screen_mid.is_none()),
+            "no screen mids pre-assigned"
+        );
 
         // Actual screen packets trigger lazy screen_mid assignment.
-        get_or_create_slot(pid(1), &mut slots, &all_mids, own_a, own_v, None, 111, 96, &no_watermarks(), true);
-        get_or_create_slot(pid(2), &mut slots, &all_mids, own_a, own_v, None, 111, 96, &no_watermarks(), true);
-        get_or_create_slot(pid(3), &mut slots, &all_mids, own_a, own_v, None, 111, 96, &no_watermarks(), true);
+        get_or_create_slot(
+            pid(1),
+            &mut slots,
+            &all_mids,
+            own_a,
+            own_v,
+            None,
+            111,
+            96,
+            &no_watermarks(),
+            true,
+        );
+        get_or_create_slot(
+            pid(2),
+            &mut slots,
+            &all_mids,
+            own_a,
+            own_v,
+            None,
+            111,
+            96,
+            &no_watermarks(),
+            true,
+        );
+        get_or_create_slot(
+            pid(3),
+            &mut slots,
+            &all_mids,
+            own_a,
+            own_v,
+            None,
+            111,
+            96,
+            &no_watermarks(),
+            true,
+        );
 
         let screens: Vec<_> = slots.values().filter(|s| s.screen_mid.is_some()).collect();
-        assert_eq!(screens.len(), 3, "each peer should get a screen mid after lazy upgrade");
+        assert_eq!(
+            screens.len(),
+            3,
+            "each peer should get a screen mid after lazy upgrade"
+        );
     }
 
     // ── needs_renegotiation ───────────────────────────────────────────
@@ -2094,7 +2596,18 @@ a=mid:3\r\n";
         let mut slots: HashMap<ParticipantId, SourceSlot> = HashMap::new();
         let own_a = Some(mid("0"));
         let own_v = Some(mid("1"));
-        get_or_create_slot(pid(1), &mut slots, &all_mids, own_a, own_v, None, 111, 96, &no_watermarks(), false);
+        get_or_create_slot(
+            pid(1),
+            &mut slots,
+            &all_mids,
+            own_a,
+            own_v,
+            None,
+            111,
+            96,
+            &no_watermarks(),
+            false,
+        );
 
         // 2 remote peers, 1 slot used, 1 free pair available → no deficit
         assert_eq!(needs_renegotiation(&all_mids, 2, &slots, 2), None);
@@ -2145,7 +2658,7 @@ a=mid:3\r\n";
     fn audio_and_video_backpressure_are_independent() {
         let audio = AtomicUsize::new(0);
         let video = AtomicUsize::new(VIDEO_INFLIGHT_CAP); // video saturated
-        // Video is at cap → reservation fails.
+                                                          // Video is at cap → reservation fails.
         assert!(!try_reserve_media_slot(&video, VIDEO_INFLIGHT_CAP));
         // Audio is independent and still has capacity.
         assert!(try_reserve_media_slot(&audio, AUDIO_INFLIGHT_CAP));
@@ -2155,7 +2668,7 @@ a=mid:3\r\n";
     // ── E2E: write_forwarded_rtp with real Rtc ──────────────────────
 
     use str0m::media::Direction;
-    use str0m::{RtcConfig};
+    use str0m::RtcConfig;
 
     /// Build a "browser" Rtc and a "server" Rtc, exchange SDP, and return
     /// the server Rtc + parsed mids + negotiated PTs.
@@ -2195,7 +2708,12 @@ a=mid:3\r\n";
         let mids = parse_mids_from_sdp(&answer_sdp);
         let (audio_pt, video_pt) = parse_pts_from_sdp(&answer_sdp);
 
-        (server, mids, audio_pt.unwrap_or(111), video_pt.unwrap_or(96))
+        (
+            server,
+            mids,
+            audio_pt.unwrap_or(111),
+            video_pt.unwrap_or(96),
+        )
     }
 
     #[test]
@@ -2258,7 +2776,7 @@ a=mid:3\r\n";
             is_screen: false,
             source_pid: source,
             wallclock: Instant::now(),
-        ext_vals: Arc::new(ExtensionValues::default()),
+            ext_vals: Arc::new(ExtensionValues::default()),
         };
 
         // This should create a slot and successfully write RTP.
@@ -2302,11 +2820,19 @@ a=mid:3\r\n";
             is_screen: false,
             source_pid: source,
             wallclock: Instant::now(),
-        ext_vals: Arc::new(ExtensionValues::default()),
+            ext_vals: Arc::new(ExtensionValues::default()),
         };
         write_forwarded_rtp(
-            &mut server, &audio_media, &mut source_slots, &mut rtp_tx_count,
-            &mids, own_audio_mid, own_video_mid, None, audio_pt, video_pt,
+            &mut server,
+            &audio_media,
+            &mut source_slots,
+            &mut rtp_tx_count,
+            &mids,
+            own_audio_mid,
+            own_video_mid,
+            None,
+            audio_pt,
+            video_pt,
             &no_watermarks(),
         );
         assert_eq!(rtp_tx_count, 1, "audio RTP should be forwarded");
@@ -2321,11 +2847,19 @@ a=mid:3\r\n";
             is_screen: false,
             source_pid: source,
             wallclock: Instant::now(),
-        ext_vals: Arc::new(ExtensionValues::default()),
+            ext_vals: Arc::new(ExtensionValues::default()),
         };
         write_forwarded_rtp(
-            &mut server, &video_media, &mut source_slots, &mut rtp_tx_count,
-            &mids, own_audio_mid, own_video_mid, None, audio_pt, video_pt,
+            &mut server,
+            &video_media,
+            &mut source_slots,
+            &mut rtp_tx_count,
+            &mids,
+            own_audio_mid,
+            own_video_mid,
+            None,
+            audio_pt,
+            video_pt,
             &no_watermarks(),
         );
         assert_eq!(rtp_tx_count, 2, "video RTP should be forwarded");
@@ -2339,7 +2873,10 @@ a=mid:3\r\n";
 
         let own_audio_mid = Some(mids[0].0);
         // First video mid
-        let first_video_idx = mids.iter().position(|(_, k)| matches!(k, MediaKind::Video)).unwrap();
+        let first_video_idx = mids
+            .iter()
+            .position(|(_, k)| matches!(k, MediaKind::Video))
+            .unwrap();
         let own_video_mid = Some(mids[first_video_idx].0);
 
         let mut source_slots: HashMap<ParticipantId, SourceSlot> = HashMap::new();
@@ -2350,28 +2887,54 @@ a=mid:3\r\n";
 
         // Source 1 sends video.
         let m1 = ForwardedMedia {
-            seq_no: 1, time: 90000, marker: true,
-            payload: Bytes::from(vec![0u8; 100]), is_audio: false, is_screen: false,
-            source_pid: source1, wallclock: Instant::now(),
-        ext_vals: Arc::new(ExtensionValues::default()),
+            seq_no: 1,
+            time: 90000,
+            marker: true,
+            payload: Bytes::from(vec![0u8; 100]),
+            is_audio: false,
+            is_screen: false,
+            source_pid: source1,
+            wallclock: Instant::now(),
+            ext_vals: Arc::new(ExtensionValues::default()),
         };
         write_forwarded_rtp(
-            &mut server, &m1, &mut source_slots, &mut rtp_tx_count,
-            &mids, own_audio_mid, own_video_mid, None, audio_pt, video_pt,
+            &mut server,
+            &m1,
+            &mut source_slots,
+            &mut rtp_tx_count,
+            &mids,
+            own_audio_mid,
+            own_video_mid,
+            None,
+            audio_pt,
+            video_pt,
             &no_watermarks(),
         );
         assert_eq!(rtp_tx_count, 1);
 
         // Source 2 sends video.
         let m2 = ForwardedMedia {
-            seq_no: 1, time: 90000, marker: true,
-            payload: Bytes::from(vec![0u8; 100]), is_audio: false, is_screen: false,
-            source_pid: source2, wallclock: Instant::now(),
-        ext_vals: Arc::new(ExtensionValues::default()),
+            seq_no: 1,
+            time: 90000,
+            marker: true,
+            payload: Bytes::from(vec![0u8; 100]),
+            is_audio: false,
+            is_screen: false,
+            source_pid: source2,
+            wallclock: Instant::now(),
+            ext_vals: Arc::new(ExtensionValues::default()),
         };
         write_forwarded_rtp(
-            &mut server, &m2, &mut source_slots, &mut rtp_tx_count,
-            &mids, own_audio_mid, own_video_mid, None, audio_pt, video_pt,
+            &mut server,
+            &m2,
+            &mut source_slots,
+            &mut rtp_tx_count,
+            &mids,
+            own_audio_mid,
+            own_video_mid,
+            None,
+            audio_pt,
+            video_pt,
             &no_watermarks(),
         );
         assert_eq!(rtp_tx_count, 2, "second source RTP should be forwarded");
@@ -2379,8 +2942,14 @@ a=mid:3\r\n";
         // Verify they got different mids.
         let s1 = source_slots.get(&source1).unwrap();
         let s2 = source_slots.get(&source2).unwrap();
-        assert_ne!(s1.video_mid, s2.video_mid, "sources must use different video mids");
-        assert_ne!(s1.audio_mid, s2.audio_mid, "sources must use different audio mids");
+        assert_ne!(
+            s1.video_mid, s2.video_mid,
+            "sources must use different video mids"
+        );
+        assert_ne!(
+            s1.audio_mid, s2.audio_mid,
+            "sources must use different audio mids"
+        );
     }
 
     #[test]
@@ -2388,7 +2957,10 @@ a=mid:3\r\n";
         let (mut server, mids, audio_pt, video_pt) = setup_server_rtc(2, 3);
 
         let own_audio_mid = Some(mids[0].0);
-        let first_video_idx = mids.iter().position(|(_, k)| matches!(k, MediaKind::Video)).unwrap();
+        let first_video_idx = mids
+            .iter()
+            .position(|(_, k)| matches!(k, MediaKind::Video))
+            .unwrap();
         let own_video_mid = Some(mids[first_video_idx].0);
 
         let mut source_slots: HashMap<ParticipantId, SourceSlot> = HashMap::new();
@@ -2397,22 +2969,37 @@ a=mid:3\r\n";
 
         for i in 0..5 {
             let media = ForwardedMedia {
-                seq_no: i, time: 90000 + i as u32 * 3000,
-                marker: false, payload: Bytes::from(vec![0u8; 100]),
-                is_audio: false, is_screen: false,
-                source_pid: source, wallclock: Instant::now(),
-            ext_vals: Arc::new(ExtensionValues::default()),
+                seq_no: i,
+                time: 90000 + i as u32 * 3000,
+                marker: false,
+                payload: Bytes::from(vec![0u8; 100]),
+                is_audio: false,
+                is_screen: false,
+                source_pid: source,
+                wallclock: Instant::now(),
+                ext_vals: Arc::new(ExtensionValues::default()),
             };
             write_forwarded_rtp(
-                &mut server, &media, &mut source_slots, &mut rtp_tx_count,
-                &mids, own_audio_mid, own_video_mid, None, audio_pt, video_pt,
+                &mut server,
+                &media,
+                &mut source_slots,
+                &mut rtp_tx_count,
+                &mids,
+                own_audio_mid,
+                own_video_mid,
+                None,
+                audio_pt,
+                video_pt,
                 &no_watermarks(),
             );
         }
 
         assert_eq!(rtp_tx_count, 5, "all 5 packets should be forwarded");
         let slot = source_slots.get(&source).unwrap();
-        assert_eq!(slot.video_tx_seq, 5, "sequence counter should track packet count");
+        assert_eq!(
+            slot.video_tx_seq, 5,
+            "sequence counter should track packet count"
+        );
     }
 
     #[test]
@@ -2421,21 +3008,37 @@ a=mid:3\r\n";
         let (mut server, mids, audio_pt, video_pt) = setup_server_rtc(1, 1);
 
         let own_audio_mid = Some(mids[0].0);
-        let first_video_idx = mids.iter().position(|(_, k)| matches!(k, MediaKind::Video)).unwrap();
+        let first_video_idx = mids
+            .iter()
+            .position(|(_, k)| matches!(k, MediaKind::Video))
+            .unwrap();
         let own_video_mid = Some(mids[first_video_idx].0);
 
         let mut source_slots: HashMap<ParticipantId, SourceSlot> = HashMap::new();
         let mut rtp_tx_count: u64 = 0;
 
         let media = ForwardedMedia {
-            seq_no: 1, time: 90000, marker: true,
-            payload: Bytes::from(vec![0u8; 100]), is_audio: false, is_screen: false,
-            source_pid: pid(42), wallclock: Instant::now(),
-        ext_vals: Arc::new(ExtensionValues::default()),
+            seq_no: 1,
+            time: 90000,
+            marker: true,
+            payload: Bytes::from(vec![0u8; 100]),
+            is_audio: false,
+            is_screen: false,
+            source_pid: pid(42),
+            wallclock: Instant::now(),
+            ext_vals: Arc::new(ExtensionValues::default()),
         };
         write_forwarded_rtp(
-            &mut server, &media, &mut source_slots, &mut rtp_tx_count,
-            &mids, own_audio_mid, own_video_mid, None, audio_pt, video_pt,
+            &mut server,
+            &media,
+            &mut source_slots,
+            &mut rtp_tx_count,
+            &mids,
+            own_audio_mid,
+            own_video_mid,
+            None,
+            audio_pt,
+            video_pt,
             &no_watermarks(),
         );
 
@@ -2479,7 +3082,10 @@ a=mid:3\r\n";
             &mut all_mids,
         );
 
-        assert!(!new_mids.is_empty(), "renegotiation should produce new mids");
+        assert!(
+            !new_mids.is_empty(),
+            "renegotiation should produce new mids"
+        );
         assert!(
             all_mids.len() > 2,
             "all_mids should grow after renegotiation: got {}",
@@ -2488,7 +3094,10 @@ a=mid:3\r\n";
 
         // Verify reply was sent.
         let answer_sdp = reply_rx.await.unwrap();
-        assert!(!answer_sdp.is_empty(), "renegotiation should produce an SDP answer");
+        assert!(
+            !answer_sdp.is_empty(),
+            "renegotiation should produce an SDP answer"
+        );
 
         // Verify TX streams exist for ALL mids (including new ones).
         let mut api = server.direct_api();
@@ -2510,7 +3119,10 @@ a=mid:3\r\n";
         let (mut server, mids, audio_pt, video_pt) = setup_server_rtc(3, 5);
 
         let own_audio_mid = Some(mids[0].0);
-        let first_video_idx = mids.iter().position(|(_, k)| matches!(k, MediaKind::Video)).unwrap();
+        let first_video_idx = mids
+            .iter()
+            .position(|(_, k)| matches!(k, MediaKind::Video))
+            .unwrap();
         let own_video_mid = Some(mids[first_video_idx].0);
 
         let mut source_slots: HashMap<ParticipantId, SourceSlot> = HashMap::new();
@@ -2521,14 +3133,27 @@ a=mid:3\r\n";
 
         // User2 sends video → slot created.
         let media = ForwardedMedia {
-            seq_no: 1, time: 90000, marker: true,
-            payload: Bytes::from(vec![0u8; 100]), is_audio: false, is_screen: false,
-            source_pid: user2, wallclock: Instant::now(),
-        ext_vals: Arc::new(ExtensionValues::default()),
+            seq_no: 1,
+            time: 90000,
+            marker: true,
+            payload: Bytes::from(vec![0u8; 100]),
+            is_audio: false,
+            is_screen: false,
+            source_pid: user2,
+            wallclock: Instant::now(),
+            ext_vals: Arc::new(ExtensionValues::default()),
         };
         write_forwarded_rtp(
-            &mut server, &media, &mut source_slots, &mut rtp_tx_count,
-            &mids, own_audio_mid, own_video_mid, None, audio_pt, video_pt,
+            &mut server,
+            &media,
+            &mut source_slots,
+            &mut rtp_tx_count,
+            &mids,
+            own_audio_mid,
+            own_video_mid,
+            None,
+            audio_pt,
+            video_pt,
             &mid_seq_watermark,
         );
         assert_eq!(rtp_tx_count, 1);
@@ -2542,24 +3167,43 @@ a=mid:3\r\n";
 
         // User2 reconnects → sends video again.
         let media2 = ForwardedMedia {
-            seq_no: 1, time: 90000, marker: true,
-            payload: Bytes::from(vec![0u8; 100]), is_audio: false, is_screen: false,
-            source_pid: user2, wallclock: Instant::now(),
-        ext_vals: Arc::new(ExtensionValues::default()),
+            seq_no: 1,
+            time: 90000,
+            marker: true,
+            payload: Bytes::from(vec![0u8; 100]),
+            is_audio: false,
+            is_screen: false,
+            source_pid: user2,
+            wallclock: Instant::now(),
+            ext_vals: Arc::new(ExtensionValues::default()),
         };
         write_forwarded_rtp(
-            &mut server, &media2, &mut source_slots, &mut rtp_tx_count,
-            &mids, own_audio_mid, own_video_mid, None, audio_pt, video_pt,
+            &mut server,
+            &media2,
+            &mut source_slots,
+            &mut rtp_tx_count,
+            &mids,
+            own_audio_mid,
+            own_video_mid,
+            None,
+            audio_pt,
+            video_pt,
             &mid_seq_watermark,
         );
         assert_eq!(rtp_tx_count, 2, "RTP should be forwarded after reconnect");
 
         // The new slot reuses the same mid.
         let new_video_mid = source_slots.get(&user2).unwrap().video_mid;
-        assert_eq!(old_video_mid, new_video_mid, "reconnected peer reuses freed mid");
+        assert_eq!(
+            old_video_mid, new_video_mid,
+            "reconnected peer reuses freed mid"
+        );
         // Seq counter should continue from watermark (1), not restart at 0.
-        assert_eq!(source_slots.get(&user2).unwrap().video_tx_seq, 2,
-            "seq should continue from watermark after reconnect");
+        assert_eq!(
+            source_slots.get(&user2).unwrap().video_tx_seq,
+            2,
+            "seq should continue from watermark after reconnect"
+        );
     }
 
     #[test]
@@ -2569,7 +3213,10 @@ a=mid:3\r\n";
         let (mut server, mids, audio_pt, video_pt) = setup_server_rtc(3, 5);
 
         let own_audio_mid = Some(mids[0].0);
-        let first_video_idx = mids.iter().position(|(_, k)| matches!(k, MediaKind::Video)).unwrap();
+        let first_video_idx = mids
+            .iter()
+            .position(|(_, k)| matches!(k, MediaKind::Video))
+            .unwrap();
         let own_video_mid = Some(mids[first_video_idx].0);
 
         let mut source_slots: HashMap<ParticipantId, SourceSlot> = HashMap::new();
@@ -2581,15 +3228,27 @@ a=mid:3\r\n";
         // User2 sends 10 video packets.
         for i in 0..10 {
             let media = ForwardedMedia {
-                seq_no: i, time: 90000 + i as u32 * 3000,
-                marker: false, payload: Bytes::from(vec![0u8; 100]),
-                is_audio: false, is_screen: false,
-                source_pid: user2, wallclock: Instant::now(),
-            ext_vals: Arc::new(ExtensionValues::default()),
+                seq_no: i,
+                time: 90000 + i as u32 * 3000,
+                marker: false,
+                payload: Bytes::from(vec![0u8; 100]),
+                is_audio: false,
+                is_screen: false,
+                source_pid: user2,
+                wallclock: Instant::now(),
+                ext_vals: Arc::new(ExtensionValues::default()),
             };
             write_forwarded_rtp(
-                &mut server, &media, &mut source_slots, &mut rtp_tx_count,
-                &mids, own_audio_mid, own_video_mid, None, audio_pt, video_pt,
+                &mut server,
+                &media,
+                &mut source_slots,
+                &mut rtp_tx_count,
+                &mids,
+                own_audio_mid,
+                own_video_mid,
+                None,
+                audio_pt,
+                video_pt,
                 &mid_seq_watermark,
             );
         }
@@ -2603,20 +3262,34 @@ a=mid:3\r\n";
 
         // User2 reconnects and sends 1 packet.
         let media = ForwardedMedia {
-            seq_no: 1, time: 90000, marker: true,
-            payload: Bytes::from(vec![0u8; 100]), is_audio: false, is_screen: false,
-            source_pid: user2, wallclock: Instant::now(),
-        ext_vals: Arc::new(ExtensionValues::default()),
+            seq_no: 1,
+            time: 90000,
+            marker: true,
+            payload: Bytes::from(vec![0u8; 100]),
+            is_audio: false,
+            is_screen: false,
+            source_pid: user2,
+            wallclock: Instant::now(),
+            ext_vals: Arc::new(ExtensionValues::default()),
         };
         write_forwarded_rtp(
-            &mut server, &media, &mut source_slots, &mut rtp_tx_count,
-            &mids, own_audio_mid, own_video_mid, None, audio_pt, video_pt,
+            &mut server,
+            &media,
+            &mut source_slots,
+            &mut rtp_tx_count,
+            &mids,
+            own_audio_mid,
+            own_video_mid,
+            None,
+            audio_pt,
+            video_pt,
             &mid_seq_watermark,
         );
         assert_eq!(rtp_tx_count, 11);
         // Sequence must continue from 10 (the watermark), now at 11.
         assert_eq!(
-            source_slots.get(&user2).unwrap().video_tx_seq, 11,
+            source_slots.get(&user2).unwrap().video_tx_seq,
+            11,
             "sequence should continue from watermark, not restart at 0"
         );
     }
@@ -2628,7 +3301,10 @@ a=mid:3\r\n";
         let (mut server, mids, audio_pt, video_pt) = setup_server_rtc(3, 5);
 
         let own_audio_mid = Some(mids[0].0);
-        let first_video_idx = mids.iter().position(|(_, k)| matches!(k, MediaKind::Video)).unwrap();
+        let first_video_idx = mids
+            .iter()
+            .position(|(_, k)| matches!(k, MediaKind::Video))
+            .unwrap();
         let own_video_mid = Some(mids[first_video_idx].0);
 
         let mut source_slots: HashMap<ParticipantId, SourceSlot> = HashMap::new();
@@ -2640,14 +3316,27 @@ a=mid:3\r\n";
         // Both sources send video.
         for source in [user2, user3] {
             let media = ForwardedMedia {
-                seq_no: 1, time: 90000, marker: true,
-                payload: Bytes::from(vec![0u8; 100]), is_audio: false, is_screen: false,
-                source_pid: source, wallclock: Instant::now(),
-            ext_vals: Arc::new(ExtensionValues::default()),
+                seq_no: 1,
+                time: 90000,
+                marker: true,
+                payload: Bytes::from(vec![0u8; 100]),
+                is_audio: false,
+                is_screen: false,
+                source_pid: source,
+                wallclock: Instant::now(),
+                ext_vals: Arc::new(ExtensionValues::default()),
             };
             write_forwarded_rtp(
-                &mut server, &media, &mut source_slots, &mut rtp_tx_count,
-                &mids, own_audio_mid, own_video_mid, None, audio_pt, video_pt,
+                &mut server,
+                &media,
+                &mut source_slots,
+                &mut rtp_tx_count,
+                &mids,
+                own_audio_mid,
+                own_video_mid,
+                None,
+                audio_pt,
+                video_pt,
                 &no_watermarks(),
             );
         }
@@ -2660,19 +3349,33 @@ a=mid:3\r\n";
 
         // User3 still forwards fine.
         let media = ForwardedMedia {
-            seq_no: 2, time: 93000, marker: false,
-            payload: Bytes::from(vec![0u8; 100]), is_audio: false, is_screen: false,
-            source_pid: user3, wallclock: Instant::now(),
-        ext_vals: Arc::new(ExtensionValues::default()),
+            seq_no: 2,
+            time: 93000,
+            marker: false,
+            payload: Bytes::from(vec![0u8; 100]),
+            is_audio: false,
+            is_screen: false,
+            source_pid: user3,
+            wallclock: Instant::now(),
+            ext_vals: Arc::new(ExtensionValues::default()),
         };
         write_forwarded_rtp(
-            &mut server, &media, &mut source_slots, &mut rtp_tx_count,
-            &mids, own_audio_mid, own_video_mid, None, audio_pt, video_pt,
+            &mut server,
+            &media,
+            &mut source_slots,
+            &mut rtp_tx_count,
+            &mids,
+            own_audio_mid,
+            own_video_mid,
+            None,
+            audio_pt,
+            video_pt,
             &no_watermarks(),
         );
         assert_eq!(rtp_tx_count, 3, "user3 RTP should still forward");
         assert_eq!(
-            source_slots.get(&user3).unwrap().video_mid, user3_video_mid,
+            source_slots.get(&user3).unwrap().video_mid,
+            user3_video_mid,
             "user3 slot unchanged after user2 left"
         );
     }
@@ -2685,6 +3388,9 @@ a=mid:3\r\n";
         // A 2s-old packet is stale.
         assert!(is_pending_media_stale(now - Duration::from_secs(2), now));
         // A 100ms-old packet is fresh.
-        assert!(!is_pending_media_stale(now - Duration::from_millis(100), now));
+        assert!(!is_pending_media_stale(
+            now - Duration::from_millis(100),
+            now
+        ));
     }
 }

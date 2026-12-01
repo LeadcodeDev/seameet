@@ -103,9 +103,8 @@ mod inner {
     impl Decoder<EncodedAudio, PcmFrame> for OpusDecoder {
         fn decode(&mut self, _input: EncodedAudio) -> Result<PcmFrame, SeaMeetError> {
             tracing::warn!("using Opus stub decoder — enable feature `opus-ffi` for real decoding");
-            let frame_samples =
-                (self.config.sample_rate / 1000 * self.config.frame_ms) as usize
-                    * self.config.channels as usize;
+            let frame_samples = (self.config.sample_rate / 1000 * self.config.frame_ms) as usize
+                * self.config.channels as usize;
             Ok(PcmFrame {
                 samples: vec![0.0; frame_samples],
                 sample_rate: self.config.sample_rate,
@@ -121,9 +120,7 @@ mod inner {
 #[cfg(feature = "opus-ffi")]
 mod inner {
     use super::*;
-    use audiopus::coder::{
-        Decoder as RawDecoder, Encoder as RawEncoder,
-    };
+    use audiopus::coder::{Decoder as RawDecoder, Encoder as RawEncoder};
     use audiopus::{Application, Channels, SampleRate};
 
     /// Opus audio encoder backed by `libopus` via `audiopus`.
@@ -186,9 +183,8 @@ mod inner {
 
     impl Decoder<EncodedAudio, PcmFrame> for OpusDecoder {
         fn decode(&mut self, input: EncodedAudio) -> Result<PcmFrame, SeaMeetError> {
-            let frame_samples =
-                (self.config.sample_rate / 1000 * self.config.frame_ms) as usize
-                    * self.config.channels as usize;
+            let frame_samples = (self.config.sample_rate / 1000 * self.config.frame_ms) as usize
+                * self.config.channels as usize;
             let mut pcm = vec![0.0f32; frame_samples];
 
             // Empty payload triggers PLC (packet loss concealment).
@@ -223,7 +219,9 @@ mod inner {
             16000 => Ok(SampleRate::Hz16000),
             24000 => Ok(SampleRate::Hz24000),
             48000 => Ok(SampleRate::Hz48000),
-            _ => Err(SeaMeetError::Codec(format!("unsupported sample rate: {sr}"))),
+            _ => Err(SeaMeetError::Codec(format!(
+                "unsupported sample rate: {sr}"
+            ))),
         }
     }
 

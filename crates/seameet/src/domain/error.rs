@@ -36,10 +36,7 @@ mod tests {
 
     #[test]
     fn io_error_displays() {
-        let err = SeaMeetError::Io(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "missing",
-        ));
+        let err = SeaMeetError::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"));
         assert!(err.to_string().contains("missing"));
     }
 

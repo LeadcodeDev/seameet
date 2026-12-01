@@ -1,5 +1,5 @@
-use bytes::{BufMut, Bytes, BytesMut};
 use crate::domain::SeaMeetError;
+use bytes::{BufMut, Bytes, BytesMut};
 
 /// RTP protocol version (always 2).
 const RTP_VERSION: u8 = 2;
@@ -59,13 +59,7 @@ impl RtpPacket {
     }
 
     /// Creates a new video RTP packet.
-    pub fn new_video(
-        payload: Vec<u8>,
-        timestamp: u32,
-        ssrc: u32,
-        seq: u16,
-        marker: bool,
-    ) -> Self {
+    pub fn new_video(payload: Vec<u8>, timestamp: u32, ssrc: u32, seq: u16, marker: bool) -> Self {
         Self {
             version: RTP_VERSION,
             padding: false,
@@ -110,9 +104,7 @@ impl RtpPacket {
     /// Parses an RTP packet from a byte slice.
     pub fn from_bytes(buf: &[u8]) -> Result<Self, SeaMeetError> {
         if buf.len() < RTP_HEADER_SIZE {
-            return Err(SeaMeetError::PeerConnection(
-                "RTP packet too short".into(),
-            ));
+            return Err(SeaMeetError::PeerConnection("RTP packet too short".into()));
         }
 
         let version = (buf[0] >> 6) & 0x03;

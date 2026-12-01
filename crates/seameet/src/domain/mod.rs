@@ -20,4 +20,6 @@ pub use participant::ParticipantId;
 #[cfg(feature = "room")]
 pub use track::{TrackDirection, TrackHandle, TrackId, VideoTrackKind};
 #[cfg(feature = "room")]
-pub use traits::{AudioSource, Decoder, Encoder, Passthrough, Processor, ProcessorHint, VideoSource};
+pub use traits::{
+    AudioSource, Decoder, Encoder, Passthrough, Processor, ProcessorHint, VideoSource,
+};

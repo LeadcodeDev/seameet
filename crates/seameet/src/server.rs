@@ -493,7 +493,11 @@ impl SeaMeetServerBuilder {
         });
 
         let listener = if self.listener {
-            Some(WsListener::bind(&self.ws_addr).await?.with_max_connections(self.max_connections))
+            Some(
+                WsListener::bind(&self.ws_addr)
+                    .await?
+                    .with_max_connections(self.max_connections),
+            )
         } else {
             None
         };
@@ -749,7 +753,10 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(matches!(first_join_reply(&server, 7).await, SdpMessage::Ready { .. }));
+        assert!(matches!(
+            first_join_reply(&server, 7).await,
+            SdpMessage::Ready { .. }
+        ));
         assert!(matches!(
             first_join_reply(&server, 8).await,
             SdpMessage::Error { code: 401, .. }

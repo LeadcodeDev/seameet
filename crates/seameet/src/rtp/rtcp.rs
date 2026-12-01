@@ -1,5 +1,5 @@
-use bytes::{BufMut, Bytes, BytesMut};
 use crate::domain::SeaMeetError;
+use bytes::{BufMut, Bytes, BytesMut};
 
 /// RTCP packet type values per RFC 3550.
 const RTCP_SR: u8 = 200;
@@ -80,7 +80,7 @@ impl RtcpPacket {
 
                 for &seq in lost_packets {
                     buf.put_u16(seq); // PID
-                    buf.put_u16(0);   // BLP (no additional losses encoded)
+                    buf.put_u16(0); // BLP (no additional losses encoded)
                 }
 
                 buf.freeze()
@@ -100,9 +100,7 @@ impl RtcpPacket {
     /// Parses an RTCP packet from a byte slice.
     pub fn from_bytes(buf: &[u8]) -> Result<Self, SeaMeetError> {
         if buf.len() < 8 {
-            return Err(SeaMeetError::PeerConnection(
-                "RTCP packet too short".into(),
-            ));
+            return Err(SeaMeetError::PeerConnection("RTCP packet too short".into()));
         }
 
         let version = (buf[0] >> 6) & 0x03;
@@ -117,9 +115,7 @@ impl RtcpPacket {
         let length_words = u16::from_be_bytes([buf[2], buf[3]]) as usize;
         let expected_len = (length_words + 1) * 4;
         if buf.len() < expected_len {
-            return Err(SeaMeetError::PeerConnection(
-                "RTCP packet truncated".into(),
-            ));
+            return Err(SeaMeetError::PeerConnection("RTCP packet truncated".into()));
         }
 
         match pt {
@@ -133,9 +129,7 @@ impl RtcpPacket {
             }
             RTCP_RTPFB if fmt == NACK_FMT => {
                 if buf.len() < 12 {
-                    return Err(SeaMeetError::PeerConnection(
-                        "NACK packet too short".into(),
-                    ));
+                    return Err(SeaMeetError::PeerConnection("NACK packet too short".into()));
                 }
                 let ssrc = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
                 let fci_bytes = &buf[12..expected_len];
@@ -157,9 +151,7 @@ impl RtcpPacket {
             }
             RTCP_PSFB if fmt == PLI_FMT => {
                 if buf.len() < 12 {
-                    return Err(SeaMeetError::PeerConnection(
-                        "PLI packet too short".into(),
-                    ));
+                    return Err(SeaMeetError::PeerConnection("PLI packet too short".into()));
                 }
                 let ssrc = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
                 Ok(Self::Pli { ssrc })

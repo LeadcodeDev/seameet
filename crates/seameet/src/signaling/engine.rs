@@ -52,7 +52,11 @@ pub struct Member {
 
 impl Member {
     /// Creates a new member with a display name.
-    pub fn with_display_name(id: ParticipantId, sink: WsSink, display_name: Option<String>) -> Self {
+    pub fn with_display_name(
+        id: ParticipantId,
+        sink: WsSink,
+        display_name: Option<String>,
+    ) -> Self {
         Self {
             id,
             sink,
@@ -453,10 +457,7 @@ pub trait SignalingHooks: Send + Sync + 'static {
     /// window, or similar rate-limiting strategy.
     ///
     /// Default: allows all messages.
-    fn on_rate_check(
-        &self,
-        _pid: ParticipantId,
-    ) -> impl Future<Output = bool> + Send {
+    fn on_rate_check(&self, _pid: ParticipantId) -> impl Future<Output = bool> + Send {
         async { true }
     }
 
@@ -967,7 +968,9 @@ pub async fn run_connection<H: SignalingHooks>(
                 {
                     let err = SdpMessage::Error {
                         code: 400,
-                        message: format!("invalid room_id (max {max_room_id} chars, no control chars)"),
+                        message: format!(
+                            "invalid room_id (max {max_room_id} chars, no control chars)"
+                        ),
                     };
                     if let Ok(json) = serde_json::to_string(&err) {
                         let _ = tx.send(json);
@@ -1043,7 +1046,16 @@ pub async fn run_connection<H: SignalingHooks>(
                     .on_message(&sanitized_sdp, &sanitized_raw, pid, &tx, &state)
                     .await;
                 if !handled {
-                    dispatch(&sanitized_sdp, &sanitized_raw, pid, &tx, &state, hooks.max_chat_history(), hooks.max_room_members()).await;
+                    dispatch(
+                        &sanitized_sdp,
+                        &sanitized_raw,
+                        pid,
+                        &tx,
+                        &state,
+                        hooks.max_chat_history(),
+                        hooks.max_room_members(),
+                    )
+                    .await;
                 }
 
                 let admitted = handled
@@ -1062,8 +1074,7 @@ pub async fn run_connection<H: SignalingHooks>(
 
                 // ── Arm the E2EE handshake deadline ────────────────────
                 if hooks.require_e2ee() {
-                    e2ee_deadline =
-                        Some(Box::pin(tokio::time::sleep(hooks.e2ee_join_timeout())));
+                    e2ee_deadline = Some(Box::pin(tokio::time::sleep(hooks.e2ee_join_timeout())));
                 }
 
                 continue;
@@ -1118,7 +1129,16 @@ pub async fn run_connection<H: SignalingHooks>(
         // Let hooks intercept the message first.
         let handled = hooks.on_message(&sdp, &msg, pid, &tx, &state).await;
         if !handled {
-            dispatch(&sdp, &msg, pid, &tx, &state, hooks.max_chat_history(), hooks.max_room_members()).await;
+            dispatch(
+                &sdp,
+                &msg,
+                pid,
+                &tx,
+                &state,
+                hooks.max_chat_history(),
+                hooks.max_room_members(),
+            )
+            .await;
         }
     }
 
@@ -1250,7 +1270,16 @@ mod tests {
             token: None,
         };
         let overflow_raw = serde_json::to_string(&overflow_join).unwrap();
-        dispatch(&overflow_join, &overflow_raw, overflow_pid, &overflow_tx, &state, 1000, cap).await;
+        dispatch(
+            &overflow_join,
+            &overflow_raw,
+            overflow_pid,
+            &overflow_tx,
+            &state,
+            1000,
+            cap,
+        )
+        .await;
 
         // The room count MUST NOT have increased.
         {
@@ -1265,7 +1294,9 @@ mod tests {
         // The overflow participant must have received a 403 error.
         let mut got_403 = false;
         while let Ok(raw_json) = overflow_rx.try_recv() {
-            if let Ok(SdpMessage::Error { code, .. }) = serde_json::from_str::<SdpMessage>(&raw_json) {
+            if let Ok(SdpMessage::Error { code, .. }) =
+                serde_json::from_str::<SdpMessage>(&raw_json)
+            {
                 if code == 403 {
                     got_403 = true;
                     break;

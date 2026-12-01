@@ -80,7 +80,10 @@ mod tests {
             sample_rate: 48000,
             channels: 1,
         };
-        assert!(matches!(proc.process_audio(&mut frame), ProcessorHint::Forward));
+        assert!(matches!(
+            proc.process_audio(&mut frame),
+            ProcessorHint::Forward
+        ));
     }
 
     #[test]
@@ -92,7 +95,10 @@ mod tests {
             height: 480,
             pts: Duration::ZERO,
         };
-        assert!(matches!(proc.process_video(&mut frame), ProcessorHint::Forward));
+        assert!(matches!(
+            proc.process_video(&mut frame),
+            ProcessorHint::Forward
+        ));
     }
 
     struct DummyAudioSource;

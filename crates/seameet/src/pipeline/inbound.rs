@@ -97,10 +97,7 @@ impl<D: Decoder<EncodedAudio, PcmFrame>> InboundPipeline<D> {
     }
 
     /// Runs the pipeline, polling the jitter buffer on a timer until stopped.
-    pub async fn run(
-        mut self,
-        mut stop: broadcast::Receiver<()>,
-    ) -> Result<(), SeaMeetError> {
+    pub async fn run(mut self, mut stop: broadcast::Receiver<()>) -> Result<(), SeaMeetError> {
         let mut interval = tokio::time::interval(std::time::Duration::from_millis(10));
         let start = tokio::time::Instant::now();
         loop {
@@ -141,12 +138,7 @@ mod tests {
                 channels: 1,
             };
             let encoded = encoder.encode(frame).expect("encode");
-            packets.push(RtpPacket::new_audio(
-                encoded.0,
-                seq as u32 * 960,
-                1,
-                seq,
-            ));
+            packets.push(RtpPacket::new_audio(encoded.0, seq as u32 * 960, 1, seq));
         }
 
         // Insert in shuffled order: 3, 0, 4, 1, 2
