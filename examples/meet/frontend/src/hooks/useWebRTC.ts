@@ -25,6 +25,12 @@ function getBitrate(height: number, fps: number): number {
   return fps > 30 ? Math.round(bitrate * 1.6) : bitrate
 }
 
+export const MEDIA_SESSION_ENDED = 'media session ended, send a new offer'
+
+export function isMediaSessionEnded(msg: { code: number; message: string }): boolean {
+  return msg.code === 503 && msg.message === MEDIA_SESSION_ENDED
+}
+
 export function clampToBwe(base: number, bweCap: number | null): number {
   return bweCap == null ? base : Math.min(base, bweCap)
 }
@@ -348,7 +354,7 @@ export function useWebRTC({
 
   const rebuildConnection = useCallback(() => {
     clearIceRestart()
-    console.warn('[WebRTC] ICE restart did not recover — rebuilding through a signaling reconnect')
+    console.warn('[WebRTC] rebuilding the connection through a signaling reconnect')
     signalingRef.current.reconnect()
   }, [clearIceRestart])
 
@@ -596,6 +602,7 @@ export function useWebRTC({
 
     if (data.type === 'error') {
       if (renegotiatingRef.current) finishRenegotiation()
+      if (isMediaSessionEnded(data)) rebuildConnection()
       return
     }
 
@@ -732,7 +739,7 @@ export function useWebRTC({
       updateRemotePeersState()
       return
     }
-  }, [createOfferToServer, bindPeerToMids, reconcile, renegotiate, finishRenegotiation, updateRemotePeersState])
+  }, [createOfferToServer, bindPeerToMids, reconcile, renegotiate, finishRenegotiation, rebuildConnection, updateRemotePeersState])
 
   // When the E2EE worker is replaced after a crash, every transform still
   // points at the dead worker: bind all senders and receivers to the new one.

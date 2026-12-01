@@ -343,6 +343,19 @@ describe('CallContext', () => {
     expect(hook.result.current.fatalError).toEqual({ code: 401, message: 'token rejected' })
   })
 
+  it('a lost media session is not a fatal error', async () => {
+    const { hook, ws } = await setupCall()
+    forwarded.length = 0
+
+    await act(async () => {
+      ws.serverPush({ type: 'error', code: 503, message: 'media session ended, send a new offer' })
+      await new Promise(resolve => setTimeout(resolve, 30))
+    })
+
+    expect(hook.result.current.fatalError).toBeNull()
+    expect(forwarded.some(m => m.type === 'error')).toBe(true)
+  })
+
   it('inbound error 403 surfaces fatalError', async () => {
     const { hook, ws } = await setupCall()
 
