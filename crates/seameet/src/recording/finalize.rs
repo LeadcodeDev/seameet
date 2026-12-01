@@ -247,7 +247,7 @@ pub(crate) async fn finalize<S: RecordingSink>(
         .map(track_end)
         .max()
         .unwrap_or(0)
-        .clamp(wall, wall + FRAME_SAMPLES);
+        .clamp(wall, wall.saturating_add(FRAME_SAMPLES));
     let id = manifest.recording_id;
     for track in &mut manifest.tracks {
         let key = track_key(id, track.participant_id);
