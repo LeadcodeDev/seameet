@@ -109,11 +109,6 @@ impl Bucket {
         self.refilled_at = Some(next);
     }
 
-    fn full(&mut self, at: Instant) -> bool {
-        self.refill(at);
-        self.tokens == TOKEN_CAP
-    }
-
     fn empty(&mut self, at: Instant) -> bool {
         self.refill(at);
         self.tokens < TOKEN_COST
@@ -127,6 +122,7 @@ impl Bucket {
 
 struct DecryptGuard {
     bucket: Bucket,
+    suspect: bool,
     failures: u64,
     suppressed: u64,
     warned_at: Option<Instant>,
@@ -136,19 +132,36 @@ impl DecryptGuard {
     fn new() -> Self {
         Self {
             bucket: Bucket::new(),
+            suspect: false,
             failures: 0,
             suppressed: 0,
             warned_at: None,
         }
     }
 
-    fn blocked(&mut self, shared: &mut Bucket, at: Instant) -> bool {
-        self.bucket.empty(at) || (!self.bucket.full(at) && shared.empty(at))
+    fn admit(&mut self, shared: &mut Bucket, at: Instant) -> bool {
+        if self.bucket.empty(at) {
+            return false;
+        }
+        if self.suspect {
+            if shared.empty(at) {
+                return false;
+            }
+            shared.spend(at);
+        }
+        true
+    }
+
+    fn pass(&mut self) {
+        self.suspect = false;
     }
 
     fn fail(&mut self, shared: &mut Bucket, participant: ParticipantId, at: Instant) {
         self.bucket.spend(at);
-        shared.spend(at);
+        if !self.suspect {
+            shared.spend(at);
+            self.suspect = true;
+        }
         self.failures += 1;
         let due = self
             .warned_at
@@ -555,12 +568,13 @@ impl<D: Decrypt> Ingest<D> {
         let decrypted;
         let opus: &[u8] = if self.meta.e2ee_required || track.e2ee {
             track.first_e2ee_at.get_or_insert(at);
-            if track.guard.blocked(&mut self.failures, at) {
+            if !track.guard.admit(&mut self.failures, at) {
                 track.discarded += 1;
                 return;
             }
             match self.decryptor.decrypt(packet.from, &packet.payload) {
                 Ok(plain) => {
+                    track.guard.pass();
                     decrypted = plain;
                     &decrypted
                 }
@@ -1124,14 +1138,7 @@ mod tests {
     #[test]
     fn forged_frames_share_one_budget_per_recording() {
         let mut f = Fixture::new(false);
-        let forgers: Vec<ParticipantId> = (0x100..0x120).map(pid).collect();
-        let mut roster = vec![member(a(), true, false)];
-        roster.extend(forgers.iter().map(|id| member(*id, true, false)));
-        f.roster(0, roster);
-        f.add_key(a());
-        for id in &forgers {
-            f.add_key(*id);
-        }
+        let forgers = forgers(&mut f);
         for i in 0..50u32 {
             let at = u64::from(i) * 20;
             for (n, id) in (0u32..).zip(&forgers) {
@@ -1142,6 +1149,55 @@ mod tests {
         let forged: usize = forgers.iter().map(|id| f.calls(*id)).sum();
         assert!(forged <= forgers.len() + 6, "{forged}");
         assert_eq!(track(&f.manifest(), a()).packets, 50);
+    }
+
+    fn forgers(f: &mut Fixture) -> Vec<ParticipantId> {
+        let forgers: Vec<ParticipantId> = (0x100..0x120).map(pid).collect();
+        let mut roster = vec![member(a(), true, false)];
+        roster.extend(forgers.iter().map(|id| member(*id, true, false)));
+        f.roster(0, roster);
+        f.add_key(a());
+        for id in &forgers {
+            f.add_key(*id);
+        }
+        forgers
+    }
+
+    #[test]
+    fn forged_frames_stay_within_the_recording_budget_over_time() {
+        let mut f = Fixture::new(false);
+        let forgers = forgers(&mut f);
+        for i in 0..500u32 {
+            let at = u64::from(i) * 20;
+            for (n, id) in (0u32..).zip(&forgers) {
+                f.pkt(*id, 10 + n, i * 960, at, vec![0xBA, 1]);
+            }
+            f.pkt(a(), 1, i * 960, at, sealed(i as u8));
+        }
+        let forged: usize = forgers.iter().map(|id| f.calls(*id)).sum();
+        assert!(forged <= forgers.len() + 6 + 10, "{forged}");
+        assert_eq!(track(&f.manifest(), a()).packets, 500);
+    }
+
+    #[test]
+    fn valid_frames_do_not_reopen_the_budget_for_forgers() {
+        let mut f = Fixture::new(false);
+        let forgers = forgers(&mut f);
+        for i in 0..500u32 {
+            let at = u64::from(i) * 20;
+            for (n, id) in (0u32..).zip(&forgers) {
+                f.pkt(*id, 10 + n, i * 960, at, sealed(i as u8));
+                f.pkt(*id, 10 + n, i * 960 + 480, at + 10, vec![0xBA, 1]);
+            }
+            f.pkt(a(), 1, i * 960, at, sealed(i as u8));
+        }
+        let m = f.manifest();
+        let forged: usize = forgers
+            .iter()
+            .map(|id| f.calls(*id) - track(&m, *id).packets as usize)
+            .sum();
+        assert!(forged <= forgers.len() + 6 + 2 * 10, "{forged}");
+        assert_eq!(track(&m, a()).packets, 500);
     }
 
     #[test]
