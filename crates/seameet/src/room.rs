@@ -393,16 +393,17 @@ impl Room {
             )
             .await;
 
-            // Emit ParticipantLeft.
-            let _ = event_tx.send(RoomEvent::ParticipantLeft(id));
-
-            // Remove from participants map.
-            {
+            // Emit the leave events only if `remove_participant` did not
+            // already remove this participant (and emit them).
+            let (removed, now_empty) = {
                 let mut parts = participants_ref
                     .write()
                     .unwrap_or_else(|p| p.into_inner());
-                parts.remove(&id);
-                if parts.is_empty() {
+                (parts.remove(&id).is_some(), parts.is_empty())
+            };
+            if removed {
+                let _ = event_tx.send(RoomEvent::ParticipantLeft(id));
+                if now_empty {
                     let _ = event_tx.send(RoomEvent::RoomEmpty);
                 }
             }
@@ -891,6 +892,28 @@ mod tests {
             RoomEvent::ParticipantLeft(pid) => assert_eq!(pid, id),
             other => panic!("expected ParticipantLeft, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn test_remove_participant_emits_left_once() {
+        let room = Room::new(RoomConfig::default());
+        let mut events = room.events();
+        let id = ParticipantId::random();
+        let _ = room
+            .add_participant(id, DummySignaling, Passthrough)
+            .await
+            .expect("add");
+        let _ = tokio::time::timeout(Duration::from_secs(1), events.next()).await;
+
+        room.remove_participant(&id).await.expect("remove");
+
+        let mut left = 0;
+        while let Ok(Some(evt)) = tokio::time::timeout(Duration::from_millis(500), events.next()).await {
+            if matches!(evt, RoomEvent::ParticipantLeft(_)) {
+                left += 1;
+            }
+        }
+        assert_eq!(left, 1);
     }
 
     #[tokio::test]

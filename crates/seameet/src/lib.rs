@@ -1,62 +1,51 @@
 //! # seameet
 //!
-//! Real-time audio/video peer for WebRTC.
-//! Rust receives, processes, and re-emits media between browser participants.
+//! A WebRTC SFU on [str0m](https://docs.rs/str0m) and tokio: WebSocket
+//! signaling, room membership, media forwarding and end-to-end encryption
+//! support for browser participants.
 //!
 //! ## Quick start
 //!
+//! [`SeaMeetServer`] (feature `sfu`) is the entry point. It binds the
+//! WebSocket signaling listener and the UDP media socket, then runs until the
+//! listener closes.
+//!
 //! ```rust,no_run
-//! use seameet::{Room, RoomConfig, RoomEvent, Passthrough, WsSignaling, ParticipantId};
-//! use tokio_stream::StreamExt;
+//! # #[cfg(feature = "sfu")]
+//! # async fn run() -> Result<(), seameet::SeaMeetError> {
+//! use seameet::SeaMeetServer;
 //!
-//! #[tokio::main]
-//! async fn main() -> Result<(), seameet::SeaMeetError> {
-//!     let room = Room::new(RoomConfig::default());
-//!     let mut events = room.events();
-//!
-//!     // Connect participant A
-//!     let signaling_a = WsSignaling::connect("ws://localhost:8080").await?;
-//!     let handle_a = room.add_participant(
-//!         ParticipantId::random(),
-//!         signaling_a,
-//!         Passthrough,
-//!     ).await?;
-//!
-//!     // Listen to room events
-//!     while let Some(event) = events.next().await {
-//!         match event {
-//!             RoomEvent::RoomEnded { .. } => break,
-//!             RoomEvent::SpeechStarted { participant } => {
-//!                 println!("{participant} started speaking");
-//!             }
-//!             _ => {}
+//! let server = SeaMeetServer::builder()
+//!     .ws_addr("0.0.0.0:3001")
+//!     .udp_port(10000)
+//!     .on_authenticate(|_pid, _room, token| async move {
+//!         match token {
+//!             Some(t) if t == "secret" => Ok(()),
+//!             _ => Err("invalid token".to_owned()),
 //!         }
-//!     }
-//!     Ok(())
-//! }
-//! ```
-//!
-//! ## Participant management
-//!
-//! ```rust,no_run
-//! # use seameet::{Room, RoomConfig, ParticipantId, SeaMeetError};
-//! # fn example(room: &Room, id_a: &ParticipantId) -> Result<(), SeaMeetError> {
-//! // Check if a participant is present
-//! if room.has_participant(id_a) {
-//!     let handle = room.get_participant(id_a)?;
-//! }
-//!
-//! // List all participants
-//! let handles = room.fetch_participants();
-//! println!("{} participant(s) connected", handles.len());
+//!     })
+//!     .build()
+//!     .await?;
+//! server.run().await;
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! ## Features
+//!
+//! - `tungstenite` (default): WebSocket signaling transport.
+//! - `sfu`: [`SeaMeetServer`] and the `sfu` module. Implies `tungstenite`.
+//! - `opus-ffi`, `vp8-ffi`: native codecs through FFI.
+//! - `room`: experimental in-process `Room` API. It does not carry media to
+//!   remote browsers yet.
 
 pub mod codec;
 pub mod domain;
+#[cfg(feature = "room")]
 pub mod pipeline;
+#[cfg(feature = "room")]
 pub mod room;
+#[cfg(feature = "room")]
 pub mod rtp;
 pub mod signaling;
 
@@ -99,6 +88,7 @@ pub use crate::signaling::ws_listener::WsListener;
 
 // ── Pipeline (low-level escape hatch) ───────────────────────────────────
 
+#[cfg(feature = "room")]
 pub use crate::pipeline::{
     InboundPipeline, MediaKind, Mid, OutboundPipeline, PeerCmd, PeerConnection, PeerEvent,
     ProcessorChain,
@@ -118,4 +108,5 @@ pub use server_event::ServerEvent;
 
 // ── High-level facade ───────────────────────────────────────────────────
 
+#[cfg(feature = "room")]
 pub use room::{Room, RoomConfig, RoomHandle};

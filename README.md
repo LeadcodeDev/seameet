@@ -70,88 +70,6 @@ seameet is a single crate organized in modules, each with a single responsibilit
 
 ## Usage
 
-### Room API
-
-The `Room` is the high-level abstraction for managing participants and media. You create a room, add participants with a signaling backend and a media processor, and react to events asynchronously.
-
-A `Room` internally spawns per-participant tasks that drive the PeerConnection (UDP I/O, SDP commands) and forward RTP packets between all peers following the SFU pattern. Decoded audio frames are published on broadcast channels you can subscribe to via `RoomHandle`.
-
-```rust
-use seameet::{Room, RoomConfig, RoomEvent, Passthrough, WsSignaling, ParticipantId};
-use tokio_stream::StreamExt;
-
-#[tokio::main]
-async fn main() -> Result<(), seameet::SeaMeetError> {
-    // 1. Create a room with default settings (30 fps, 20ms audio frames)
-    let room = Room::new(RoomConfig {
-        name: Some("team-standup".into()),
-        max_participants: 10,
-        ..Default::default()
-    });
-
-    // 2. Subscribe to room-level events (joins, leaves, speech detection)
-    let mut events = room.events();
-
-    // 3. Connect a participant via WebSocket signaling.
-    //    `Passthrough` means no server-side encoding — raw RTP is forwarded.
-    let signaling = WsSignaling::connect("ws://localhost:8080").await?;
-    let handle = room.add_participant(
-        ParticipantId::random(),
-        signaling,
-        Passthrough,
-    ).await?;
-
-    // 4. The handle gives access to decoded media streams
-    let mut audio = handle.audio_rx();
-    let mut video = handle.video_rx();
-
-    // 5. React to room lifecycle events
-    while let Some(event) = events.next().await {
-        match event {
-            RoomEvent::ParticipantJoined(pid) => {
-                println!("{pid} joined the room");
-            }
-            RoomEvent::SpeechStarted { participant } => {
-                println!("{participant} started speaking");
-            }
-            RoomEvent::RoomEnded { .. } => break,
-            _ => {}
-        }
-    }
-    Ok(())
-}
-```
-
-The sequence of operations when a participant joins a room:
-
-```
-Browser                      Room                     PeerConnection
-  │                           │                            │
-  │  WsSignaling::connect()   │                            │
-  │──────────────────────────→│                            │
-  │                           │  add_participant(id, ws)   │
-  │                           │───────────────────────────→│ bind UDP socket
-  │                           │                            │ spawn drive task
-  │                           │                            │ spawn forward task
-  │                           │  RoomHandle                │
-  │                           │←───────────────────────────│
-  │                           │                            │
-  │          SDP offer        │                            │
-  │──────────────────────────→│  handle.accept_offer(sdp)  │
-  │                           │───────────────────────────→│
-  │          SDP answer       │                            │
-  │←──────────────────────────│←───────────────────────────│
-  │                           │                            │
-  │       ICE candidates      │                            │
-  │←─────────────────────────→│  add_ice_candidate()       │
-  │                           │───────────────────────────→│
-  │                           │                            │
-  │        RTP media ════════════════════════════════════════
-  │                           │                            │
-  │                           │  RoomEvent::ParticipantJoined
-  │                           │──→ event stream            │
-```
-
 ### SFU server
 
 For production use, `SeaMeetServer` wraps the SFU into a ready-to-run server with a builder API. It handles WebSocket listener setup, UDP binding, and connection lifecycle automatically.
@@ -231,6 +149,90 @@ Browser                   WsListener              SignalingEngine            Sfu
   │   { "type": "mute_video" }                         │                        │
   │─────────────────────────→│─────────────────────────→│  broadcast to room    │
   │                          │                          │──────────────────────→│
+```
+
+### Room API (experimental)
+
+> **Experimental, behind the `room` feature.** `Room` does not carry media to remote browsers yet: `add_participant` ignores its signaling and processor arguments, and each participant's socket is bound to `127.0.0.1`. Use `SeaMeetServer` (feature `sfu`) for real calls.
+
+The `Room` is the high-level abstraction for managing participants and media. You create a room, add participants with a signaling backend and a media processor, and react to events asynchronously.
+
+A `Room` internally spawns per-participant tasks that drive the PeerConnection (UDP I/O, SDP commands) and forward RTP packets between all peers following the SFU pattern. Decoded audio frames are published on broadcast channels you can subscribe to via `RoomHandle`.
+
+```rust
+use seameet::{Room, RoomConfig, RoomEvent, Passthrough, WsSignaling, ParticipantId};
+use tokio_stream::StreamExt;
+
+#[tokio::main]
+async fn main() -> Result<(), seameet::SeaMeetError> {
+    // 1. Create a room with default settings (30 fps, 20ms audio frames)
+    let room = Room::new(RoomConfig {
+        name: Some("team-standup".into()),
+        max_participants: 10,
+        ..Default::default()
+    });
+
+    // 2. Subscribe to room-level events (joins, leaves, speech detection)
+    let mut events = room.events();
+
+    // 3. Connect a participant via WebSocket signaling.
+    //    `Passthrough` means no server-side encoding — raw RTP is forwarded.
+    let signaling = WsSignaling::connect("ws://localhost:8080").await?;
+    let handle = room.add_participant(
+        ParticipantId::random(),
+        signaling,
+        Passthrough,
+    ).await?;
+
+    // 4. The handle gives access to decoded media streams
+    let mut audio = handle.audio_rx();
+    let mut video = handle.video_rx();
+
+    // 5. React to room lifecycle events
+    while let Some(event) = events.next().await {
+        match event {
+            RoomEvent::ParticipantJoined(pid) => {
+                println!("{pid} joined the room");
+            }
+            RoomEvent::SpeechStarted { participant } => {
+                println!("{participant} started speaking");
+            }
+            RoomEvent::RoomEnded { .. } => break,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+```
+
+The sequence of operations when a participant joins a room:
+
+```
+Browser                      Room                     PeerConnection
+  │                           │                            │
+  │  WsSignaling::connect()   │                            │
+  │──────────────────────────→│                            │
+  │                           │  add_participant(id, ws)   │
+  │                           │───────────────────────────→│ bind UDP socket
+  │                           │                            │ spawn drive task
+  │                           │                            │ spawn forward task
+  │                           │  RoomHandle                │
+  │                           │←───────────────────────────│
+  │                           │                            │
+  │          SDP offer        │                            │
+  │──────────────────────────→│  handle.accept_offer(sdp)  │
+  │                           │───────────────────────────→│
+  │          SDP answer       │                            │
+  │←──────────────────────────│←───────────────────────────│
+  │                           │                            │
+  │       ICE candidates      │                            │
+  │←─────────────────────────→│  add_ice_candidate()       │
+  │                           │───────────────────────────→│
+  │                           │                            │
+  │        RTP media ════════════════════════════════════════
+  │                           │                            │
+  │                           │  RoomEvent::ParticipantJoined
+  │                           │──→ event stream            │
 ```
 
 ## Security model
@@ -332,13 +334,14 @@ The `seameet` crate uses feature flags to keep the dependency tree lean:
 | `sfu`         | no      | `SeaMeetServer` builder and the `seameet::sfu` module (implies `tungstenite`) |
 | `opus-ffi`    | no      | Native Opus encoder/decoder through FFI bindings      |
 | `vp8-ffi`     | no      | Native VP8 encoder/decoder through FFI bindings       |
+| `room`        | no      | Experimental in-process `Room` API and its media pipeline (`pipeline`, `rtp` modules) |
 
 ```toml
-# Minimal — just the Room API with WebSocket signaling
-seameet = "0.1"
-
-# Full SFU server
+# SFU server
 seameet = { version = "0.1", features = ["sfu"] }
+
+# Signaling engine and WebSocket transport only
+seameet = "0.1"
 
 # With native codecs
 seameet = { version = "0.1", features = ["sfu", "opus-ffi", "vp8-ffi"] }
