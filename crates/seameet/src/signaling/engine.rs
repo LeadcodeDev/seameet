@@ -1448,6 +1448,13 @@ mod tests {
         client.join(a, None);
         let status = client.room_status().await;
         assert_eq!(entry(&status, a).role, Role::Host);
+
+        let b = ParticipantId::random();
+        let mut second = Client::connect(&state, NoopHooks);
+        second.join(b, None);
+        let status = second.room_status().await;
+        assert_eq!(entry(&status, a).role, Role::Host);
+        assert_eq!(entry(&status, b).role, Role::Member);
     }
 
     #[tokio::test]
