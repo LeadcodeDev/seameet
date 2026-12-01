@@ -14,9 +14,9 @@ use super::finalize::finalize;
 use super::ingest::{Decrypt, Ingest, IngestOutput, RecordingMeta};
 use super::key::{manifest_key, ObjectKey};
 use super::manifest::{Manifest, ManifestStatus, RecorderInfo};
-use super::sink::RecordingSink;
+use super::sink::{put_with_retry, RecordingSink};
 use super::storage::{run_storage, StorageFailure, StorageJob};
-use super::{RecordingError, ROSTER_TICK, STORAGE_QUEUE_CAP};
+use super::{RecordingError, ROSTER_TICK, STORAGE_QUEUE_CAP, STORAGE_RETRY_BUDGET};
 use crate::apps::{AttachError, AttachedApp, SystemApps};
 use crate::domain::{AppSpec, ParticipantId, RecordingId};
 use crate::server_event::ServerEvent;
@@ -391,7 +391,9 @@ async fn put_failed<S: RecordingSink>(
     let Ok(json) = serde_json::to_vec(&manifest) else {
         return;
     };
-    if let Err(error) = ctx.sink.put(&key, Bytes::from(json)).await {
+    if let Err(error) =
+        put_with_retry(&*ctx.sink, &key, Bytes::from(json), STORAGE_RETRY_BUDGET).await
+    {
         warn!(%key, %error, "failed recording manifest could not be stored");
     }
 }

@@ -48,6 +48,8 @@ pub(crate) const RECORDER_APP_PURPOSE: &str = "Records one audio track per parti
 pub(crate) const ROSTER_TICK: Duration = Duration::from_millis(250);
 pub(crate) const COMMAND_CAP: usize = 64;
 pub(crate) const STORAGE_QUEUE_CAP: usize = 16;
+pub(crate) const STORAGE_RETRY_BUDGET: Duration = Duration::from_secs(300);
+pub(crate) const STORAGE_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 
 /// Failure of a recording request.
 #[derive(Debug, thiserror::Error)]
