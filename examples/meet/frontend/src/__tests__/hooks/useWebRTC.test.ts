@@ -531,6 +531,32 @@ describe('useWebRTC', () => {
     expect(signaling.sendOffer.mock.calls.length).toBeGreaterThan(offersBefore)
   })
 
+  it('releases the renegotiation lock when createOffer throws', async () => {
+    const { result, signaling } = renderWebRTC()
+    await join(result)
+    await send(result, { type: 'answer', from: 'server', to: 'p1', room_id: 'room-1', sdp: 'ok' })
+
+    const pc = MockRTCPeerConnection.instances.at(-1)!
+    vi.spyOn(pc, 'createOffer').mockRejectedValueOnce(new DOMException('mock createOffer failure', 'InvalidStateError'))
+    await send(result, { type: 'request_renegotiation', room_id: 'room-1', needed_slots: 1 })
+
+    const offersBefore = signaling.sendOffer.mock.calls.length
+    await send(result, { type: 'request_renegotiation', room_id: 'room-1', needed_slots: 2 })
+    expect(signaling.sendOffer.mock.calls.length).toBeGreaterThan(offersBefore)
+  })
+
+  it('releases the renegotiation lock when the initial createOffer throws', async () => {
+    const { result, signaling } = renderWebRTC()
+    const spy = vi.spyOn(MockRTCPeerConnection.prototype, 'createOffer')
+      .mockRejectedValueOnce(new DOMException('mock createOffer failure', 'InvalidStateError'))
+    await join(result)
+    spy.mockRestore()
+
+    const offersBefore = signaling.sendOffer.mock.calls.length
+    await send(result, { type: 'request_renegotiation', room_id: 'room-1', needed_slots: 1 })
+    expect(signaling.sendOffer.mock.calls.length).toBeGreaterThan(offersBefore)
+  })
+
   it('request_renegotiation adds transceiver slots and renegotiates', async () => {
     const { result, signaling } = renderWebRTC()
 

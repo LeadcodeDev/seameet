@@ -2,8 +2,13 @@ import { useRef, useCallback, useState, useEffect } from 'react'
 import type { SignalingMessage } from '@/types'
 import { defaultWsUrl } from '@/lib/endpoints'
 
-const QUEUE_CAP = 100
-const NON_QUEUEABLE = new Set(['offer', 'answer', 'ice_candidate', 'join'])
+const REPLAYABLE_SLOT: Partial<Record<SignalingMessage['type'], string>> = {
+  mute_audio: 'audio',
+  unmute_audio: 'audio',
+  mute_video: 'video',
+  unmute_video: 'video',
+  video_config_changed: 'video_config',
+}
 
 export interface UseSignalingOptions {
   url?: string
@@ -35,7 +40,7 @@ export function useSignaling({ url, onMessage }: UseSignalingOptions): UseSignal
   const reconnectDelayRef = useRef(1000)
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const mountedRef = useRef(true)
-  const outboundQueueRef = useRef<SignalingMessage[]>([])
+  const outboundQueueRef = useRef<Map<string, SignalingMessage>>(new Map())
   const [state, setState] = useState<'connecting' | 'open' | 'closed'>('connecting')
 
   // Keep onMessage ref fresh to avoid stale closures
@@ -102,12 +107,11 @@ export function useSignaling({ url, onMessage }: UseSignalingOptions): UseSignal
   const send = useCallback((msg: SignalingMessage) => {
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify(msg))
-    } else if (!NON_QUEUEABLE.has(msg.type)) {
-      outboundQueueRef.current.push(msg)
-      if (outboundQueueRef.current.length > QUEUE_CAP) {
-        outboundQueueRef.current.shift()
-        console.warn('[signaling] outbound queue full, dropping oldest')
-      }
+    } else {
+      const slot = REPLAYABLE_SLOT[msg.type]
+      if (slot === undefined) return
+      outboundQueueRef.current.delete(slot)
+      outboundQueueRef.current.set(slot, msg)
     }
   }, [])
 
@@ -121,8 +125,8 @@ export function useSignaling({ url, onMessage }: UseSignalingOptions): UseSignal
     })
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       const queued = outboundQueueRef.current
-      outboundQueueRef.current = []
-      for (const m of queued) wsRef.current.send(JSON.stringify(m))
+      outboundQueueRef.current = new Map()
+      for (const m of queued.values()) wsRef.current.send(JSON.stringify(m))
     }
   }, [send])
 

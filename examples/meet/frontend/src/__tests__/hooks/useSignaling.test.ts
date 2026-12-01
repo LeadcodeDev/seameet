@@ -125,52 +125,53 @@ describe('useSignaling', () => {
     expect(msgs).toHaveLength(0)
   })
 
-  it('queues a chat message sent while the socket is not open and flushes it after rejoin', async () => {
+  it('drops user actions sent while the socket is down instead of replaying them after rejoin', async () => {
     const { result } = renderSignaling()
     await flushMicrotasks()
     const ws = getLastMockWebSocket()
 
-    // Drive socket to non-OPEN state (close it)
     ws.close()
-
-    // Drain any messages sent before close
     drainMessages(ws)
 
-    // Send a chat message while socket is closed
     act(() => {
       result.current.sendChatMessage('p1', 'room-1', 'hello world', 'Alice')
+      result.current.send({ type: 'start_recording', from: 'p1', room_id: 'room-1' })
+      result.current.send({ type: 'request_keyframe', from: 'p1', target: 'p2', room_id: 'room-1' })
     })
 
-    // Assert the underlying ws.send was NOT yet called with the chat frame
-    const msgsBeforeRejoin = drainMessages(ws)
-    expect(msgsBeforeRejoin).toHaveLength(0)
-
-    // Bring the socket back to OPEN state
     ws.readyState = ws.OPEN
-
-    // Call join — this should send the join frame and then flush the queued chat
     act(() => {
       result.current.join('p1', 'room-1', 'Alice')
     })
 
-    const msgsAfterRejoin = drainMessages(ws)
+    const types = drainMessages(ws).map(m => m.type)
+    expect(types).toEqual(['join'])
+  })
 
-    // Both join and queued chat must have been sent
-    const joinIdx = msgsAfterRejoin.findIndex(m => m.type === 'join')
-    const chatIdx = msgsAfterRejoin.findIndex(m => m.type === 'chat_message')
+  it('replays only the latest mute and video config state after rejoin', async () => {
+    const { result } = renderSignaling()
+    await flushMicrotasks()
+    const ws = getLastMockWebSocket()
 
-    expect(joinIdx).toBeGreaterThanOrEqual(0)
-    expect(chatIdx).toBeGreaterThanOrEqual(0)
-    // Chat must come AFTER join
-    expect(chatIdx).toBeGreaterThan(joinIdx)
+    ws.close()
+    drainMessages(ws)
 
-    expect(msgsAfterRejoin[chatIdx]).toMatchObject({
-      type: 'chat_message',
-      from: 'p1',
-      room_id: 'room-1',
-      content: 'hello world',
-      display_name: 'Alice',
+    act(() => {
+      result.current.sendMuteAudio('p1', 'room-1')
+      result.current.sendVideoConfig('p1', 'room-1', 640, 480, 24)
+      result.current.send({ type: 'mute_video', from: 'p1', room_id: 'room-1' })
+      result.current.sendUnmuteAudio('p1', 'room-1')
+      result.current.sendVideoConfig('p1', 'room-1', 1280, 720, 30)
     })
+
+    ws.readyState = ws.OPEN
+    act(() => {
+      result.current.join('p1', 'room-1', 'Alice')
+    })
+
+    const msgs = drainMessages(ws)
+    expect(msgs.map(m => m.type)).toEqual(['join', 'mute_video', 'unmute_audio', 'video_config_changed'])
+    expect(msgs[3]).toMatchObject({ width: 1280, height: 720, fps: 30 })
   })
 
   it('does not queue an offer (SDP regenerated on rejoin)', async () => {

@@ -11,6 +11,8 @@ import { reduceRecording, isRecordingNotice, type RecordingState } from '@/lib/r
 import { pushRecentSpeaker } from '@/lib/roomMode'
 import { useVerification, type VerificationStatus } from '@/hooks/useVerification'
 
+const FATAL_ERROR_CODES = new Set([401, 403])
+
 interface CallContextValue {
   participantId: string
   displayName: string
@@ -93,6 +95,7 @@ interface CallProviderProps {
 export function CallProvider({ participantId, displayName, roomId, authToken, initialAudioEnabled, initialVideoEnabled, initialE2EEEnabled, children }: CallProviderProps) {
   const navigate = useNavigate()
   const joinedRef = useRef(false)
+  const awaitingReadyRef = useRef(false)
   const [joined, setJoined] = useState(false)
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([])
   const [activeSpeakerId, setActiveSpeakerId] = useState<string | null>(null)
@@ -108,6 +111,7 @@ export function CallProvider({ participantId, displayName, roomId, authToken, in
 
   const signaling = useSignaling({
     onMessage: (msg) => {
+      if (msg.type === 'ready') awaitingReadyRef.current = false
       if (msg.type === 'app_attached' || msg.type === 'app_detached') {
         setConnectedApps(prev => reduceConnectedApps(prev, msg))
         return
@@ -172,7 +176,7 @@ export function CallProvider({ participantId, displayName, roomId, authToken, in
       }
       if (msg.type === 'error') {
         console.warn(`[CallContext] signaling error ${msg.code}: ${msg.message}`)
-        setFatalError({ code: msg.code, message: msg.message })
+        if (awaitingReadyRef.current || FATAL_ERROR_CODES.has(msg.code)) setFatalError({ code: msg.code, message: msg.message })
         webrtcHandlerRef.current(msg)
         return
       }
@@ -240,6 +244,7 @@ export function CallProvider({ participantId, displayName, roomId, authToken, in
   useEffect(() => {
     if (signaling.state === 'open' && media.mediaReady && !joinedRef.current) {
       joinedRef.current = true
+      awaitingReadyRef.current = true
       console.log(`[CallContext] joining room ${roomId} as ${participantId.slice(0, 8)}`)
       signaling.join(participantId, roomId, displayName, authToken)
       // Signal current mute state (correct on first join and on reconnection)
@@ -253,6 +258,7 @@ export function CallProvider({ participantId, displayName, roomId, authToken, in
   useEffect(() => {
     if (signaling.state === 'closed') {
       joinedRef.current = false
+      awaitingReadyRef.current = false
       setJoined(false)
     }
     if (signaling.state === 'open') {
@@ -361,6 +367,18 @@ export function CallProvider({ participantId, displayName, roomId, authToken, in
   }, [connectedApps, e2ee])
 
   const handleSendChatMessage = useCallback((content: string) => {
+    if (signaling.state !== 'open') {
+      const ts = Date.now()
+      setChatMessages(prev => [...prev, {
+        id: `__system-${ts}`,
+        from: '__system',
+        displayName: 'system',
+        content: 'Message non envoyé : connexion perdue.',
+        timestamp: ts,
+        system: true,
+      }])
+      return
+    }
     if (e2eeRef.current.enabled) {
       e2eeRef.current.encryptChat(content).then((result) => {
         if (result) {

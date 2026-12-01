@@ -354,6 +354,55 @@ describe('CallContext', () => {
     expect(hook.result.current.fatalError).toEqual({ code: 403, message: 'e2ee_required' })
   })
 
+  it('a non-fatal error is forwarded but not surfaced as fatal', async () => {
+    const { hook, ws } = await setupCall()
+    forwarded.length = 0
+
+    await act(async () => {
+      ws.serverPush({ type: 'error', code: 409, message: 'offer before join' })
+      ws.serverPush({ type: 'error', code: 400, message: 'offer not accepted' })
+      await new Promise(resolve => setTimeout(resolve, 30))
+    })
+
+    expect(hook.result.current.fatalError).toBeNull()
+    expect(forwarded.filter(m => m.type === 'error')).toHaveLength(2)
+  })
+
+  it.each([
+    [409, 'participant id is taken'],
+    [400, 'invalid room_id (max 128 chars, no control chars)'],
+  ])('a join refused with %i before ready surfaces fatalError', async (code, message) => {
+    const wrapper = createWrapper()
+    const hook = renderHook(() => useCall(), { wrapper })
+    await flushAsync(50)
+    const ws = getLastMockWebSocket()
+
+    await act(async () => {
+      ws.serverPush({ type: 'error', code, message })
+      await new Promise(resolve => setTimeout(resolve, 30))
+    })
+
+    expect(hook.result.current.fatalError).toEqual({ code, message })
+  })
+
+  it('a chat message sent while offline is not replayed and is reported as not sent', async () => {
+    const { hook, ws } = await setupCall()
+
+    await act(async () => {
+      ws.close()
+      await new Promise(resolve => setTimeout(resolve, 30))
+    })
+    await act(async () => {
+      hook.result.current.sendChatMessage('hello')
+    })
+    await flushAsync(1200)
+
+    const next = getLastMockWebSocket()
+    expect(next).not.toBe(ws)
+    expect(next.drain().some(m => m.type === 'chat_message')).toBe(false)
+    expect(hook.result.current.chatMessages.some(m => m.system)).toBe(true)
+  })
+
   it('duplicate chat messages (same id) are not appended twice', async () => {
     const { hook } = await setupCall()
 

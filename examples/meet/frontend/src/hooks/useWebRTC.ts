@@ -308,8 +308,15 @@ export function useWebRTC({
     }
     renegotiatingRef.current = true
 
-    const offer = await pc.createOffer()
-    await pc.setLocalDescription(offer)
+    let offer: RTCSessionDescriptionInit
+    try {
+      offer = await pc.createOffer()
+      await pc.setLocalDescription(offer)
+    } catch (e) {
+      console.warn('[WebRTC] renegotiation offer failed:', e)
+      finishRenegotiation()
+      return
+    }
 
     renegotiationTimerRef.current = setTimeout(() => {
       if (renegotiatingRef.current) {
@@ -505,8 +512,16 @@ export function useWebRTC({
     } catch { /* RTCRtpReceiver.getCapabilities not available */ }
 
     // Create offer FIRST so transceivers get mids assigned.
-    const offer = await pc.createOffer()
-    await pc.setLocalDescription(offer)
+    renegotiatingRef.current = true
+    let offer: RTCSessionDescriptionInit
+    try {
+      offer = await pc.createOffer()
+      await pc.setLocalDescription(offer)
+    } catch (e) {
+      console.warn('[WebRTC] initial offer failed:', e)
+      finishRenegotiation()
+      return
+    }
 
     // Now that mids are assigned, add existing peers.
     for (const peerId of existingPeers) {
@@ -529,11 +544,6 @@ export function useWebRTC({
       }
       console.log('[WebRTC] E2EE transforms applied to local senders')
     }
-
-    // Mark as renegotiating BEFORE sending. This prevents the
-    // replaceLocalTracks effect from firing a second concurrent offer
-    // when localStream arrives while we're still waiting for the initial answer.
-    renegotiatingRef.current = true
 
     // Arm the same watchdog as renegotiate() so a lost initial answer
     // releases the lock (and drains any pending renegotiation) via finishRenegotiation.
