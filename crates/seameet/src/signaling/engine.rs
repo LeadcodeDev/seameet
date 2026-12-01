@@ -119,8 +119,17 @@ impl Room {
     }
 
     /// Returns the number of members in this room.
+    #[cfg(test)]
     pub fn member_count(&self) -> usize {
         self.members.len()
+    }
+
+    fn is_full_for(&self, joiner: &ParticipantId, cap: usize) -> bool {
+        self.members
+            .values()
+            .filter(|m| m.id != *joiner && !m.sink.is_closed())
+            .count()
+            >= cap
     }
 
     /// Adds a member to the room. Returns `true` if this is the first member (initiator).
@@ -867,8 +876,7 @@ pub async fn dispatch(
             // (read lock, already released) and this insert.
             let full = st
                 .room(room_id)
-                .map(|r| r.member_count() >= max_room_members)
-                .unwrap_or(false);
+                .is_some_and(|r| r.is_full_for(participant, max_room_members));
             if st.room(room_id).is_some_and(|r| r.has_app(participant)) {
                 warn!(participant = %participant, room = %room_id, "join with an app id refused");
                 send_error(self_tx, 409, "participant id is taken");
@@ -1323,7 +1331,7 @@ pub async fn run_connection<H: SignalingHooks>(
                 {
                     let st = state.read().await;
                     if let Some(room) = st.room(room_id) {
-                        if room.member_count() >= hooks.max_room_members() {
+                        if room.is_full_for(participant, hooks.max_room_members()) {
                             warn!(participant = %participant, room = room_id, "room full");
                             let err = SdpMessage::Error {
                                 code: 403,
@@ -1483,18 +1491,12 @@ pub async fn run_connection<H: SignalingHooks>(
 
         // If a newer connection already replaced ours, skip cleanup entirely
         // to avoid destroying the new session's state.
-        let is_stale = {
-            let st = state.read().await;
-            st.connection_gen(&pid) != Some(my_gen)
-        };
-
-        if is_stale {
-            info!(participant = %pid, gen = my_gen, "skipping stale disconnect (peer reconnected)");
-            return;
-        }
-
         let affected = {
             let mut st = state.write().await;
+            if st.connection_gen(&pid) != Some(my_gen) {
+                info!(participant = %pid, gen = my_gen, "skipping stale disconnect (peer reconnected)");
+                return;
+            }
             st.disconnect(&pid)
         };
 
@@ -1746,6 +1748,67 @@ pub(crate) mod tests {
 
     fn entry(participants: &[ParticipantStatus], pid: ParticipantId) -> &ParticipantStatus {
         participants.iter().find(|p| p.id == pid).expect("entry")
+    }
+
+    struct CappedIdentified(usize);
+
+    impl SignalingHooks for CappedIdentified {
+        async fn on_message(
+            &self,
+            _sdp: &SdpMessage,
+            _raw: &str,
+            _pid: ParticipantId,
+            _self_tx: &WsSink,
+            _state: &Arc<RwLock<SignalingState>>,
+        ) -> bool {
+            false
+        }
+
+        async fn on_disconnect(
+            &self,
+            _pid: ParticipantId,
+            _affected_rooms: &[(String, bool)],
+            _state: &Arc<RwLock<SignalingState>>,
+        ) {
+        }
+
+        async fn on_authenticate(
+            &self,
+            claimed: ParticipantId,
+            _room_id: &str,
+            _token: Option<&str>,
+        ) -> Result<Admission, String> {
+            Ok(Admission::identified(claimed))
+        }
+
+        fn max_room_members(&self) -> usize {
+            self.0
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_rejoins_a_full_room_before_the_old_connection_is_cleaned() {
+        let state = Arc::new(RwLock::new(SignalingState::new()));
+        let a = ParticipantId::random();
+        let b = ParticipantId::random();
+        let mut old_a = Client::connect(&state, CappedIdentified(2));
+        old_a.join(a, None);
+        old_a.ready().await;
+        let mut other = Client::connect(&state, CappedIdentified(2));
+        other.join(b, None);
+        other.ready().await;
+
+        let mut new_a = Client::connect(&state, CappedIdentified(2));
+        new_a.join(a, None);
+        loop {
+            match new_a.next().await {
+                SdpMessage::Ready { .. } => break,
+                SdpMessage::Error { code, message } => panic!("{code} {message}"),
+                _ => {}
+            }
+        }
+        let st = state.read().await;
+        assert_eq!(st.room("room").map(Room::member_count), Some(2));
     }
 
     #[tokio::test]
