@@ -76,6 +76,8 @@ pub struct SfuServer {
     next_peer_gen: std::sync::atomic::AtomicU64,
     /// Optional BWE override from SfuConfig (kbps).
     bwe_kbps: Option<u32>,
+    reader_abort: tokio::task::AbortHandle,
+    media_tasks: std::sync::Mutex<tokio::task::JoinSet<()>>,
 }
 
 impl SfuServer {
@@ -88,7 +90,7 @@ impl SfuServer {
         let routes: RouteTable = Arc::new(DashMap::new());
 
         // Spawn UDP reader.
-        tokio::spawn(udp_reader(
+        let reader = tokio::spawn(udp_reader(
             Arc::clone(&shared_socket),
             Arc::clone(&all_peers),
             Arc::clone(&routes),
@@ -103,7 +105,24 @@ impl SfuServer {
             sessions: Arc::new(RwLock::new(HashMap::new())),
             next_peer_gen: std::sync::atomic::AtomicU64::new(1),
             bwe_kbps: config.bwe_kbps,
+            reader_abort: reader.abort_handle(),
+            media_tasks: std::sync::Mutex::new(tokio::task::JoinSet::new()),
         }))
+    }
+
+    pub(crate) fn shutdown(&self) {
+        self.reader_abort.abort();
+        let mut tasks = self.media_tasks.lock().unwrap_or_else(|e| e.into_inner());
+        tasks.abort_all();
+    }
+
+    fn spawn_media<F>(&self, fut: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let mut tasks = self.media_tasks.lock().unwrap_or_else(|e| e.into_inner());
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn(fut);
     }
 
     pub fn signaling_state(&self) -> Arc<RwLock<SignalingState>> {
@@ -344,7 +363,7 @@ impl SignalingHooks for SfuServer {
                 drop(sess);
                 let sessions = Arc::clone(&self.sessions);
                 let all_peers = Arc::clone(&self.all_peers);
-                tokio::spawn(async move {
+                self.spawn_media(async move {
                     run_media(
                         rtc,
                         socket_clone,
@@ -842,6 +861,8 @@ mod tests {
                 sessions: Arc::new(RwLock::new(HashMap::new())),
                 next_peer_gen: std::sync::atomic::AtomicU64::new(1),
                 bwe_kbps: None,
+                reader_abort: tokio::spawn(std::future::pending::<()>()).abort_handle(),
+                media_tasks: std::sync::Mutex::new(tokio::task::JoinSet::new()),
             });
 
             Self {
