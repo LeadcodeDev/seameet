@@ -13,9 +13,13 @@ adheres to [Semantic Versioning](https://semver.org/).
   `room_status.apps`, `app_attached`, `app_detached`.
 - Per-participant audio recording (feature `recording`):
   `SeaMeetServerBuilder::recording_sink`,
-  `SeaMeetServer::{start,stop,finalize}_recording`, `FsSink`, host-only
+  `SeaMeetServer::{start,stop,finalize}_recording`, the `RecordingSink`
+  storage trait and its `FsSink` adapter, host-only
   `start_recording`/`stop_recording`, `recording_started`/`recording_stopped`,
-  `room_status.recording`.
+  `room_status.recording`, and `ServerEvent::RecordingStarted`,
+  `RecordingFinished` and `RecordingFailed`.
+- S3-compatible recording storage (feature `recording-s3`, implies
+  `recording`): `S3Sink` and `S3SinkConfig`.
 
 ### Breaking
 
@@ -25,6 +29,7 @@ adheres to [Semantic Versioning](https://semver.org/).
   `SignalingState::join` and `dispatch` take a `Role`, and
   `ParticipantStatus` gains a `role` field.
 - `SdpMessage::RoomStatus` gains an `apps` field.
+- `SdpMessage::RoomStatus` gains a `recording` field.
 
 ### Changed
 

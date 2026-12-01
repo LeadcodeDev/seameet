@@ -196,13 +196,30 @@ let manifest = server.finalize_recording(&format!("{id}/manifest.json")).await?;
 - **Start and stop.** From Rust with `start_recording` / `stop_recording` (or the `recordings()` handle, usable after `run()`), or from a client with the host-only `start_recording` / `stop_recording` messages. A member gets a 403 and a server without a sink answers 501. A recording stops by itself when the last participant leaves.
 - **Clients.** All participants receive `recording_started` and `recording_stopped { reason: stopped | room_closed | failed }`; late joiners see `room_status.recording`. Hosts get `recording:` errors: 409 already recording, 404 not recording, 424 when a participant's audio cannot be decrypted after 10 s, 507 when storage fails.
 - **Events.** `ServerEvent::RecordingStarted`, `RecordingFinished` and `RecordingFailed` carry the recording id, the room and the manifest key.
-- **Storage.** Implement `RecordingSink` for your object store, or use `FsSink`. Keys are relative to the sink root:
+- **Storage.** Use `FsSink` (a directory), `S3Sink` (an S3-compatible bucket, feature `recording-s3`), or implement `RecordingSink` for another store. Keys are relative to the sink root:
 
   | Key | Content |
   | --- | --- |
   | `{recording_id}/manifest.json` | Manifest: status, tracks, presence, mute events, stop reason |
   | `{recording_id}/{participant_id}.opus` | Final file of one participant |
   | `{recording_id}/parts/{participant_id}-{segment}/{chunk}.opus` | Chunks while recording, deleted once finalised |
+
+  ```rust,ignore
+  use seameet::recording::{S3Sink, S3SinkConfig};
+
+  let sink = S3Sink::new(S3SinkConfig {
+      bucket: "recordings".into(),
+      region: "us-east-1".into(),
+      endpoint: Some("http://127.0.0.1:9000".into()),
+      access_key_id: "seameet".into(),
+      secret_access_key: "seameet-secret".into(),
+      allow_http: true,
+      prefix: None,
+  })?;
+  let server = SeaMeetServer::builder().recording_sink(sink) /* ... */;
+  ```
+
+  For local development, `docker compose up -d` at the repository root starts RustFS (an S3-compatible store) on `127.0.0.1:9000` and creates the `seameet` bucket; the `compose.yaml` credentials are `seameet` / `seameet-secret`.
 
 ### Room API (experimental)
 
@@ -389,7 +406,8 @@ The `seameet` crate uses feature flags to keep the dependency tree lean:
 | `opus-ffi`    | no      | Native Opus encoder/decoder through FFI bindings (implies `room`) |
 | `room`        | no      | Experimental in-process `Room` API and its media pipeline (`pipeline`, `rtp` modules) |
 | `system-apps` | no      | System identities: apps attached to a room that decrypt E2EE media (implies `sfu`) |
-| `recording`   | no      | Per-participant audio recording through a `RecordingSink` (implies `system-apps`) |
+| `recording`   | no      | Per-participant audio recording through a `RecordingSink`, with the `FsSink` adapter (implies `system-apps`) |
+| `recording-s3` | no     | `S3Sink`: recording storage in an S3-compatible bucket (implies `recording`) |
 
 ```toml
 # SFU server
