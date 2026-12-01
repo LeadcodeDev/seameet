@@ -8,8 +8,11 @@ export interface VideoSettings {
 
 const DEFAULT_VIDEO_SETTINGS: VideoSettings = { width: 640, height: 480, frameRate: 24 }
 
+export type MediaKind = 'audio' | 'video'
+
 export interface UseMediaDevicesOptions {
   onScreenShareEnded?: () => void
+  onDeviceLost?: (kind: MediaKind) => void
   initialAudioEnabled?: boolean
   initialVideoEnabled?: boolean
 }
@@ -20,7 +23,7 @@ export interface UseMediaDevicesReturn {
   audioEnabled: boolean
   videoEnabled: boolean
   videoSettings: VideoSettings
-  toggleAudio: () => Promise<void>
+  toggleAudio: () => Promise<boolean>
   /** Resolves to whether video is on afterwards. */
   toggleVideo: () => Promise<boolean>
   updateVideoSettings: (settings: VideoSettings) => void
@@ -70,15 +73,26 @@ function stopCameraTracks(stream: MediaStream): void {
   }
 }
 
-/** Requests a camera track and adds it to `stream`. Returns false when none is available. */
-async function addCameraTrack(stream: MediaStream, settings: VideoSettings): Promise<boolean> {
+async function addDeviceTrack(
+  stream: MediaStream,
+  kind: MediaKind,
+  settings: VideoSettings,
+  watch: (track: MediaStreamTrack) => void,
+): Promise<boolean> {
   try {
-    const camera = await navigator.mediaDevices.getUserMedia({ video: videoConstraints(settings) })
-    for (const track of camera.getVideoTracks()) {
-      track.contentHint = 'motion'
+    const device = await navigator.mediaDevices.getUserMedia(
+      kind === 'video' ? { video: videoConstraints(settings) } : { audio: true },
+    )
+    for (const track of device.getTracks()) {
+      if (track.kind !== kind) {
+        track.stop()
+        continue
+      }
+      if (kind === 'video') track.contentHint = 'motion'
+      watch(track)
       stream.addTrack(track)
     }
-    return stream.getVideoTracks().length > 0
+    return stream.getTracks().some((t) => t.kind === kind)
   } catch {
     return false
   }
@@ -98,6 +112,35 @@ export function useMediaDevices(options?: UseMediaDevicesOptions): UseMediaDevic
   videoSettingsRef.current = videoSettings
   const onScreenShareEndedRef = useRef(options?.onScreenShareEnded)
   onScreenShareEndedRef.current = options?.onScreenShareEnded
+  const onDeviceLostRef = useRef(options?.onDeviceLost)
+  onDeviceLostRef.current = options?.onDeviceLost
+
+  const dropTrack = useCallback((track: MediaStreamTrack) => {
+    const stream = streamRef.current
+    if (!stream || !stream.getTracks().includes(track)) return
+    track.stop()
+    stream.removeTrack(track)
+    const kind = track.kind === 'video' ? 'video' : 'audio'
+    if (kind === 'video') setVideoEnabled(false)
+    else setAudioEnabled(false)
+    onDeviceLostRef.current?.(kind)
+  }, [])
+
+  const watchTrack = useCallback((track: MediaStreamTrack) => {
+    track.addEventListener('ended', () => dropTrack(track))
+  }, [dropTrack])
+
+  useEffect(() => {
+    const devices = navigator.mediaDevices
+    if (typeof devices?.addEventListener !== 'function') return
+    const onDeviceChange = () => {
+      streamRef.current?.getTracks()
+        .filter((t) => t.readyState === 'ended')
+        .forEach(dropTrack)
+    }
+    devices.addEventListener('devicechange', onDeviceChange)
+    return () => devices.removeEventListener('devicechange', onDeviceChange)
+  }, [dropTrack])
 
   // Cleanup on unmount: stop all tracks
   useEffect(() => {
@@ -124,12 +167,15 @@ export function useMediaDevices(options?: UseMediaDevicesOptions): UseMediaDevic
         stream.getTracks().forEach((t) => { t.enabled = false })
         // Hint the encoder to prioritise temporal resolution (FPS) for camera video
         stream.getVideoTracks().forEach((t) => { t.contentHint = 'motion' })
+        stream.getTracks().forEach(watchTrack)
         streamRef.current = stream
         setLocalStream(stream)
         setMediaReady(true)
         return stream
       } catch (e) {
         setError(e instanceof Error ? e.message : 'Failed to access media devices')
+        setVideoEnabled(false)
+        setAudioEnabled(false)
         setMediaReady(true)
         return null
       } finally {
@@ -139,7 +185,7 @@ export function useMediaDevices(options?: UseMediaDevicesOptions): UseMediaDevic
 
     acquiringRef.current = promise
     return promise
-  }, [])
+  }, [watchTrack])
 
   // Always acquire stream on mount so that localStream is available for the
   // initial WebRTC offer (real tracks, no dummy transceivers). Then enable
@@ -173,31 +219,31 @@ export function useMediaDevices(options?: UseMediaDevicesOptions): UseMediaDevic
     // Turning on — acquire stream if needed, then a fresh camera track
     const stream = await acquireStream()
     if (!stream) return false
-    if (stream.getVideoTracks().length === 0 && !(await addCameraTrack(stream, videoSettingsRef.current))) {
+    if (stream.getVideoTracks().length === 0 && !(await addDeviceTrack(stream, 'video', videoSettingsRef.current, watchTrack))) {
       setError('Camera unavailable')
       return false
     }
     stream.getVideoTracks().forEach((t) => { t.enabled = true })
     setVideoEnabled(true)
     return true
-  }, [videoEnabled, acquireStream])
+  }, [videoEnabled, acquireStream, watchTrack])
 
-  const toggleAudio = useCallback(async () => {
+  const toggleAudio = useCallback(async (): Promise<boolean> => {
     if (audioEnabled) {
-      // Turning off
-      if (streamRef.current) {
-        streamRef.current.getAudioTracks().forEach((t) => { t.enabled = false })
-      }
+      streamRef.current?.getAudioTracks().forEach((t) => { t.enabled = false })
       setAudioEnabled(false)
-    } else {
-      // Turning on — acquire stream if needed
-      const stream = await acquireStream()
-      if (stream) {
-        stream.getAudioTracks().forEach((t) => { t.enabled = true })
-        setAudioEnabled(true)
-      }
+      return false
     }
-  }, [audioEnabled, acquireStream])
+    const stream = await acquireStream()
+    if (!stream) return false
+    if (stream.getAudioTracks().length === 0 && !(await addDeviceTrack(stream, 'audio', videoSettingsRef.current, watchTrack))) {
+      setError('Microphone unavailable')
+      return false
+    }
+    stream.getAudioTracks().forEach((t) => { t.enabled = true })
+    setAudioEnabled(true)
+    return true
+  }, [audioEnabled, acquireStream, watchTrack])
 
   const updateVideoSettings = useCallback((settings: VideoSettings) => {
     setVideoSettings(settings)

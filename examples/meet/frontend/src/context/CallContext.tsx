@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useCallback, useRef, useState, type ReactNode } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useSignaling } from '@/hooks/useSignaling'
-import { useMediaDevices, type VideoSettings } from '@/hooks/useMediaDevices'
+import { useMediaDevices, type MediaKind, type VideoSettings } from '@/hooks/useMediaDevices'
 import { useWebRTC, type RemotePeer } from '@/hooks/useWebRTC'
 import { useE2EE, type E2EEPeerState } from '@/hooks/useE2EE'
 import type { ChatMessage } from '@/components/ChatPanel'
@@ -201,10 +201,14 @@ export function CallProvider({ participantId, displayName, roomId, authToken, in
 
   // Ref to call webrtc.stopScreenShare when browser native stop fires
   const webrtcScreenStopRef = useRef<() => Promise<void>>(async () => {})
+  const deviceLostRef = useRef<(kind: MediaKind) => void>(() => {})
 
   const media = useMediaDevices({
     onScreenShareEnded: () => {
       webrtcScreenStopRef.current()
+    },
+    onDeviceLost: (kind) => {
+      deviceLostRef.current(kind)
     },
     initialAudioEnabled,
     initialVideoEnabled,
@@ -269,15 +273,23 @@ export function CallProvider({ participantId, displayName, roomId, authToken, in
     prevLocalStreamRef.current = media.localStream
   }, [media.localStream, webrtc])
 
+  deviceLostRef.current = (kind) => {
+    if (!joinedRef.current) return
+    signaling.send({ type: kind === 'video' ? 'mute_video' : 'mute_audio', from: participantId, room_id: roomId })
+  }
+
   const handleToggleAudio = useCallback(async () => {
-    const willBeMuted = media.audioEnabled
-    await media.toggleAudio()
-    if (willBeMuted) {
-      signaling.send({ type: 'mute_audio', from: participantId, room_id: roomId })
+    const wasOn = media.audioEnabled
+    const audioOn = await media.toggleAudio()
+    if (!audioOn) {
+      if (wasOn) signaling.send({ type: 'mute_audio', from: participantId, room_id: roomId })
     } else {
       signaling.send({ type: 'unmute_audio', from: participantId, room_id: roomId })
+      if (media.localStream) {
+        await webrtc.replaceLocalTracks(media.localStream)
+      }
     }
-  }, [media, signaling, participantId, roomId])
+  }, [media, signaling, participantId, roomId, webrtc])
 
   const handleToggleVideo = useCallback(async () => {
     const videoOn = await media.toggleVideo()

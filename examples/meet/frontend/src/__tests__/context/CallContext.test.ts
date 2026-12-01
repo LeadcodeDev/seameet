@@ -4,6 +4,7 @@ import { createElement, type ReactNode } from 'react'
 import { MemoryRouter } from 'react-router-dom'
 import { CallProvider, useCall } from '@/context/CallContext'
 import { getLastMockWebSocket } from '../mocks/mock-websocket'
+import { createMockStream, type MockMediaStreamTrack } from '../mocks/mock-media'
 import type { SignalingMessage } from '@/types'
 
 const forwarded = vi.hoisted(() => [] as Array<{ type: string }>)
@@ -196,6 +197,60 @@ describe('CallContext', () => {
 
     msgs = ws.drain()
     expect(msgs.find(m => m.type === 'mute_audio')).toBeDefined()
+  })
+
+  it('joins muted when no camera or mic can be opened (#99)', async () => {
+    const originalGUM = navigator.mediaDevices.getUserMedia
+    navigator.mediaDevices.getUserMedia = vi.fn().mockRejectedValue(new Error('NotFoundError'))
+    try {
+      renderHook(() => useCall(), { wrapper: createWrapper({ initialAudioEnabled: true, initialVideoEnabled: true }) })
+      await flushAsync(50)
+
+      const msgs = getLastMockWebSocket().drain()
+      expect(msgs.find(m => m.type === 'mute_video')).toBeDefined()
+      expect(msgs.find(m => m.type === 'mute_audio')).toBeDefined()
+      expect(msgs.find(m => m.type === 'unmute_video')).toBeUndefined()
+      expect(msgs.find(m => m.type === 'unmute_audio')).toBeUndefined()
+    } finally {
+      navigator.mediaDevices.getUserMedia = originalGUM
+    }
+  })
+
+  it('toggleAudio without a microphone does not send unmute_audio (#99)', async () => {
+    const originalGUM = navigator.mediaDevices.getUserMedia
+    navigator.mediaDevices.getUserMedia = vi.fn(async (c?: MediaStreamConstraints) => {
+      if (c?.audio) throw new Error('NotFoundError')
+      return createMockStream(['video']) as unknown as MediaStream
+    })
+    try {
+      const { hook, ws } = await setupCall()
+      ws.drain()
+
+      await act(async () => {
+        await hook.result.current.toggleAudio()
+      })
+      await flushAsync()
+
+      expect(ws.drain().find(m => m.type === 'unmute_audio')).toBeUndefined()
+      expect(hook.result.current.audioEnabled).toBe(false)
+    } finally {
+      navigator.mediaDevices.getUserMedia = originalGUM
+    }
+  })
+
+  it('an unplugged camera sends mute_video (#99)', async () => {
+    const { hook, ws } = await setupCall({ initialVideoEnabled: true })
+    ws.drain()
+
+    const camera = hook.result.current.localStream!.getVideoTracks()[0] as unknown as MockMediaStreamTrack
+    await act(async () => {
+      camera.readyState = 'ended'
+      camera.dispatchEvent(new Event('ended'))
+    })
+    await flushAsync()
+
+    expect(ws.drain().find(m => m.type === 'mute_video')).toBeDefined()
+    expect(hook.result.current.videoEnabled).toBe(false)
   })
 
   it('updateVideoSettings sends video_config_changed', async () => {

@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { renderHook, act } from '@testing-library/react'
 import { useMediaDevices } from '@/hooks/useMediaDevices'
-import { createMockStream } from '../mocks/mock-media'
+import { createMockStream, type MockMediaStreamTrack } from '../mocks/mock-media'
 
 // ── Helpers ─────────────────────────────────────────────────────────────
 
@@ -183,6 +183,135 @@ describe('useMediaDevices', () => {
     } finally {
       navigator.mediaDevices.getUserMedia = originalGUM
     }
+  })
+
+  it('turns both flags off when every getUserMedia attempt fails (#99)', async () => {
+    const originalGUM = navigator.mediaDevices.getUserMedia
+    navigator.mediaDevices.getUserMedia = vi.fn().mockRejectedValue(new Error('NotFoundError'))
+
+    try {
+      const { result } = renderHook(() => useMediaDevices({ initialAudioEnabled: true, initialVideoEnabled: true }))
+      await flush()
+
+      expect(result.current.mediaReady).toBe(true)
+      expect(result.current.videoEnabled).toBe(false)
+      expect(result.current.audioEnabled).toBe(false)
+    } finally {
+      navigator.mediaDevices.getUserMedia = originalGUM
+    }
+  })
+
+  it('toggleAudio stays off when there is no microphone (#99)', async () => {
+    const originalGUM = navigator.mediaDevices.getUserMedia
+    navigator.mediaDevices.getUserMedia = vi.fn(async (c?: MediaStreamConstraints) => {
+      if (c?.audio) throw new Error('NotFoundError')
+      return createMockStream(['video']) as unknown as MediaStream
+    })
+
+    try {
+      const { result } = renderHook(() => useMediaDevices())
+      await flush()
+
+      let audioOn = true
+      await act(async () => {
+        audioOn = await result.current.toggleAudio()
+      })
+      expect(audioOn).toBe(false)
+      expect(result.current.audioEnabled).toBe(false)
+      expect(result.current.error).toBe('Microphone unavailable')
+    } finally {
+      navigator.mediaDevices.getUserMedia = originalGUM
+    }
+  })
+
+  it('an ended camera track turns video off and reports it (#99)', async () => {
+    const onDeviceLost = vi.fn()
+    const { result } = renderHook(() => useMediaDevices({ initialVideoEnabled: true, initialAudioEnabled: true, onDeviceLost }))
+    await flush()
+
+    const camera = result.current.localStream!.getVideoTracks()[0] as unknown as MockMediaStreamTrack
+    await act(async () => {
+      camera.readyState = 'ended'
+      camera.dispatchEvent(new Event('ended'))
+    })
+
+    expect(result.current.videoEnabled).toBe(false)
+    expect(result.current.audioEnabled).toBe(true)
+    expect(result.current.localStream!.getVideoTracks()).toHaveLength(0)
+    expect(onDeviceLost).toHaveBeenCalledWith('video')
+  })
+
+  it('an ended microphone track turns audio off and reports it (#99)', async () => {
+    const onDeviceLost = vi.fn()
+    const { result } = renderHook(() => useMediaDevices({ initialVideoEnabled: true, initialAudioEnabled: true, onDeviceLost }))
+    await flush()
+
+    const mic = result.current.localStream!.getAudioTracks()[0] as unknown as MockMediaStreamTrack
+    await act(async () => {
+      mic.readyState = 'ended'
+      mic.dispatchEvent(new Event('ended'))
+    })
+
+    expect(result.current.audioEnabled).toBe(false)
+    expect(result.current.videoEnabled).toBe(true)
+    expect(onDeviceLost).toHaveBeenCalledWith('audio')
+  })
+
+  it('a camera added later is also watched for ended (#99)', async () => {
+    const onDeviceLost = vi.fn()
+    const { result } = renderHook(() => useMediaDevices({ onDeviceLost }))
+    await flush()
+
+    await act(async () => { await result.current.toggleVideo() })
+    const camera = result.current.localStream!.getVideoTracks()[0] as unknown as MockMediaStreamTrack
+    await act(async () => {
+      camera.readyState = 'ended'
+      camera.dispatchEvent(new Event('ended'))
+    })
+
+    expect(result.current.videoEnabled).toBe(false)
+    expect(onDeviceLost).toHaveBeenCalledWith('video')
+  })
+
+  it('devicechange drops a track that is no longer live (#99)', async () => {
+    const listeners = new Set<EventListener>()
+    const md = navigator.mediaDevices as MediaDevices
+    const originalAdd = md.addEventListener
+    const originalRemove = md.removeEventListener
+    md.addEventListener = ((_: string, l: EventListener) => { listeners.add(l) }) as MediaDevices['addEventListener']
+    md.removeEventListener = ((_: string, l: EventListener) => { listeners.delete(l) }) as MediaDevices['removeEventListener']
+
+    try {
+      const onDeviceLost = vi.fn()
+      const { result, unmount } = renderHook(() => useMediaDevices({ initialVideoEnabled: true, onDeviceLost }))
+      await flush()
+
+      const camera = result.current.localStream!.getVideoTracks()[0] as unknown as MockMediaStreamTrack
+      await act(async () => {
+        camera.readyState = 'ended'
+        listeners.forEach(l => l(new Event('devicechange')))
+      })
+
+      expect(result.current.videoEnabled).toBe(false)
+      expect(result.current.localStream!.getVideoTracks()).toHaveLength(0)
+      expect(onDeviceLost).toHaveBeenCalledWith('video')
+
+      unmount()
+      expect(listeners.size).toBe(0)
+    } finally {
+      md.addEventListener = originalAdd
+      md.removeEventListener = originalRemove
+    }
+  })
+
+  it('turning the camera off by hand does not report a lost device (#99)', async () => {
+    const onDeviceLost = vi.fn()
+    const { result } = renderHook(() => useMediaDevices({ initialVideoEnabled: true, onDeviceLost }))
+    await flush()
+
+    await act(async () => { await result.current.toggleVideo() })
+
+    expect(onDeviceLost).not.toHaveBeenCalled()
   })
 
   it('concurrent acquire returns same stream', async () => {
