@@ -3,7 +3,7 @@ use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use crate::domain::{ParticipantId, SeaMeetError};
+use crate::domain::{Admission, ParticipantId, SeaMeetError};
 use crate::sfu::{SfuConfig, SfuServer};
 use crate::signaling::engine::{run_connection, SignalingHooks, SignalingState};
 use crate::signaling::transport::{IncomingConnection, TransportListener};
@@ -20,7 +20,7 @@ type AuthFn = Box<
     dyn Fn(
             String,
             Option<String>,
-        ) -> Pin<Box<dyn Future<Output = Result<Option<ParticipantId>, String>> + Send>>
+        ) -> Pin<Box<dyn Future<Output = Result<Admission, String>> + Send>>
         + Send
         + Sync,
 >;
@@ -106,7 +106,7 @@ impl<H: SignalingHooks> SignalingHooks for ClosureHooks<H> {
         participant: ParticipantId,
         room_id: &str,
         token: Option<&str>,
-    ) -> Result<Option<ParticipantId>, String> {
+    ) -> Result<Admission, String> {
         let result = match &self.auth_fn {
             Some(f) => f(room_id.to_owned(), token.map(str::to_owned)).await,
             None => {
@@ -116,9 +116,10 @@ impl<H: SignalingHooks> SignalingHooks for ClosureHooks<H> {
             }
         };
         let result = match result {
-            Ok(Some(identity)) if identity != participant => {
-                Err("participant id does not match token".to_owned())
-            }
+            Ok(Admission {
+                identity: Some(identity),
+                ..
+            }) if identity != participant => Err("participant id does not match token".to_owned()),
             other => other,
         };
 
@@ -373,14 +374,16 @@ impl SeaMeetServerBuilder {
 
     // ── Security (closures) ──────────────────────────────────────────
 
-    /// Authenticates each `join` from its room and token. Return
-    /// `Ok(Some(id))` when the token proves an identity (the join is refused
-    /// unless the client used that participant id), `Ok(None)` to accept an
-    /// anonymous join, or `Err(reason)` to refuse it with a 401.
+    /// Authenticates each `join` from its room and token. Return an
+    /// [`Admission`]: its `identity` is `Some(id)` when the token proves an
+    /// identity (the join is refused unless the client used that participant
+    /// id) or `None` for an anonymous join, and it also carries the display
+    /// name and [`Role`](crate::Role) to grant. Return `Err(reason)` to
+    /// refuse the join with a 401.
     pub fn on_authenticate<F, Fut>(mut self, f: F) -> Self
     where
         F: Fn(String, Option<String>) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<Option<ParticipantId>, String>> + Send + 'static,
+        Fut: Future<Output = Result<Admission, String>> + Send + 'static,
     {
         self.auth_fn = Some(Box::new(move |room, token| Box::pin(f(room, token))));
         self
@@ -608,6 +611,7 @@ impl SeaMeetServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::Role;
     use crate::signaling::transport::{ConnectionReader, WsSink};
     use crate::signaling::SdpMessage;
     use std::time::Duration;
@@ -747,7 +751,9 @@ mod tests {
             .without_listener()
             .udp_port(0)
             .on_authenticate(|_room, _token| async {
-                Ok(Some(ParticipantId::new(uuid::Uuid::from_u128(7))))
+                Ok(Admission::identified(ParticipantId::new(
+                    uuid::Uuid::from_u128(7),
+                )))
             })
             .build()
             .await
@@ -760,6 +766,28 @@ mod tests {
         assert!(matches!(
             first_join_reply(&server, 8).await,
             SdpMessage::Error { code: 401, .. }
+        ));
+        server.shutdown_handle().shutdown();
+    }
+
+    #[tokio::test]
+    async fn test_host_admission_from_closure_is_accepted() {
+        let server = SeaMeetServer::builder()
+            .without_listener()
+            .udp_port(0)
+            .on_authenticate(|_room, _token| async {
+                Ok(
+                    Admission::identified(ParticipantId::new(uuid::Uuid::from_u128(7)))
+                        .with_role(Role::Host),
+                )
+            })
+            .build()
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            first_join_reply(&server, 7).await,
+            SdpMessage::Ready { .. }
         ));
         server.shutdown_handle().shutdown();
     }

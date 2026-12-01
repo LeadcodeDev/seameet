@@ -6,6 +6,11 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Breaking
+
+- `on_authenticate` returns `Admission` (identity, display name, role)
+  instead of `Option<ParticipantId>`.
+
 ### Changed
 
 - seameet is published as a single crate. The former `seameet-core`,

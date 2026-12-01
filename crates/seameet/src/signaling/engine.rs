@@ -3,7 +3,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use crate::domain::ParticipantId;
+use crate::domain::{Admission, ParticipantId};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::RwLock;
 use tokio::time::Sleep;
@@ -433,8 +433,8 @@ pub trait SignalingHooks: Send + Sync + 'static {
     ) -> impl Future<Output = ()> + Send;
 
     /// Called when a connection sends its `Join`. Returns what the `token`
-    /// proves: `Ok(Some(id))` for an identity, `Ok(None)` for an anonymous
-    /// join the policy accepts, or `Err(reason)` to reject it.
+    /// proves: an [`Admission`] (identity, display name, role) for a join the
+    /// policy accepts, or `Err(reason)` to reject it.
     ///
     /// `claimed` is the participant id chosen by the client, for logging only:
     /// when the hook returns an identity, the engine refuses a join whose
@@ -446,8 +446,8 @@ pub trait SignalingHooks: Send + Sync + 'static {
         _claimed: ParticipantId,
         _room_id: &str,
         _token: Option<&str>,
-    ) -> impl Future<Output = Result<Option<ParticipantId>, String>> + Send {
-        async { Ok(None) }
+    ) -> impl Future<Output = Result<Admission, String>> + Send {
+        async { Ok(Admission::anonymous()) }
     }
 
     /// Called before processing each incoming message. Return `true` to allow
@@ -989,10 +989,12 @@ pub async fn run_connection<H: SignalingHooks>(
                     .on_authenticate(*participant, room_id, token.as_deref())
                     .await
                 {
-                    Ok(Some(identity)) if identity != *participant => {
-                        Err("participant id does not match token".to_owned())
-                    }
-                    Ok(_) => Ok(()),
+                    Ok(admission) => match admission.identity {
+                        Some(identity) if identity != *participant => {
+                            Err("participant id does not match token".to_owned())
+                        }
+                        _ => Ok(()),
+                    },
                     Err(reason) => Err(reason),
                 };
                 if let Err(reason) = auth {
