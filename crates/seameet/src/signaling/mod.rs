@@ -47,7 +47,7 @@ mod tests {
         format!("ws://{addr}")
     }
 
-    /// Helper: receive the next SdpMessage, skipping Ready, Join, PeerJoined, and RoomStatus control messages.
+    /// Helper: receive the next SdpMessage, skipping Ready, Join and RoomStatus control messages.
     #[cfg(feature = "tungstenite")]
     async fn recv_skip_control(ws: &mut WsSignaling) -> SdpMessage {
         loop {
@@ -56,7 +56,6 @@ mod tests {
                 msg,
                 SdpMessage::Ready { .. }
                     | SdpMessage::Join { .. }
-                    | SdpMessage::PeerJoined { .. }
                     | SdpMessage::RoomStatus { .. }
             ) {
                 continue;

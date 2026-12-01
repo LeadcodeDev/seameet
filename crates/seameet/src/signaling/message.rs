@@ -96,23 +96,6 @@ pub enum SdpMessage {
         #[serde(default, skip_serializing_if = "HashMap::is_empty")]
         display_names: HashMap<String, String>,
     },
-    /// Sent by the server when a new peer joins the room.
-    PeerJoined {
-        /// The joining participant.
-        participant: ParticipantId,
-        /// The room identifier.
-        room_id: String,
-        /// Optional human-readable name for this participant.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        display_name: Option<String>,
-    },
-    /// Sent by the server when a peer leaves the room.
-    PeerLeft {
-        /// The departing participant.
-        participant: ParticipantId,
-        /// The room identifier.
-        room_id: String,
-    },
     /// Emitted by the client when a screen share starts.
     ScreenShareStarted {
         /// The participant sharing their screen.
@@ -296,6 +279,12 @@ pub enum SdpMessage {
         /// Mid of the receiver's video transceiver for this source.
         video_mid: String,
     },
+    /// Server → client: the bandwidth estimate for this participant's
+    /// uplink, so the client can cap its encoder bitrate.
+    BweUpdate {
+        /// Estimated maximum bitrate, in bits per second.
+        max_bitrate_bps: u64,
+    },
     Error {
         /// Error code.
         code: u16,
@@ -314,8 +303,6 @@ impl SdpMessage {
             | Self::Answer { room_id, .. }
             | Self::IceCandidate { room_id, .. }
             | Self::Ready { room_id, .. }
-            | Self::PeerJoined { room_id, .. }
-            | Self::PeerLeft { room_id, .. }
             | Self::ScreenShareStarted { room_id, .. }
             | Self::ScreenShareStopped { room_id, .. }
             | Self::MuteAudio { room_id, .. }
@@ -333,7 +320,7 @@ impl SdpMessage {
             | Self::ActiveSpeaker { room_id, .. }
             | Self::ScreenShareRouted { room_id, .. }
             | Self::SourceRouted { room_id, .. } => Some(room_id),
-            Self::Error { .. } => None,
+            Self::Error { .. } | Self::BweUpdate { .. } => None,
         }
     }
 
@@ -347,8 +334,6 @@ impl SdpMessage {
             Self::Answer { .. } => "answer",
             Self::IceCandidate { .. } => "ice_candidate",
             Self::Ready { .. } => "ready",
-            Self::PeerJoined { .. } => "peer_joined",
-            Self::PeerLeft { .. } => "peer_left",
             Self::ScreenShareStarted { .. } => "screen_share_started",
             Self::ScreenShareStopped { .. } => "screen_share_stopped",
             Self::MuteAudio { .. } => "mute_audio",
@@ -366,6 +351,7 @@ impl SdpMessage {
             Self::ActiveSpeaker { .. } => "active_speaker",
             Self::ScreenShareRouted { .. } => "screen_share_routed",
             Self::SourceRouted { .. } => "source_routed",
+            Self::BweUpdate { .. } => "bwe_update",
             Self::Error { .. } => "error",
         }
     }
@@ -392,13 +378,12 @@ impl SdpMessage {
             | Self::E2eeKeyRotation { from, .. }
             | Self::ChatMessage { from, .. } => Some(*from),
             Self::Ready { .. }
-            | Self::PeerJoined { .. }
-            | Self::PeerLeft { .. }
             | Self::RequestRenegotiation { .. }
             | Self::RoomStatus { .. }
             | Self::ActiveSpeaker { .. }
             | Self::ScreenShareRouted { .. }
             | Self::SourceRouted { .. }
+            | Self::BweUpdate { .. }
             | Self::Error { .. } => None,
         }
     }
@@ -427,6 +412,18 @@ mod tests {
 
     fn id_b() -> ParticipantId {
         ParticipantId::new(uuid::Uuid::from_u128(1))
+    }
+
+    #[test]
+    fn bwe_update_keeps_its_wire_shape() {
+        let msg = SdpMessage::BweUpdate {
+            max_bitrate_bps: 1_500_000,
+        };
+        let json = serde_json::to_string(&msg).unwrap();
+        assert_eq!(json, r#"{"type":"bwe_update","max_bitrate_bps":1500000}"#);
+        assert_eq!(serde_json::from_str::<SdpMessage>(&json).unwrap(), msg);
+        assert_eq!(msg.kind(), "bwe_update");
+        assert_eq!(msg.sender(), None);
     }
 
     #[test]

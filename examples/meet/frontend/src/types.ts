@@ -5,8 +5,6 @@ export type SignalingMessage =
   | { type: 'offer'; from: string; to: string | null; room_id: string; sdp: string }
   | { type: 'answer'; from: string; to: string; room_id: string; sdp: string }
   | { type: 'ice_candidate'; from: string; to: string; room_id: string; candidate: string; sdp_mid: string | null; sdp_mline_index: number | null }
-  | { type: 'peer_joined'; participant: string; room_id: string; display_name?: string }
-  | { type: 'peer_left'; participant: string; room_id: string }
   | { type: 'screen_share_started'; from: string; room_id: string; track_id: number }
   | { type: 'screen_share_stopped'; from: string; room_id: string; track_id: number }
   | { type: 'screen_share_routed'; from: string; mid: string; room_id: string }
