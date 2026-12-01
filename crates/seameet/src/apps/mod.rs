@@ -4,6 +4,7 @@ mod agent;
 mod frame;
 mod identity;
 mod key_exchange;
+pub(crate) mod quota;
 mod runtime;
 #[cfg(test)]
 pub(crate) mod test_client;
@@ -12,7 +13,7 @@ pub(crate) mod tests;
 
 use std::sync::Arc;
 
-use tokio::sync::{mpsc, oneshot, RwLock};
+use tokio::sync::{oneshot, RwLock};
 use tokio::task::JoinHandle;
 
 pub use crate::signaling::apps::AttachError;
@@ -23,10 +24,10 @@ pub use identity::{Fingerprint, SystemIdentityKey};
 pub use key_exchange::KeyError;
 
 use crate::domain::{AppSpec, ParticipantId};
-use crate::signaling::apps::{AppMember, APP_INBOX_CAP};
+use crate::signaling::apps::{AppMember, APP_INBOX_CAP, APP_INBOX_PER_SENDER};
 use crate::signaling::engine::SignalingState;
 use key_exchange::AppEcdhKey;
-use runtime::{Runtime, KEY_EVENT_CAP};
+use runtime::{Runtime, KEY_EVENTS_PER_SENDER, KEY_EVENT_CAP};
 
 /// Attaches system apps to rooms. Cheap to clone.
 #[derive(Clone)]
@@ -51,7 +52,7 @@ impl SystemApps {
     /// Attaches an app to a room that has at least one participant.
     /// The app is dropped when the room closes: `AttachedApp::is_attached` and `FrameDecryptor::is_detached` then report it.
     pub async fn attach(&self, room_id: &str, spec: AppSpec) -> Result<AttachedApp, AttachError> {
-        let (inbox_tx, inbox) = mpsc::channel(APP_INBOX_CAP);
+        let (inbox_tx, inbox) = quota::channel(APP_INBOX_CAP, APP_INBOX_PER_SENDER);
         let id = {
             let mut state = self.state.write().await;
             let id = ParticipantId::random();
@@ -64,7 +65,7 @@ impl SystemApps {
                 attached => attached.map(|()| id)?,
             }
         };
-        let (key_tx, key_rx) = mpsc::channel(KEY_EVENT_CAP);
+        let (key_tx, key_rx) = quota::channel(KEY_EVENT_CAP, KEY_EVENTS_PER_SENDER);
         let (stop, stopped) = oneshot::channel();
         let task = tokio::spawn(runtime::run(Runtime {
             state: Arc::clone(&self.state),
