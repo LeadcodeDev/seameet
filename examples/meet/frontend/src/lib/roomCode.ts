@@ -23,3 +23,9 @@ export function generateRoomCode(): string {
   const suffix = Array.from(bytes.subarray(2), b => ALPHABET[b & 31]).join('')
   return `${ADJECTIVES[bytes[0] & 15]}-${NOUNS[bytes[1] & 15]}-${suffix}`
 }
+
+export const ROOM_CODE_PARAM = 'room'
+
+export function lobbyPath(code: string): string {
+  return `/?${new URLSearchParams({ [ROOM_CODE_PARAM]: code })}`
+}
