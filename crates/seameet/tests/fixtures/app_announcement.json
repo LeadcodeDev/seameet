@@ -1,0 +1,12 @@
+{
+  "app_id": "00000000-0000-4000-8000-0000000000aa",
+  "fingerprint": "04317 30152 14016 21715 81740 68062 14704 20380 20043 20203 00951 69149",
+  "message": {
+    "from": "00000000-0000-4000-8000-0000000000aa",
+    "identity_key": "BAIX5hfwtkQ5KCePlpmeaaI6TywVK99tbN9m5bgCgtTtGUp968uXcS0t2jyoWqh2Wlb0X8dYWZZS8ol8ZTBuV5Q=",
+    "public_key": "BNZak5d8qj0bCBhS/1ennkZfFmBXcwS66tUF3TpIWJzzUBheiVNy32Ih6joTdVfkc/3bZ1XwW9UHw8Uz/OnJEoU=",
+    "room_id": "r",
+    "signature": "KVssjmAqfRC47jQx7YZrRfgsvDZUlrzE5IhHIYvXlO7aTvF3HG719oOLJxWyybDPCQg1HirejDixnC07mxeT2w==",
+    "type": "e2ee_public_key"
+  }
+}

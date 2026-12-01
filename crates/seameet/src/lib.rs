@@ -40,6 +40,8 @@
 //! - `room`: experimental in-process `Room` API. It does not carry media to
 //!   remote browsers yet.
 
+#[cfg(feature = "system-apps")]
+pub mod apps;
 #[cfg(feature = "room")]
 mod codec;
 mod domain;
