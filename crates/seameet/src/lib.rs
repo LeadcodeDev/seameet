@@ -103,7 +103,9 @@ pub use recording::{
     SinkError,
 };
 #[cfg(feature = "sfu")]
-pub use server::{ConnectionHandler, SeaMeetServer, SeaMeetServerBuilder, ShutdownHandle};
+pub use server::{
+    ConnectionHandler, RoomControl, RoomInfo, SeaMeetServer, SeaMeetServerBuilder, ShutdownHandle,
+};
 #[cfg(feature = "sfu")]
 pub use server_event::ServerEvent;
 

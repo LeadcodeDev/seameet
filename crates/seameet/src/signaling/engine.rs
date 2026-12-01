@@ -284,10 +284,16 @@ impl Default for Room {
 
 // ── Signaling state ─────────────────────────────────────────────────────
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Eviction {
+    Kicked,
+    RoomClosed,
+}
+
 struct ConnectionClaim {
     gen: u64,
     sink: WsSink,
-    _superseded: oneshot::Sender<()>,
+    evict: Option<oneshot::Sender<Eviction>>,
 }
 
 /// Shared signaling state: rooms indexed by name, with a reverse index
@@ -415,7 +421,7 @@ impl SignalingState {
         gen: u64,
         sink: &WsSink,
         anonymous: bool,
-        superseded: oneshot::Sender<()>,
+        superseded: oneshot::Sender<Eviction>,
     ) -> bool {
         let held_by_member = self
             .connections
@@ -433,10 +439,39 @@ impl SignalingState {
             ConnectionClaim {
                 gen,
                 sink: sink.clone(),
-                _superseded: superseded,
+                evict: Some(superseded),
             },
         );
         true
+    }
+
+    pub(crate) fn evict(&mut self, id: &ParticipantId, room_id: &str, reason: Eviction) -> bool {
+        let in_room = self
+            .rooms
+            .get(room_id)
+            .is_some_and(|room| room.members.contains_key(id));
+        if !in_room {
+            return false;
+        }
+        self.connection_gens
+            .get_mut(id)
+            .and_then(|claim| claim.evict.take())
+            .is_some_and(|evict| evict.send(reason).is_ok())
+    }
+
+    pub(crate) fn close_room(&mut self, room_id: &str) -> usize {
+        let ids: Vec<ParticipantId> = self
+            .rooms
+            .get(room_id)
+            .map(|room| room.members.keys().copied().collect())
+            .unwrap_or_default();
+        ids.iter()
+            .filter(|id| self.evict(id, room_id, Eviction::RoomClosed))
+            .count()
+    }
+
+    pub(crate) fn rooms(&self) -> impl Iterator<Item = (&str, &Room)> {
+        self.rooms.iter().map(|(id, room)| (id.as_str(), room))
     }
 
     /// Returns the room with the given name, if it exists.
@@ -1174,7 +1209,7 @@ pub async fn run_connection<H: SignalingHooks>(
     // the generation; the old connection's cleanup detects this and skips.
     static NEXT_CONN_GEN: AtomicU64 = AtomicU64::new(1);
     let my_gen = NEXT_CONN_GEN.fetch_add(1, Ordering::Relaxed);
-    let (superseded_tx, mut superseded_rx) = oneshot::channel::<()>();
+    let (superseded_tx, mut superseded_rx) = oneshot::channel::<Eviction>();
     let mut superseded_tx = Some(superseded_tx);
 
     // Deadline to receive an `e2ee_public_key` from this connection. Armed
@@ -1198,9 +1233,21 @@ pub async fn run_connection<H: SignalingHooks>(
                 break;
             }
             _ = tx.closed() => break,
-            _ = &mut superseded_rx, if participant_id.is_some() => {
-                warn!(participant = ?participant_id, "superseded by a newer connection");
-                send_error(&tx, 409, "superseded by a newer connection");
+            evicted = &mut superseded_rx, if participant_id.is_some() => {
+                match evicted {
+                    Ok(Eviction::Kicked) => {
+                        warn!(participant = ?participant_id, "kicked by the host");
+                        send_error(&tx, 403, "kicked");
+                    }
+                    Ok(Eviction::RoomClosed) => {
+                        warn!(participant = ?participant_id, "room closed by the host");
+                        send_error(&tx, 410, "room closed");
+                    }
+                    Err(_) => {
+                        warn!(participant = ?participant_id, "superseded by a newer connection");
+                        send_error(&tx, 409, "superseded by a newer connection");
+                    }
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 break;
             }
