@@ -21,7 +21,7 @@ sfu         = ["tungstenite", "dep:dashmap", "dep:str0m", "dep:bytes"]
 room        = ["dep:str0m", "dep:rand", "dep:bytes", "dep:tokio-stream"]
 opus-ffi    = ["room", "dep:audiopus"]
 system-apps = ["sfu", "dep:p256", "dep:hkdf", "dep:sha2", "dep:aes-gcm", "dep:base64", "dep:zeroize"]
-recording   = ["system-apps", "dep:ogg"]
+recording   = ["system-apps", "dep:ogg", "tokio/fs"]
 
 [dependencies]
 tokio             = { version = "1", features = ["rt", "net", "sync", "time", "macros"] }
