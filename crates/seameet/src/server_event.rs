@@ -52,7 +52,9 @@ pub enum ServerEvent {
         room_id: String,
         manifest_key: ObjectKey,
     },
-    /// A recording failed; the chunks stored so far are kept.
+    /// A recording failed; the chunks stored so far are kept. Storage and
+    /// finalisation failures are retryable: pass `manifest_key` to
+    /// [`super::SeaMeetServer::finalize_recording`] once the sink is healthy.
     #[cfg(feature = "recording")]
     RecordingFailed {
         recording_id: RecordingId,

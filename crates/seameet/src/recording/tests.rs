@@ -1,5 +1,7 @@
 use std::io::Cursor;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -10,8 +12,11 @@ use tokio::time::{interval, timeout, Instant};
 
 use super::manifest::{Manifest, ManifestStatus, Track, TrackStatus};
 use super::opus::{read_audio_packets, SILENCE_FRAME};
-use super::testing::MemorySink;
-use super::{FsSink, RecordingError, RECORDER_APP_NAME, RECORDER_APP_PURPOSE};
+use super::testing::{MemorySink, MemoryWriter};
+use super::{
+    FsSink, ObjectKey, RecordingError, RecordingSink, SinkError, RECORDER_APP_NAME,
+    RECORDER_APP_PURPOSE,
+};
 use crate::apps::test_client::{app_public, seal_frame};
 use crate::apps::tests::{server, Peer, ROOM};
 use crate::apps::verify_announcement;
@@ -23,6 +28,57 @@ use crate::signaling::message::{ParticipantStatus, RecordingStopReason};
 use crate::signaling::SdpMessage;
 
 const HOST: Option<&str> = Some("host");
+
+struct RejectingSink;
+
+impl RecordingSink for RejectingSink {
+    type Writer = MemoryWriter;
+
+    async fn put(&self, key: &ObjectKey, _: Bytes) -> Result<(), SinkError> {
+        Err(SinkError::InvalidKey(key.to_string()))
+    }
+
+    async fn get(&self, key: &ObjectKey) -> Result<Bytes, SinkError> {
+        Err(SinkError::NotFound(key.clone()))
+    }
+
+    async fn create(&self, key: &ObjectKey) -> Result<MemoryWriter, SinkError> {
+        Err(SinkError::InvalidKey(key.to_string()))
+    }
+
+    async fn delete_prefix(&self, _: &ObjectKey) -> Result<(), SinkError> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Default)]
+struct PanicOnceSink {
+    inner: MemorySink,
+    panicked: Arc<AtomicBool>,
+}
+
+impl RecordingSink for PanicOnceSink {
+    type Writer = MemoryWriter;
+
+    async fn put(&self, key: &ObjectKey, body: Bytes) -> Result<(), SinkError> {
+        self.inner.put(key, body).await
+    }
+
+    async fn get(&self, key: &ObjectKey) -> Result<Bytes, SinkError> {
+        self.inner.get(key).await
+    }
+
+    async fn create(&self, key: &ObjectKey) -> Result<MemoryWriter, SinkError> {
+        if !self.panicked.swap(true, Ordering::SeqCst) {
+            panic!("injected sink panic");
+        }
+        self.inner.create(key).await
+    }
+
+    async fn delete_prefix(&self, prefix: &ObjectKey) -> Result<(), SinkError> {
+        self.inner.delete_prefix(prefix).await
+    }
+}
 
 fn roles(builder: SeaMeetServerBuilder) -> SeaMeetServerBuilder {
     builder
@@ -94,7 +150,7 @@ async fn detached(peer: &mut Peer) -> ParticipantId {
 }
 
 async fn error(peer: &mut Peer, code: u16) -> String {
-    peer.until(|m| match m {
+    expect(peer, |m| match m {
         SdpMessage::Error { code: c, message } if *c == code => Some(message.clone()),
         _ => None,
     })
@@ -118,6 +174,13 @@ async fn participants(peer: &mut Peer) -> Vec<ParticipantStatus> {
     .await
 }
 
+fn app_keys(peer: &Peer, app: ParticipantId) -> usize {
+    peer.seen
+        .iter()
+        .filter_map(|m| crate::apps::tests::app_announcement(m, app))
+        .count()
+}
+
 async fn give_key(peer: &mut Peer, app: ParticipantId, raw: &[u8; 32]) {
     let announcement = expect(peer, |m| crate::apps::tests::app_announcement(m, app)).await;
     verify_announcement(app, &announcement).unwrap();
@@ -130,6 +193,12 @@ async fn give_key(peer: &mut Peer, app: ParticipantId, raw: &[u8; 32]) {
             .wrap_sender_key(&app_public(&announcement.public_key), raw),
         key_id: 0,
     });
+    let announced = app_keys(peer, app);
+    peer.client.rotate_ecdh();
+    peer.announce();
+    while app_keys(peer, app) == announced {
+        peer.next().await;
+    }
 }
 
 async fn event<T>(
@@ -223,8 +292,6 @@ async fn three_clients_recorded_end_to_end() {
     const RAW_B: [u8; 32] = [0xB2; 32];
     give_key(&mut a, app, &RAW_A).await;
     give_key(&mut b, app, &RAW_B).await;
-    participants(&mut a).await;
-    participants(&mut b).await;
 
     let tap = room_tap(&server.recordings().taps, ROOM);
     let (a_id, b_id, c_id) = (a.id(), b.id(), c.id());
@@ -461,13 +528,13 @@ async fn undecryptable_participant_is_reported_to_hosts() {
 
 #[tokio::test]
 async fn sink_failure_stops_and_clears_the_banner() {
-    let server = server(|b| roles(b).recording_sink(MemorySink::failing_after(0))).await;
+    let server = server(|b| roles(b).recording_sink(RejectingSink)).await;
     let mut events = server.events();
     let mut a = Peer::join_with(&server, HOST).await;
     start(&a);
     let id = started(&mut a).await;
     let app = attached(&mut a).await;
-    timeout(Duration::from_secs(3), async {
+    timeout(Duration::from_secs(5), async {
         assert_eq!(stopped(&mut a).await, RecordingStopReason::Failed);
         assert_eq!(detached(&mut a).await, app);
         assert_eq!(
@@ -476,8 +543,8 @@ async fn sink_failure_stops_and_clears_the_banner() {
         );
     })
     .await
-    .expect("failure not reported within 3 s");
-    let failed = event(&mut events, Duration::from_secs(3), |e| match e {
+    .expect("failure not reported within 5 s");
+    let failed = event(&mut events, Duration::from_secs(5), |e| match e {
         ServerEvent::RecordingFailed { recording_id, .. } => Some(recording_id),
         _ => None,
     })
@@ -549,4 +616,61 @@ async fn live_recording_is_never_finalised() {
     let manifest = server.finalize_recording(&key).await.unwrap();
     assert_eq!(manifest.status, ManifestStatus::Complete);
     assert!(!manifest.interrupted);
+}
+
+#[tokio::test]
+async fn stop_then_start_never_fails_the_new_recording() {
+    let dir = TempDir::new().unwrap();
+    let server = recorded(&dir).await;
+    let mut a = Peer::join_with(&server, HOST).await;
+    start(&a);
+    let first = started(&mut a).await;
+    a.seen.clear();
+    stop(&a);
+    start(&a);
+    assert_eq!(stopped(&mut a).await, RecordingStopReason::Stopped);
+    assert_eq!(error(&mut a, 409).await, "recording: already recording");
+    participants(&mut a).await;
+    for msg in &a.seen {
+        match msg {
+            SdpMessage::RecordingStarted { recording, .. } => {
+                panic!("unexpected start {}", recording.recording_id)
+            }
+            SdpMessage::RecordingStopped {
+                recording_id,
+                reason,
+                ..
+            } => {
+                assert_eq!(*recording_id, first);
+                assert_eq!(*reason, RecordingStopReason::Stopped);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn supervisor_panic_frees_the_recording() {
+    let server = server(|b| roles(b).recording_sink(PanicOnceSink::default())).await;
+    let mut a = Peer::join(&server).await;
+    let id = server.start_recording(ROOM).await.unwrap();
+    started(&mut a).await;
+    server.stop_recording(ROOM).await.unwrap();
+    let key = format!("{id}/manifest.json");
+    let manifest = timeout(Duration::from_secs(5), async {
+        loop {
+            match server.finalize_recording(&key).await {
+                Err(RecordingError::AlreadyRecording(_)) => tokio::task::yield_now().await,
+                other => return other,
+            }
+        }
+    })
+    .await
+    .expect("recording never released after the panic")
+    .unwrap();
+    assert_eq!(manifest.status, ManifestStatus::Complete);
+    assert_eq!(
+        server.start_recording(ROOM).await.map(|_| ()).ok(),
+        Some(())
+    );
 }

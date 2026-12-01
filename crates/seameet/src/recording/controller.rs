@@ -28,6 +28,10 @@ pub(crate) enum Command {
         key: ObjectKey,
         reply: Reply<Manifest>,
     },
+    Released {
+        room_id: String,
+        id: RecordingId,
+    },
     Ended {
         room_id: String,
         id: RecordingId,
@@ -36,7 +40,7 @@ pub(crate) enum Command {
 
 struct Active {
     id: RecordingId,
-    stop: oneshot::Sender<StopRequest>,
+    stop: Option<oneshot::Sender<StopRequest>>,
 }
 
 struct Controller<S: RecordingSink> {
@@ -84,11 +88,10 @@ impl<S: RecordingSink> Controller<S> {
                 }
             }
             Command::Finalize { key, reply } => self.finalize(key, reply),
+            Command::Released { room_id, id } => self.release(&room_id, id),
             Command::Ended { room_id, id } => {
                 self.live.remove(&id);
-                if self.active.get(&room_id).is_some_and(|a| a.id == id) {
-                    self.active.remove(&room_id);
-                }
+                self.release(&room_id, id);
             }
         }
     }
@@ -123,21 +126,29 @@ impl<S: RecordingSink> Controller<S> {
             .send_error_to(&by, code, message);
     }
 
+    fn release(&mut self, room_id: &str, id: RecordingId) {
+        if self.active.get(room_id).is_some_and(|a| a.id == id) {
+            self.active.remove(room_id);
+        }
+    }
+
     fn start(
         &mut self,
         room_id: String,
         requester: Requester,
     ) -> Result<(), (RecordingError, Requester)> {
-        if self
-            .active
-            .get(&room_id)
-            .is_some_and(|active| !active.stop.is_closed())
-        {
+        if self.active.contains_key(&room_id) {
             return Err((RecordingError::AlreadyRecording(room_id), requester));
         }
         let id = RecordingId::random();
         let (stop, stopped) = oneshot::channel();
-        self.active.insert(room_id.clone(), Active { id, stop });
+        self.active.insert(
+            room_id.clone(),
+            Active {
+                id,
+                stop: Some(stop),
+            },
+        );
         self.live.insert(id, room_id.clone());
         tokio::spawn(supervisor::run(
             Arc::clone(&self.ctx),
@@ -157,16 +168,14 @@ impl<S: RecordingSink> Controller<S> {
         reply: Option<Reply<RecordingId>>,
     ) -> Result<(), (RecordingError, Option<Reply<RecordingId>>)> {
         let not_recording = || RecordingError::NotRecording(room_id.to_owned());
-        let Some(active) = self.active.remove(room_id) else {
+        let Some(stop) = self.active.get_mut(room_id).and_then(|a| a.stop.take()) else {
             return Err((not_recording(), reply));
         };
         let request = StopRequest {
             reason: RecordingStopReason::Stopped,
             reply,
         };
-        active
-            .stop
-            .send(request)
+        stop.send(request)
             .map_err(|request| (not_recording(), request.reply))
     }
 

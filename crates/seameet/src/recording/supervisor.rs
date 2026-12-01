@@ -6,7 +6,7 @@ use bytes::Bytes;
 use tokio::sync::mpsc::error::SendError;
 use tokio::sync::{broadcast, mpsc, oneshot, RwLock};
 use tokio::task::JoinHandle;
-use tokio::time::{interval, Instant, MissedTickBehavior};
+use tokio::time::{interval_at, Instant, MissedTickBehavior};
 use tracing::warn;
 
 use super::controller::{Command, Reply};
@@ -88,8 +88,22 @@ enum Outcome {
 pub(crate) async fn run<S: RecordingSink>(ctx: Arc<Context<S>>, recording: Recording) {
     let room_id = recording.room_id.clone();
     let id = recording.id;
-    supervise(&ctx, recording).await;
+    if let Err(error) = tokio::spawn(supervise(Arc::clone(&ctx), recording)).await {
+        warn!(%id, %error, "recording supervisor ended abnormally");
+        ctx.state
+            .write()
+            .await
+            .unmark_recording(&room_id, id, RecordingStopReason::Failed);
+    }
     let _ = ctx.commands.send(Command::Ended { room_id, id }).await;
+}
+
+fn host_error(error: &RecordingError) -> (u16, String) {
+    match error {
+        RecordingError::AlreadyRecording(_) => (409, "recording: already recording".to_owned()),
+        RecordingError::RoomNotFound(_) => (404, format!("recording: {error}")),
+        _ => (500, format!("recording: {error}")),
+    }
 }
 
 impl Requester {
@@ -104,8 +118,8 @@ impl Requester {
             }
             (Requester::Host(_), Ok(_)) => {}
             (Requester::Host(by), Err(error)) => {
-                let message = format!("recording: {error}");
-                state.read().await.send_error_to(&by, 500, &message);
+                let (code, message) = host_error(&error);
+                state.read().await.send_error_to(&by, code, &message);
             }
         }
     }
@@ -125,7 +139,8 @@ fn undecryptable_message(notice: &Undecryptable) -> String {
     }
 }
 
-async fn supervise<S: RecordingSink>(ctx: &Context<S>, recording: Recording) {
+async fn supervise<S: RecordingSink>(ctx: Arc<Context<S>>, recording: Recording) {
+    let ctx = &*ctx;
     let Recording {
         room_id,
         id,
@@ -146,9 +161,8 @@ async fn supervise<S: RecordingSink>(ctx: &Context<S>, recording: Recording) {
         manifest_key: manifest_key(id),
     });
 
-    let mut tick = interval(ROSTER_TICK);
+    let mut tick = interval_at(Instant::now() + ROSTER_TICK, ROSTER_TICK);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    tick.tick().await;
     let outcome = loop {
         tokio::select! {
             _ = tick.tick() => {
@@ -198,6 +212,7 @@ async fn supervise<S: RecordingSink>(ctx: &Context<S>, recording: Recording) {
     match outcome {
         Outcome::Stop(StopRequest { reason, reply }) => {
             release(ctx, &room_id, id, reason, attached).await;
+            released(ctx, &room_id, id).await;
             if let Some(reply) = reply {
                 let _ = reply.send(Ok(id));
             }
@@ -234,6 +249,7 @@ async fn supervise<S: RecordingSink>(ctx: &Context<S>, recording: Recording) {
         Outcome::Fail(failure) => {
             let reason = RecordingStopReason::Failed;
             release(ctx, &room_id, id, reason, attached).await;
+            released(ctx, &room_id, id).await;
             ctx.state
                 .read()
                 .await
@@ -352,6 +368,11 @@ async fn release<S: RecordingSink>(
     attached.detach().await;
 }
 
+async fn released<S>(ctx: &Context<S>, room_id: &str, id: RecordingId) {
+    let room_id = room_id.to_owned();
+    let _ = ctx.commands.send(Command::Released { room_id, id }).await;
+}
+
 async fn put_failed<S: RecordingSink>(
     ctx: &Context<S>,
     id: RecordingId,
@@ -438,5 +459,27 @@ fn forward(
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_errors_map_to_status_codes() {
+        let room = || "r".to_owned();
+        assert_eq!(
+            host_error(&RecordingError::AlreadyRecording(room())),
+            (409, "recording: already recording".to_owned())
+        );
+        assert_eq!(
+            host_error(&RecordingError::RoomNotFound(room())),
+            (404, "recording: room r has no participant".to_owned())
+        );
+        assert_eq!(
+            host_error(&RecordingError::Stopped),
+            (500, "recording: the recorder has stopped".to_owned())
+        );
     }
 }
