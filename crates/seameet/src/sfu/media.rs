@@ -140,6 +140,39 @@ fn is_pending_media_stale(wallclock: Instant, now: Instant) -> bool {
 
 // ── UDP reader (single socket, routed per peer) ─────────────────
 
+const SAFETY_PLI_PERIOD: Duration = Duration::from_secs(30);
+const ACTIVE_SPEAKER_PERIOD: Duration = Duration::from_millis(500);
+const SOURCE_KEYFRAME_RETRY_PERIOD: Duration = Duration::from_millis(250);
+const SOURCE_KEYFRAME_RETRY_WINDOW: Duration = Duration::from_secs(3);
+const PLI_BURST_DELAYS_MS: [u64; 5] = [0, 200, 500, 1000, 2000];
+
+fn periodic(period: Duration) -> tokio::time::Interval {
+    let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    interval
+}
+
+fn next_wake(
+    timeout: Option<Instant>,
+    burst_start: Option<Instant>,
+    burst_index: usize,
+    bursting: bool,
+) -> Option<Instant> {
+    let burst = burst_start.filter(|_| bursting).and_then(|t0| {
+        PLI_BURST_DELAYS_MS
+            .get(burst_index)
+            .map(|ms| t0 + Duration::from_millis(*ms))
+    });
+    timeout.into_iter().chain(burst).min()
+}
+
+async fn wake_at(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
+        None => std::future::pending().await,
+    }
+}
+
 const STUN_MAGIC_COOKIE: [u8; 4] = [0x21, 0x12, 0xA4, 0x42];
 const STUN_HEADER_LEN: usize = 20;
 const STUN_MAX_LEN: usize = 1500;
@@ -307,6 +340,10 @@ impl PathWatch {
         }
     }
 
+    fn deadline(&self) -> Option<Instant> {
+        self.lost_at.map(|t| t + self.limit)
+    }
+
     fn is_dead(&self, now: Instant) -> bool {
         self.lost_at
             .is_some_and(|t| now.saturating_duration_since(t) >= self.limit)
@@ -352,12 +389,13 @@ pub async fn run_media(
     let mut post_connect_pli_count: u32 = 0;
 
     let mut source_slots: HashMap<ParticipantId, SourceSlot> = HashMap::new();
-    let mut last_pli = Instant::now();
+    let mut safety_pli_tick = periodic(SAFETY_PLI_PERIOD);
     let mut last_bwe_notify = Instant::now();
     let mut last_remote_peer_count: usize = 0;
     // Active speaker detection: exponential moving average of audio level per peer.
     let mut audio_levels: HashMap<ParticipantId, f32> = HashMap::new();
-    let mut last_speaker_broadcast = Instant::now();
+    let mut active_speaker_tick = periodic(ACTIVE_SPEAKER_PERIOD);
+    let mut source_keyframe_retry_tick = periodic(SOURCE_KEYFRAME_RETRY_PERIOD);
     let mut current_active_speaker: Option<ParticipantId> = None;
     let mut all_mids: Vec<(Mid, MediaKind)> = Vec::new();
     let mut rtp_rx_count: u64 = 0;
@@ -459,7 +497,6 @@ pub async fn run_media(
             if connected_at.is_none() {
                 connected_at = Some(Instant::now());
             }
-            const PLI_BURST_DELAYS_MS: [u64; 5] = [0, 200, 500, 1000, 2000];
             if let Some(t0) = connected_at {
                 let elapsed_ms = t0.elapsed().as_millis() as u64;
                 let idx = post_connect_pli_count as usize;
@@ -493,10 +530,15 @@ pub async fn run_media(
             break;
         }
 
-        let wait = timeout
-            .map(|t| t.saturating_duration_since(Instant::now()))
-            .unwrap_or(Duration::from_millis(5))
-            .min(Duration::from_millis(5));
+        let wake = next_wake(
+            timeout,
+            connected_at,
+            post_connect_pli_count as usize,
+            ice_connected && media_started,
+        )
+        .into_iter()
+        .chain(path.deadline())
+        .min();
 
         tokio::select! {
             cmd = cmd_rx.recv() => {
@@ -808,75 +850,56 @@ pub async fn run_media(
                 }
             }
 
-            _ = tokio::time::sleep(wait) => {
-                let _ = rtc.handle_input(Input::Timeout(Instant::now()));
+            _ = wake_at(wake) => {}
 
-                // Safety-net PLI at 30s intervals — only for own video/screen.
-                // No blast to all peers; targeted PLI on new peer / packet loss
-                // is handled elsewhere. This avoids ~10x bandwidth waste from
-                // unnecessary keyframes every 5s.
-                if media_started && last_pli.elapsed() >= Duration::from_secs(30) {
-                    last_pli = Instant::now();
-                    if let Some(mid) = own_video_mid {
-                        let mut api = rtc.direct_api();
-                        if let Some(rx) = api.stream_rx_by_mid(mid, None) {
-                            rx.request_keyframe(str0m::media::KeyframeRequestKind::Pli);
-                        }
-                    }
-                    if let Some(mid) = own_screen_mid {
-                        let mut api = rtc.direct_api();
-                        if let Some(rx) = api.stream_rx_by_mid(mid, None) {
-                            rx.request_keyframe(str0m::media::KeyframeRequestKind::Pli);
-                        }
+            _ = safety_pli_tick.tick(), if media_started => {
+                for mid in [own_video_mid, own_screen_mid].into_iter().flatten() {
+                    let mut api = rtc.direct_api();
+                    if let Some(rx) = api.stream_rx_by_mid(mid, None) {
+                        rx.request_keyframe(str0m::media::KeyframeRequestKind::Pli);
                     }
                 }
+            }
 
-                // Active speaker detection: every 500ms, find the loudest peer
-                // and broadcast if the speaker changed.
-                if media_started && last_speaker_broadcast.elapsed() >= Duration::from_millis(500) {
-                    last_speaker_broadcast = Instant::now();
-                    // Find peer with highest EMA audio level (threshold: 10 to avoid noise)
-                    let loudest = audio_levels.iter()
-                        .filter(|(_, level)| **level > 10.0)
-                        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal));
-                    if let Some((speaker_pid, level)) = loudest {
-                        let speaker_pid = *speaker_pid;
-                        let level_u8 = (*level as u8).min(127);
-                        if current_active_speaker != Some(speaker_pid) {
-                            current_active_speaker = Some(speaker_pid);
-                            let msg = SdpMessage::ActiveSpeaker {
-                                room_id: room_id.clone(),
-                                speaker: speaker_pid,
-                                level: level_u8,
-                            };
-                            if let Ok(json) = serde_json::to_string(&msg) {
-                                let p = peers.read().await;
-                                for peer in p.values() {
-                                    let _ = peer.ws_tx.send(json.clone());
-                                }
+            _ = active_speaker_tick.tick(), if media_started => {
+                let loudest = audio_levels.iter()
+                    .filter(|(_, level)| **level > 10.0)
+                    .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal));
+                if let Some((speaker_pid, level)) = loudest {
+                    let speaker_pid = *speaker_pid;
+                    let level_u8 = (*level as u8).min(127);
+                    if current_active_speaker != Some(speaker_pid) {
+                        current_active_speaker = Some(speaker_pid);
+                        let msg = SdpMessage::ActiveSpeaker {
+                            room_id: room_id.clone(),
+                            speaker: speaker_pid,
+                            level: level_u8,
+                        };
+                        if let Ok(json) = serde_json::to_string(&msg) {
+                            let p = peers.read().await;
+                            for peer in p.values() {
+                                let _ = peer.ws_tx.send(json.clone());
                             }
                         }
                     }
-                    // Decay all levels towards zero for peers that stopped talking
-                    for level in audio_levels.values_mut() {
-                        *level *= 0.85;
-                    }
                 }
+                for level in audio_levels.values_mut() {
+                    *level *= 0.85;
+                }
+            }
 
-                // Burst keyframes for newly discovered sources (retry for 3s)
-                if !source_keyframe_pending.is_empty() {
-                    let p = peers.read().await;
-                    source_keyframe_pending.retain(|source_pid, since| {
-                        if since.elapsed() < Duration::from_secs(3) {
-                            if let Some(peer) = p.get(source_pid) {
-                                let _ = peer.cmd_tx.send(PeerCmd::RequestKeyframe);
-                            }
-                            true
-                        } else {
-                            false
+            _ = source_keyframe_retry_tick.tick(), if !source_keyframe_pending.is_empty() => {
+                let p = peers.read().await;
+                source_keyframe_pending.retain(|source_pid, since| {
+                    if since.elapsed() < SOURCE_KEYFRAME_RETRY_WINDOW {
+                        if let Some(peer) = p.get(source_pid) {
+                            let _ = peer.cmd_tx.send(PeerCmd::RequestKeyframe);
                         }
-                    });
-                }
+                        true
+                    } else {
+                        false
+                    }
+                });
             }
         }
     }
@@ -3782,5 +3805,119 @@ a=mid:3\r\n";
             }
             _ => panic!("expected a tapped packet"),
         }
+    }
+
+    struct MediaLoop {
+        cmd_tx: mpsc::UnboundedSender<PeerCmd>,
+        source_rx: mpsc::UnboundedReceiver<PeerCmd>,
+        _ws_rx: mpsc::Receiver<String>,
+    }
+
+    async fn spawn_media_loop() -> MediaLoop {
+        let (server, mids, audio_pt, video_pt) = setup_server_rtc(2, 3);
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let local_addr = socket.local_addr().unwrap();
+        let (source, source_rx) = test_peer("source");
+        let peers: Peers = Arc::new(RwLock::new(HashMap::from([(pid(2), source)])));
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (ws_tx, ws_rx) = WsSink::channel(64);
+        tokio::spawn(run_media(
+            server,
+            socket,
+            local_addr,
+            pid(1),
+            cmd_rx,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(1)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(std::sync::RwLock::new("own".into())),
+            peers,
+            Arc::new(DashMap::new()),
+            audio_pt,
+            video_pt,
+            mids,
+            ws_tx,
+            "room".to_owned(),
+            0,
+            Arc::new(RoomTap::default()),
+            Duration::from_secs(60),
+        ));
+        cmd_tx
+            .send(PeerCmd::Media(ForwardedMedia {
+                seq_no: 1,
+                time: 90_000,
+                marker: true,
+                payload: Bytes::from(vec![0u8; 100]),
+                is_audio: false,
+                is_screen: false,
+                source_pid: pid(2),
+                wallclock: Instant::now(),
+                ext_vals: Arc::new(ExtensionValues::default()),
+            }))
+            .unwrap();
+        MediaLoop {
+            cmd_tx,
+            source_rx,
+            _ws_rx: ws_rx,
+        }
+    }
+
+    fn keyframe_requests(rx: &mut mpsc::UnboundedReceiver<PeerCmd>) -> usize {
+        let mut count = 0;
+        while let Ok(cmd) = rx.try_recv() {
+            if matches!(cmd, PeerCmd::RequestKeyframe) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    #[tokio::test]
+    async fn new_source_keyframe_retry_runs_under_constant_load() {
+        let mut media = spawn_media_loop().await;
+        let end = tokio::time::Instant::now() + Duration::from_millis(1500);
+        while tokio::time::Instant::now() < end {
+            media.cmd_tx.send(PeerCmd::SetMuted(false)).unwrap();
+            tokio::task::yield_now().await;
+        }
+        let requests = keyframe_requests(&mut media.source_rx);
+        assert!(requests >= 4, "{requests}");
+    }
+
+    #[test]
+    fn idle_wake_follows_rtc_timeout_without_cap() {
+        let timeout = Instant::now() + Duration::from_secs(10);
+        assert_eq!(next_wake(Some(timeout), None, 0, false), Some(timeout));
+        assert_eq!(next_wake(None, None, 0, false), None);
+    }
+
+    #[test]
+    fn stalled_burst_does_not_wake_in_the_past() {
+        let t0 = Instant::now() - Duration::from_secs(1);
+        let timeout = t0 + Duration::from_secs(10);
+        assert_eq!(next_wake(Some(timeout), Some(t0), 2, false), Some(timeout));
+        assert_eq!(next_wake(None, Some(t0), 2, false), None);
+    }
+
+    #[test]
+    fn active_burst_wakes_at_next_step() {
+        let t0 = Instant::now();
+        let timeout = t0 + Duration::from_secs(10);
+        assert_eq!(
+            next_wake(Some(timeout), Some(t0), 2, true),
+            Some(t0 + Duration::from_millis(500))
+        );
+        assert_eq!(
+            next_wake(Some(timeout), Some(t0), PLI_BURST_DELAYS_MS.len(), true),
+            Some(timeout)
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_media_loop_does_not_spin_keyframe_retries() {
+        let mut media = spawn_media_loop().await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let requests = keyframe_requests(&mut media.source_rx);
+        assert!((4..=12).contains(&requests), "{requests}");
     }
 }
