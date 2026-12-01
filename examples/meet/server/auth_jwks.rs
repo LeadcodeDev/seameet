@@ -19,6 +19,8 @@ use crate::http::{AuthOutcome, AuthProvider};
 #[allow(clippy::unusual_byte_groupings)]
 pub const DEFAULT_PID_NAMESPACE: Uuid = Uuid::from_u128(0x73656d65_6574_5f70_6964_5f6e73313030);
 
+pub const INVALID_TOKEN: &str = "invalid token";
+
 #[derive(Debug, Clone)]
 pub struct JwksConfig {
     pub issuer: String,
@@ -165,6 +167,7 @@ impl JwksAuth {
         validation.set_issuer(&[&self.config.issuer]);
         validation.set_audience(&[&self.config.audience]);
         validation.validate_exp = true;
+        validation.validate_nbf = true;
 
         let data = decode::<OidcClaims>(bearer, key, &validation)
             .map_err(|e| format!("token rejected: {e}"))?;
@@ -207,7 +210,10 @@ impl AuthProvider for JwksAuth {
                 display_name: v.display_name,
                 role: v.role,
             },
-            Err(reason) => AuthOutcome::Rejected(reason),
+            Err(reason) => {
+                debug!(%reason, "jwt rejected");
+                AuthOutcome::Rejected(INVALID_TOKEN.to_owned())
+            }
         }
     }
 }
@@ -264,6 +270,8 @@ mod tests {
         sub: &'a str,
         exp: u64,
         iat: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        nbf: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         name: Option<&'a str>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -341,6 +349,55 @@ mod tests {
             auth.authorize(Some(&token), "any-room", None),
             AuthOutcome::Rejected(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn rejects_token_not_yet_valid() {
+        let auth = auth_with_pem_key();
+        let token = mint(Claims {
+            iss: "https://idp.example.com/",
+            aud: "seameet",
+            sub: "user-42",
+            exp: now() + 1200,
+            iat: now(),
+            nbf: Some(now() + 600),
+            ..Default::default()
+        });
+        assert!(matches!(
+            auth.authorize(Some(&token), "any-room", None),
+            AuthOutcome::Rejected(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn rejection_reason_is_fixed() {
+        let auth = auth_with_pem_key();
+        let expired = mint(Claims {
+            iss: "https://idp.example.com/",
+            aud: "seameet",
+            sub: "user-42",
+            exp: now() - 600,
+            iat: now() - 1200,
+            ..Default::default()
+        });
+        let wrong_issuer = mint(Claims {
+            iss: "https://attacker.example.com/",
+            aud: "seameet",
+            sub: "user-42",
+            exp: now() + 60,
+            iat: now(),
+            ..Default::default()
+        });
+        for token in [expired.as_str(), wrong_issuer.as_str(), "not-a-jwt"] {
+            match auth.authorize(Some(token), "any-room", None) {
+                AuthOutcome::Rejected(reason) => assert_eq!(reason, INVALID_TOKEN),
+                other => panic!("expected Rejected, got {other:?}"),
+            }
+        }
+        match JwksAuth::new(config()).authorize(Some(&wrong_issuer), "any-room", None) {
+            AuthOutcome::Rejected(reason) => assert_eq!(reason, INVALID_TOKEN),
+            other => panic!("expected Rejected, got {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -482,6 +539,7 @@ mod tests {
             sub: "user-42",
             exp: now() + 60,
             iat: now(),
+            nbf: None,
             name,
             seameet_role: role,
             seameet_room: room,
