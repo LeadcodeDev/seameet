@@ -11,7 +11,6 @@ use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
 #[cfg(feature = "system-apps")]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const APP_INBOX_CAP: usize = 1024;
 
 #[cfg_attr(not(feature = "system-apps"), allow(dead_code))]
@@ -65,7 +64,6 @@ pub(crate) struct AppMember {
 
 #[cfg(feature = "system-apps")]
 impl AppMember {
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(id: ParticipantId, spec: AppSpec, inbox: mpsc::Sender<AppSignal>) -> Self {
         Self { id, spec, inbox }
     }
@@ -92,17 +90,19 @@ impl AppMember {
 }
 
 #[cfg(feature = "system-apps")]
-#[cfg_attr(not(test), allow(dead_code))]
+/// Why an app could not be attached to a room.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum AttachError {
+    /// The room does not exist: it has no participant.
     #[error("room {0} has no participant")]
     RoomNotFound(String),
+    /// The app id is already used in the room.
     #[error("app id is already used in the room")]
     IdTaken,
 }
 
 #[cfg(feature = "system-apps")]
-#[cfg_attr(not(test), allow(dead_code))]
 impl SignalingState {
     pub(crate) fn attach_app(&mut self, room_id: &str, app: AppMember) -> Result<(), AttachError> {
         let room = self

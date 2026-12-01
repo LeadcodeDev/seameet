@@ -150,6 +150,23 @@ Browser                   WsListener              SignalingEngine            Sfu
   │                          │                          │──────────────────────→│
 ```
 
+### System identities
+
+With the `system-apps` feature, the server can attach in-process apps (a recorder, a transcriber) to a room. An app is listed in `room_status.apps` and announced with `app_attached` / `app_detached`. It never appears in `participants`, has no WebRTC peer and does not count toward `max_room_members`.
+
+Each app announces an ECDH key signed by the server's system identity key. Participants send it their E2EE sender keys, and the app decrypts their media frames with a `FrameDecryptor`. Participants compare `system_identity_fingerprint()` to trust the app. Inject a stable key with `system_identity_key(...)`, otherwise a new one is generated at each start.
+
+```rust,ignore
+use seameet::AppSpec;
+
+let apps = server.system_apps();
+let mut recorder = apps.attach("room-42", AppSpec::new("Recorder", "Meeting transcript")?).await?;
+let mut decryptor = recorder.take_decryptor().expect("first call");
+// For each E2EE RTP payload received from `from`:
+let plain = decryptor.decrypt(from, &payload)?;
+// Dropping `recorder` detaches the app; `recorder.detach().await` waits for it.
+```
+
 ### Room API (experimental)
 
 > **Experimental, behind the `room` feature.** `Room` does not carry media to remote browsers yet: `add_participant` ignores its signaling and processor arguments, and each participant's socket is bound to `127.0.0.1`. Use `SeaMeetServer` (feature `sfu`) for real calls.
@@ -334,6 +351,7 @@ The `seameet` crate uses feature flags to keep the dependency tree lean:
 | `sfu`         | no      | `SeaMeetServer`, its builder and the signaling engine (implies `tungstenite`) |
 | `opus-ffi`    | no      | Native Opus encoder/decoder through FFI bindings (implies `room`) |
 | `room`        | no      | Experimental in-process `Room` API and its media pipeline (`pipeline`, `rtp` modules) |
+| `system-apps` | no      | System identities: apps attached to a room that decrypt E2EE media (implies `sfu`) |
 
 ```toml
 # SFU server

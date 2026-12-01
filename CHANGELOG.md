@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- System identities (`SystemApps::attach`, feature `system-apps`): in-process
+  room apps that receive E2EE sender keys and decrypt media frames;
+  `room_status.apps`, `app_attached`, `app_detached`.
+
 ### Breaking
 
 - `on_authenticate` returns `Admission` (identity, display name, role)

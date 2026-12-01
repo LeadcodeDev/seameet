@@ -1,12 +1,120 @@
-//! End-to-end encryption identity for system apps attached to a room.
+//! System apps: in-process room members that receive E2EE sender keys.
 
+mod agent;
 mod frame;
 mod identity;
 mod key_exchange;
+mod runtime;
+#[cfg(test)]
+mod test_client;
+#[cfg(test)]
+mod tests;
 
+use std::sync::Arc;
+
+use tokio::sync::{mpsc, oneshot, RwLock};
+use tokio::task::JoinHandle;
+
+pub use crate::signaling::apps::AttachError;
 pub use frame::{FrameDecryptor, FrameError};
 pub use identity::{Fingerprint, SystemIdentityKey};
 pub use key_exchange::KeyError;
+
+use crate::domain::{AppSpec, ParticipantId};
+use crate::signaling::apps::{AppMember, APP_INBOX_CAP};
+use crate::signaling::engine::SignalingState;
+use key_exchange::AppEcdhKey;
+use runtime::Runtime;
+
+/// Attaches system apps to rooms. Cheap to clone.
+#[derive(Clone)]
+pub struct SystemApps {
+    state: Arc<RwLock<SignalingState>>,
+    identity: Arc<SystemIdentityKey>,
+}
+
+impl SystemApps {
+    pub(crate) fn new(state: Arc<RwLock<SignalingState>>, identity: SystemIdentityKey) -> Self {
+        Self {
+            state,
+            identity: Arc::new(identity),
+        }
+    }
+
+    /// Returns the fingerprint of the server's system identity key.
+    pub fn fingerprint(&self) -> Fingerprint {
+        self.identity.fingerprint()
+    }
+
+    /// Attaches an app to a room that has at least one participant.
+    pub async fn attach(&self, room_id: &str, spec: AppSpec) -> Result<AttachedApp, AttachError> {
+        let (inbox_tx, inbox) = mpsc::channel(APP_INBOX_CAP);
+        let id = {
+            let mut state = self.state.write().await;
+            let id = ParticipantId::random();
+            match state.attach_app(room_id, AppMember::new(id, spec.clone(), inbox_tx.clone())) {
+                Err(AttachError::IdTaken) => {
+                    let id = ParticipantId::random();
+                    state.attach_app(room_id, AppMember::new(id, spec, inbox_tx))?;
+                    id
+                }
+                attached => attached.map(|()| id)?,
+            }
+        };
+        let (key_tx, key_rx) = mpsc::unbounded_channel();
+        let (stop, stopped) = oneshot::channel();
+        let task = tokio::spawn(runtime::run(Runtime {
+            state: Arc::clone(&self.state),
+            identity: Arc::clone(&self.identity),
+            room_id: room_id.to_owned(),
+            id,
+            ecdh: AppEcdhKey::generate(),
+            inbox,
+            keys: key_tx,
+            stop: stopped,
+        }));
+        Ok(AttachedApp {
+            id,
+            room_id: room_id.to_owned(),
+            decryptor: Some(FrameDecryptor::new(key_rx)),
+            stop,
+            task,
+        })
+    }
+}
+
+/// An app attached to a room. Dropping it detaches the app.
+#[must_use = "dropping the handle detaches the app"]
+pub struct AttachedApp {
+    id: ParticipantId,
+    room_id: String,
+    decryptor: Option<FrameDecryptor>,
+    stop: oneshot::Sender<()>,
+    task: JoinHandle<()>,
+}
+
+impl AttachedApp {
+    /// The app's id in the room.
+    pub fn id(&self) -> ParticipantId {
+        self.id
+    }
+
+    /// The room the app is attached to.
+    pub fn room_id(&self) -> &str {
+        &self.room_id
+    }
+
+    /// Takes the frame decryptor fed with the participants' sender keys. Returns `Some` once.
+    pub fn take_decryptor(&mut self) -> Option<FrameDecryptor> {
+        self.decryptor.take()
+    }
+
+    /// Detaches the app and waits until `app_detached` has been broadcast.
+    pub async fn detach(self) {
+        let _ = self.stop.send(());
+        let _ = self.task.await;
+    }
+}
 
 #[cfg(test)]
 pub(crate) mod fixture {

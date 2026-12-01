@@ -85,6 +85,11 @@ pub use crate::signaling::{WsSignaling, WsSignalingConfig};
 
 // ── Server ──────────────────────────────────────────────────────────────
 
+#[cfg(feature = "system-apps")]
+pub use apps::{
+    AttachError, AttachedApp, Fingerprint, FrameDecryptor, FrameError, KeyError, SystemApps,
+    SystemIdentityKey,
+};
 #[cfg(feature = "sfu")]
 pub use server::{ConnectionHandler, SeaMeetServer, SeaMeetServerBuilder, ShutdownHandle};
 #[cfg(feature = "sfu")]
