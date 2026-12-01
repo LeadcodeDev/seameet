@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::domain::ParticipantId;
+use crate::sfu::tap::{tap_audio, RoomTap};
 use crate::signaling::engine::WsSink;
 use crate::signaling::SdpMessage;
 use bytes::Bytes;
@@ -201,6 +202,7 @@ pub async fn run_media(
     ws_tx: WsSink,
     room_id: String,
     my_gen: u64,
+    tap: Arc<RoomTap>,
 ) {
     let mut own_audio_mid: Option<Mid> = None;
     let mut own_video_mid: Option<Mid> = None;
@@ -275,6 +277,7 @@ pub async fn run_media(
             &ws_tx,
             &mut last_bwe_notify,
             &mut audio_levels,
+            &tap,
         )
         .await;
 
@@ -841,6 +844,7 @@ async fn drain_outputs(
     ws_tx: &WsSink,
     last_bwe_notify: &mut Instant,
     audio_levels: &mut HashMap<ParticipantId, f32>,
+    tap: &RoomTap,
 ) -> Option<Instant> {
     // Resolve screen share SSRC from own_screen_mid via str0m's stream mapping.
     // This is the authoritative source — no heuristic needed.
@@ -906,6 +910,9 @@ async fn drain_outputs(
                     // Zero-copy: wrap payload in Bytes (Arc-backed) so
                     // cloning to N-1 peers is a refcount bump, not a memcpy.
                     let payload: Bytes = Bytes::copy_from_slice(&pkt.payload);
+                    if is_audio {
+                        tap_audio(tap, *pid, ssrc_raw, pkt.header.timestamp, &payload, now);
+                    }
                     let ext_vals = Arc::new(pkt.header.ext_vals.clone());
                     let p = peers.read().await;
                     for (id, peer) in p.iter() {
@@ -3392,5 +3399,29 @@ a=mid:3\r\n";
             now - Duration::from_millis(100),
             now
         ));
+    }
+
+    #[cfg(feature = "recording")]
+    #[tokio::test]
+    async fn tap_audio_keeps_pid_ssrc_timestamp_and_shares_the_payload() {
+        use crate::sfu::tap::{IngestMsg, TapSender};
+        let tap = RoomTap::default();
+        let (tx, mut rx) = mpsc::channel(8);
+        assert!(tap.install(TapSender::new(
+            tx,
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            "room"
+        )));
+        let original = Bytes::copy_from_slice(b"opus-frame");
+        tap_audio(&tap, pid(3), 0xdead_beef, 48_000, &original, Instant::now());
+        match rx.try_recv() {
+            Ok(IngestMsg::Packet(p)) => {
+                assert_eq!(p.from, pid(3));
+                assert_eq!(p.ssrc, 0xdead_beef);
+                assert_eq!(p.rtp_ts, 48_000);
+                assert_eq!(p.payload.as_ptr(), original.as_ptr());
+            }
+            _ => panic!("expected a tapped packet"),
+        }
     }
 }
