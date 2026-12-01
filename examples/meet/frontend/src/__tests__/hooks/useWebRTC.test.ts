@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest'
 import { renderHook, act } from '@testing-library/react'
-import { useWebRTC, clampToBwe } from '@/hooks/useWebRTC'
+import { useWebRTC, clampToBwe, MEDIA_SESSION_ENDED } from '@/hooks/useWebRTC'
 import type { UseSignalingReturn } from '@/hooks/useSignaling'
 import type { SignalingMessage } from '@/types'
 import { createMockStream } from '../mocks/mock-media'
@@ -563,6 +563,17 @@ describe('useWebRTC', () => {
     const offersBefore = signaling.sendOffer.mock.calls.length
     await send(result, { type: 'request_renegotiation', room_id: 'room-1', needed_slots: 1 })
     expect(signaling.sendOffer.mock.calls.length).toBeGreaterThan(offersBefore)
+  })
+
+  it('a lost media session rebuilds the connection through a signaling reconnect', async () => {
+    const { result, signaling } = renderWebRTC()
+    await join(result)
+
+    await send(result, { type: 'error', code: 503, message: 'recording: busy, try again' })
+    expect(signaling.reconnect).not.toHaveBeenCalled()
+
+    await send(result, { type: 'error', code: 503, message: MEDIA_SESSION_ENDED })
+    expect(signaling.reconnect).toHaveBeenCalledTimes(1)
   })
 
   it('request_renegotiation adds transceiver slots and renegotiates', async () => {

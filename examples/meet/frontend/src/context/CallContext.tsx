@@ -2,7 +2,7 @@ import { createContext, useContext, useEffect, useCallback, useRef, useState, ty
 import { useNavigate } from 'react-router-dom'
 import { useSignaling } from '@/hooks/useSignaling'
 import { useMediaDevices, type MediaKind, type VideoSettings } from '@/hooks/useMediaDevices'
-import { useWebRTC, type RemotePeer } from '@/hooks/useWebRTC'
+import { useWebRTC, isMediaSessionEnded, type RemotePeer } from '@/hooks/useWebRTC'
 import { useE2EE, type E2EEPeerState } from '@/hooks/useE2EE'
 import type { ChatMessage } from '@/components/ChatPanel'
 import type { SignalingMessage } from '@/types'
@@ -172,6 +172,10 @@ export function CallProvider({ participantId, displayName, roomId, authToken, in
       // bounce the user back to their login flow.
       if (msg.type === 'error' && isRecordingNotice(msg)) {
         setRecordingNotice(msg.message)
+        return
+      }
+      if (msg.type === 'error' && isMediaSessionEnded(msg)) {
+        webrtcHandlerRef.current(msg)
         return
       }
       if (msg.type === 'error') {
