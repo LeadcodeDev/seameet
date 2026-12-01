@@ -40,7 +40,9 @@ impl Decoder<EncodedAudio, PcmFrame> for AudioPassthrough {
             ));
         }
         let samples: Vec<f32> = sample_bytes
-            .as_chunks::<4>().0.iter()
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
 

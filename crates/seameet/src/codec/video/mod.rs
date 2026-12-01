@@ -65,7 +65,9 @@ mod inner {
     impl Encoder<VideoFrame, EncodedVideo> for Vp8Encoder {
         fn encode(&mut self, input: VideoFrame) -> Result<EncodedVideo, SeaMeetError> {
             tracing::warn!("using VP8 stub encoder: no native VP8 encoder is available");
-            let is_keyframe = self.frame_count.is_multiple_of(self.config.keyframe_interval);
+            let is_keyframe = self
+                .frame_count
+                .is_multiple_of(self.config.keyframe_interval);
             self.frame_count += 1;
             // Stub: return a minimal payload.
             Ok(EncodedVideo {
