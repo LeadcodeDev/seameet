@@ -6,6 +6,7 @@
 //! participants of its room, announcing per-source mids with `source_routed`.
 //! [`SfuServer`] implements the signaling hooks that create those tasks.
 
+mod counters;
 mod ice_filter;
 pub mod media;
 mod speaker;
@@ -22,6 +23,7 @@ use crate::signaling::engine::{
     broadcast_room_status, clip, SignalingHooks, SignalingState, WsSink,
 };
 use crate::signaling::SdpMessage;
+use counters::Counters;
 use dashmap::DashMap;
 use media::*;
 use speaker::{run_election, RoomSpeakers};
@@ -127,6 +129,7 @@ pub struct SfuServer {
     media_tasks: std::sync::Mutex<tokio::task::JoinSet<()>>,
     taps: TapRegistry,
     signaling: Arc<RwLock<SignalingState>>,
+    counters: Arc<Counters>,
 }
 
 impl SfuServer {
@@ -167,12 +170,17 @@ impl SfuServer {
             media_tasks: std::sync::Mutex::new(tokio::task::JoinSet::new()),
             taps: TapRegistry::default(),
             signaling: Arc::new(RwLock::new(SignalingState::new())),
+            counters: Arc::default(),
         }))
     }
 
     #[cfg_attr(not(feature = "recording"), allow(dead_code))]
     pub(crate) fn taps(&self) -> TapRegistry {
         Arc::clone(&self.taps)
+    }
+
+    pub(crate) fn counters(&self) -> &Counters {
+        &self.counters
     }
 
     pub(crate) fn shutdown(&self) {
@@ -482,6 +490,7 @@ impl SignalingHooks for SfuServer {
                 let socket_clone = Arc::clone(&self.socket);
                 let routes_clone = Arc::clone(&self.routes);
                 let ws_tx_clone = self_tx.clone();
+                let counters = Arc::clone(&self.counters);
                 self.spawn_media(guard, async move {
                     run_media(
                         rtc,
@@ -504,6 +513,7 @@ impl SignalingHooks for SfuServer {
                         tap,
                         MEDIA_PATH_TIMEOUT,
                         speakers,
+                        counters,
                     )
                     .await
                 });
@@ -1115,6 +1125,7 @@ mod tests {
                 media_tasks: std::sync::Mutex::new(tokio::task::JoinSet::new()),
                 taps: TapRegistry::default(),
                 signaling: Arc::new(RwLock::new(SignalingState::new())),
+                counters: Arc::default(),
             });
 
             Self {

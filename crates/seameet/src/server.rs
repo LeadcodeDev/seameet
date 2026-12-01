@@ -24,6 +24,7 @@ use crate::recording::{
     self, Manifest, RecorderDeps, RecorderFactory, RecordingError, RecordingSink, Recordings,
 };
 use crate::server_event::ServerEvent;
+use crate::server_stats::ServerStats;
 
 // ── Closure type aliases ─────────────────────────────────────────────
 
@@ -691,6 +692,15 @@ impl SeaMeetServer {
     /// The actual UDP port the SFU is listening on.
     /// The address the WebSocket listener is bound to, or `None` when built
     /// with `without_listener()`.
+    pub async fn stats(&self) -> ServerStats {
+        let (rooms, participants) = self.handler.state.read().await.occupancy();
+        self.handler
+            .hooks
+            .inner
+            .counters()
+            .snapshot(rooms, participants)
+    }
+
     pub fn ws_local_addr(&self) -> Option<std::net::SocketAddr> {
         self.listener.as_ref().and_then(|l| l.local_addr().ok())
     }
@@ -951,6 +961,28 @@ pub(crate) mod tests {
         )
         .await
         .expect("run_until did not return");
+    }
+
+    #[tokio::test]
+    async fn test_stats_follow_rooms_and_participants() {
+        let server = SeaMeetServer::builder()
+            .without_listener()
+            .udp_port(0)
+            .allow_unauthenticated_joins()
+            .build()
+            .await
+            .unwrap();
+        assert_eq!(server.stats().await, ServerStats::default());
+
+        let handler = server.connection_handler();
+        let (conn, in_tx, mut out_rx) = mock_connection();
+        tokio::spawn(async move { handler.handle(conn).await });
+        join_and_expect_ready(&in_tx, &mut out_rx).await;
+
+        let stats = server.stats().await;
+        assert_eq!((stats.rooms, stats.participants), (1, 1));
+        assert_eq!(stats.packets_received, 0);
+        server.shutdown_handle().shutdown();
     }
 
     async fn first_join_reply(server: &SeaMeetServer, claimed: u128) -> SdpMessage {

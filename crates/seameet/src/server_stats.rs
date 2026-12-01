@@ -1,0 +1,10 @@
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ServerStats {
+    pub rooms: usize,
+    pub participants: usize,
+    pub packets_received: u64,
+    pub packets_forwarded: u64,
+    pub packets_dropped: u64,
+    pub recording_packets_dropped: u64,
+}

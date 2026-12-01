@@ -39,14 +39,14 @@ pub(crate) fn tap_audio(
     rtp_ts: u32,
     payload: &Bytes,
     now: std::time::Instant,
-) {
+) -> bool {
     tap.offer(|| TappedPacket {
         from,
         ssrc,
         rtp_ts,
         received_at: tokio::time::Instant::from_std(now),
         payload: payload.clone(),
-    });
+    })
 }
 
 #[cfg(feature = "recording")]
@@ -113,14 +113,14 @@ pub(crate) struct RoomTap {
 #[cfg(feature = "recording")]
 impl RoomTap {
     #[inline]
-    pub(crate) fn offer(&self, packet: impl FnOnce() -> TappedPacket) {
+    pub(crate) fn offer(&self, packet: impl FnOnce() -> TappedPacket) -> bool {
         if !self.active.load(Ordering::Relaxed) {
-            return;
+            return false;
         }
         let offered = {
             let mut slot = self.lock();
             let Some(sender) = slot.as_ref() else {
-                return;
+                return false;
             };
             let offered = sender.send(IngestMsg::Packet(packet()));
             if let Offered::Closed = offered {
@@ -129,9 +129,14 @@ impl RoomTap {
             }
             offered
         };
-        if let Offered::Dropped(Some((room, dropped))) = offered {
-            let room = &*room;
-            warn!(room, dropped, "recording tap full, audio packet dropped");
+        match offered {
+            Offered::Dropped(Some((room, dropped))) => {
+                let room = &*room;
+                warn!(room, dropped, "recording tap full, audio packet dropped");
+                true
+            }
+            Offered::Dropped(None) => true,
+            Offered::Sent | Offered::Closed => false,
         }
     }
 
@@ -167,7 +172,9 @@ pub(crate) struct RoomTap;
 #[cfg(not(feature = "recording"))]
 impl RoomTap {
     #[inline(always)]
-    pub(crate) fn offer(&self, _: impl FnOnce() -> TappedPacket) {}
+    pub(crate) fn offer(&self, _: impl FnOnce() -> TappedPacket) -> bool {
+        false
+    }
 
     pub(crate) fn is_active(&self) -> bool {
         false
@@ -241,6 +248,14 @@ mod tests {
         .await;
         assert!(offered.is_ok());
         assert_eq!(dropped.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn offer_reports_whether_the_packet_was_dropped() {
+        let (tap, _rx, _) = installed(1);
+        assert!(!tap.offer(packet));
+        assert!(tap.offer(packet));
+        assert!(!RoomTap::default().offer(packet));
     }
 
     #[tokio::test]

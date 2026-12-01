@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::domain::ParticipantId;
+use crate::sfu::counters::Counters;
 use crate::sfu::speaker::RoomSpeakers;
 use crate::sfu::tap::{tap_audio, RoomTap};
 use crate::signaling::engine::WsSink;
@@ -124,6 +125,32 @@ fn try_reserve_media_slot(inflight: &AtomicUsize, cap: usize) -> bool {
     }
     inflight.fetch_add(1, Ordering::Relaxed);
     true
+}
+
+fn fan_out(
+    peers: &HashMap<ParticipantId, SfuPeer>,
+    from: &ParticipantId,
+    is_audio: bool,
+    counters: &Counters,
+    media: impl Fn() -> ForwardedMedia,
+) {
+    for (id, peer) in peers {
+        if id == from {
+            continue;
+        }
+        let (inflight, cap) = if is_audio {
+            (&peer.audio_inflight, AUDIO_INFLIGHT_CAP)
+        } else {
+            (&peer.video_inflight, VIDEO_INFLIGHT_CAP)
+        };
+        if !try_reserve_media_slot(inflight, cap) {
+            counters.dropped();
+            continue;
+        }
+        if peer.cmd_tx.send(PeerCmd::Media(media())).is_ok() {
+            counters.forwarded();
+        }
+    }
 }
 
 /// Maximum number of media packets buffered per source while awaiting renegotiation.
@@ -396,6 +423,7 @@ pub async fn run_media(
     tap: Arc<RoomTap>,
     path_timeout: Duration,
     speakers: Arc<RoomSpeakers>,
+    counters: Arc<Counters>,
 ) -> MediaExit {
     let mut path = PathWatch::new(Instant::now(), path_timeout);
     let mut path_lost = false;
@@ -474,6 +502,7 @@ pub async fn run_media(
             &mut last_bwe_notify,
             &speakers,
             &tap,
+            &counters,
         )
         .await;
 
@@ -1024,6 +1053,7 @@ async fn drain_outputs(
     last_bwe_notify: &mut Instant,
     speakers: &RoomSpeakers,
     tap: &RoomTap,
+    counters: &Counters,
 ) -> Option<Instant> {
     // Resolve screen share SSRC from own_screen_mid via str0m's stream mapping.
     // This is the authoritative source — no heuristic needed.
@@ -1048,6 +1078,7 @@ async fn drain_outputs(
                 }
                 Event::RtpPacket(pkt) => {
                     *rtp_rx_count += 1;
+                    counters.received();
                     let is_audio = *pkt.header.payload_type == own_audio_pt;
 
                     // If this peer is muted, skip forwarding audio entirely.
@@ -1083,36 +1114,24 @@ async fn drain_outputs(
                     // Zero-copy: wrap payload in Bytes (Arc-backed) so
                     // cloning to N-1 peers is a refcount bump, not a memcpy.
                     let payload: Bytes = Bytes::copy_from_slice(&pkt.payload);
-                    if is_audio {
-                        tap_audio(tap, *pid, ssrc_raw, pkt.header.timestamp, &payload, now);
+                    if is_audio
+                        && tap_audio(tap, *pid, ssrc_raw, pkt.header.timestamp, &payload, now)
+                    {
+                        counters.recording_dropped();
                     }
                     let ext_vals = Arc::new(pkt.header.ext_vals.clone());
                     let p = peers.read().await;
-                    for (id, peer) in p.iter() {
-                        if id != pid {
-                            let (counter, cap) = if is_audio {
-                                (&peer.audio_inflight, AUDIO_INFLIGHT_CAP)
-                            } else {
-                                (&peer.video_inflight, VIDEO_INFLIGHT_CAP)
-                            };
-                            if try_reserve_media_slot(counter, cap) {
-                                let _ = peer.cmd_tx.send(PeerCmd::Media(ForwardedMedia {
-                                    seq_no: (*pkt.seq_no),
-                                    time: pkt.header.timestamp,
-                                    marker: pkt.header.marker,
-                                    payload: payload.clone(),
-                                    is_audio,
-                                    is_screen,
-                                    source_pid: *pid,
-                                    wallclock: now,
-                                    ext_vals: Arc::clone(&ext_vals),
-                                }));
-                            }
-                            // Slow/stalled consumer — drop media to bound memory
-                            // and isolate this peer. str0m's NACK/RTX + receiver
-                            // PLC absorb the loss; a keyframe recovers video.
-                        }
-                    }
+                    fan_out(&p, pid, is_audio, counters, || ForwardedMedia {
+                        seq_no: (*pkt.seq_no),
+                        time: pkt.header.timestamp,
+                        marker: pkt.header.marker,
+                        payload: payload.clone(),
+                        is_audio,
+                        is_screen,
+                        source_pid: *pid,
+                        wallclock: now,
+                        ext_vals: Arc::clone(&ext_vals),
+                    });
                 }
                 Event::EgressBitrateEstimate(bwe) => {
                     let bitrate_bps = match &bwe {
@@ -1777,6 +1796,7 @@ mod tests {
                 tap,
                 Duration::from_millis(50),
                 Arc::new(RoomSpeakers::default()),
+                Arc::new(Counters::default()),
             ),
         )
         .await
@@ -3096,6 +3116,36 @@ a=mid:3\r\n";
     }
 
     #[test]
+    fn fan_out_counts_forwarded_and_capped_packets() {
+        let (open, mut open_rx) = test_peer("open");
+        let (full, mut full_rx) = test_peer("full");
+        full.video_inflight
+            .store(VIDEO_INFLIGHT_CAP, Ordering::Relaxed);
+        let (source, mut source_rx) = test_peer("source");
+        let peers = HashMap::from([(pid(1), source), (pid(2), open), (pid(3), full)]);
+        let counters = Counters::default();
+        let media = || ForwardedMedia {
+            seq_no: 1,
+            time: 0,
+            marker: false,
+            payload: Bytes::from_static(b"v"),
+            is_audio: false,
+            is_screen: false,
+            source_pid: pid(1),
+            wallclock: Instant::now(),
+            ext_vals: Arc::new(ExtensionValues::default()),
+        };
+        fan_out(&peers, &pid(1), false, &counters, media);
+        fan_out(&peers, &pid(1), false, &counters, media);
+        let stats = counters.snapshot(0, 0);
+        assert_eq!(stats.packets_forwarded, 2);
+        assert_eq!(stats.packets_dropped, 2);
+        assert!(matches!(open_rx.try_recv(), Ok(PeerCmd::Media(_))));
+        assert!(full_rx.try_recv().is_err());
+        assert!(source_rx.try_recv().is_err());
+    }
+
+    #[test]
     fn audio_and_video_backpressure_are_independent() {
         let audio = AtomicUsize::new(0);
         let video = AtomicUsize::new(VIDEO_INFLIGHT_CAP); // video saturated
@@ -3912,6 +3962,7 @@ a=mid:3\r\n";
             Arc::new(RoomTap::default()),
             Duration::from_secs(60),
             Arc::new(RoomSpeakers::default()),
+            Arc::new(Counters::default()),
         ));
         for source in first {
             cmd_tx.send(video_from(*source)).unwrap();
