@@ -392,8 +392,6 @@ impl SeaMeetServerBuilder {
         self
     }
 
-    /// How long shutdown waits for recordings to finalise and connections to
-    /// close before aborting what remains. Default: 5 s.
     pub fn shutdown_grace(mut self, grace: std::time::Duration) -> Self {
         self.shutdown_grace = grace;
         self

@@ -1202,7 +1202,6 @@ pub(crate) const SERVER_SHUTDOWN: &str = "server shutting down";
 /// This is the core loop: read → parse → hooks → dispatch → cleanup.
 /// It is transport-agnostic — the caller provides an [`IncomingConnection`]
 /// obtained from any [`TransportListener`](crate::signaling::transport::TransportListener).
-/// When `stop` completes the connection is sent a 503 error and closed.
 pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
     conn: IncomingConnection,
     state: Arc<RwLock<SignalingState>>,
