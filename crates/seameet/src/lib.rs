@@ -59,7 +59,7 @@ mod sfu;
 
 // ── Ids, errors, events ─────────────────────────────────────────────────
 
-pub use crate::domain::{ParticipantId, SeaMeetError};
+pub use crate::domain::{Admission, ParticipantId, Role, SeaMeetError};
 pub use uuid::Uuid;
 
 // ── Wire protocol ───────────────────────────────────────────────────────
