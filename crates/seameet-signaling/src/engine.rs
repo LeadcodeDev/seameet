@@ -510,9 +510,13 @@ pub trait SignalingHooks: Send + Sync + 'static {
         64
     }
 
-    /// Whether the server enforces E2EE: a peer that does not emit a valid
-    /// `e2ee_public_key` within [`e2ee_join_timeout`] after `Join` is
-    /// disconnected with an `e2ee_required` error.
+    /// Whether every peer must announce an E2EE key: a peer that does not
+    /// send a well-formed `e2ee_public_key` for its own room within
+    /// [`e2ee_join_timeout`] after `Join` is disconnected with an
+    /// `e2ee_required` error.
+    ///
+    /// This only checks that a key was announced. The server cannot see
+    /// whether media is encrypted: the SFU forwards RTP either way.
     /// Default: false.
     fn require_e2ee(&self) -> bool {
         false
@@ -608,6 +612,20 @@ fn sanitize_display_name(name: &str, max_chars: usize) -> String {
         .filter(|c| !c.is_control())
         .take(max_chars)
         .collect()
+}
+
+/// Whether `key` is the standard base64 encoding of an uncompressed P-256
+/// point: 65 bytes starting with `0x04`, so 88 characters starting with `B`
+/// and ending with exactly one `=`.
+fn is_p256_public_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    bytes.len() == 88
+        && bytes[0] == b'B'
+        && bytes[87] == b'='
+        && bytes[86] != b'='
+        && bytes[..87]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'+' || *b == b'/')
 }
 
 fn send_error(tx: &WsSink, code: u16, message: impl Into<String>) {
@@ -880,6 +898,16 @@ mod tests {
     /// Note: we keep all sinks alive for the duration of the test so that
     /// `prune_stale` (which checks `sink.is_closed()`) does not evict the
     /// existing members before the overflow join is attempted.
+    #[test]
+    fn p256_public_key_shape() {
+        let valid = format!("B{}=", "A".repeat(86));
+        assert!(is_p256_public_key(&valid));
+        assert!(!is_p256_public_key("k"));
+        assert!(!is_p256_public_key(&format!("A{}=", "A".repeat(86))));
+        assert!(!is_p256_public_key(&format!("B{}==", "A".repeat(85))));
+        assert!(!is_p256_public_key(&format!("B{}=", "!".repeat(86))));
+    }
+
     #[test]
     fn display_name_is_cut_on_a_character_boundary() {
         let name = format!("{}é", "a".repeat(63));
@@ -1190,10 +1218,14 @@ pub async fn run_connection<H: SignalingHooks>(
             break;
         }
 
-        // Disarm the E2EE deadline as soon as we hear a public key from
-        // this connection — the WS is bound to the participant, so any
-        // `e2ee_public_key` arriving here originates from this peer.
-        if matches!(&sdp, SdpMessage::E2eePublicKey { .. }) {
+        // Past the connection guard, the key comes from this participant
+        // for its own room. A malformed key is refused and does not count.
+        if let SdpMessage::E2eePublicKey { public_key, .. } = &sdp {
+            if !is_p256_public_key(public_key) {
+                warn!(participant = %pid, "malformed e2ee_public_key dropped");
+                send_error(&tx, 400, "malformed e2ee_public_key");
+                continue;
+            }
             e2ee_deadline = None;
         }
 
