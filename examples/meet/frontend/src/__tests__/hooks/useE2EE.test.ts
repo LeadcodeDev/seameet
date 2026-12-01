@@ -909,6 +909,18 @@ describe('useE2EE apps', () => {
     } finally { t.spy.mockRestore() }
   })
 
+  it('clears the safety number and fingerprint after onAppDetached', async () => {
+    const t = await setup()
+    try {
+      await act(async () => { t.hook.current.onAppAttached('app-1') })
+      await t.sendAppKey('app-1')
+      expect(t.hook.current.safetyNumbers.has('app-1')).toBe(true)
+      await act(async () => { t.hook.current.onAppDetached('app-1') })
+      expect(t.hook.current.safetyNumbers.has('app-1')).toBe(false)
+      expect(t.hook.current.identityFingerprints.has('app-1')).toBe(false)
+    } finally { t.spy.mockRestore() }
+  })
+
   it('exposes identity fingerprints', async () => {
     const t = await setup()
     try {

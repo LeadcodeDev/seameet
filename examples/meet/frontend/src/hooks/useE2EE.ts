@@ -698,8 +698,9 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
     safetyNumbersRef.current.delete(peerId)
     peerIdentitiesRef.current.delete(peerId)
     pendingSenderKeysRef.current.delete(peerId)
-    identityFingerprintsRef.current.delete(peerId)
-    setIdentityFingerprints(new Map(identityFingerprintsRef.current))
+    if (identityFingerprintsRef.current.delete(peerId)) {
+      setIdentityFingerprints(new Map(identityFingerprintsRef.current))
+    }
     updatePeerStates()
     updateSafetyNumbers()
     setE2eeNotReady(prev => {
@@ -733,9 +734,13 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
     sharedSecretsRef.current.delete(appId)
     peerIdentitiesRef.current.delete(appId)
     pendingSenderKeysRef.current.delete(appId)
-    identityFingerprintsRef.current.delete(appId)
-    setIdentityFingerprints(new Map(identityFingerprintsRef.current))
-  }, [enabled])
+    peerSenderKeysRef.current.delete(appId)
+    safetyNumbersRef.current.delete(appId)
+    updateSafetyNumbers()
+    if (identityFingerprintsRef.current.delete(appId)) {
+      setIdentityFingerprints(new Map(identityFingerprintsRef.current))
+    }
+  }, [enabled, updateSafetyNumbers])
 
   // ── Chat encryption / decryption ──────────────────────────────────
 
