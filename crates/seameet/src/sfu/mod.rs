@@ -6,12 +6,13 @@
 //! participants of its room, announcing per-source mids with `source_routed`.
 //! [`SfuServer`] implements the signaling hooks that create those tasks.
 
+mod ice_filter;
 pub mod media;
 pub(crate) mod tap;
 
 pub use media::{PeerCmd, Peers, RouteTable, SfuPeer};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -29,7 +30,7 @@ use str0m::{Candidate, Output, RtcConfig};
 use tap::{room_tap, TapRegistry};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot, RwLock};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 // ── Configuration ─────────────────────────────────────────────────────
 
@@ -47,6 +48,7 @@ pub struct SfuConfig {
     /// Address advertised as an extra candidate, for a server behind NAT.
     pub public_ip: Option<std::net::IpAddr>,
     pub bwe_kbps: Option<u32>,
+    pub allow_private_ice_candidates: bool,
 }
 
 impl Default for SfuConfig {
@@ -57,6 +59,7 @@ impl Default for SfuConfig {
             host_ip: None,
             public_ip: None,
             bwe_kbps: None,
+            allow_private_ice_candidates: false,
         }
     }
 }
@@ -93,6 +96,7 @@ type Rooms = Arc<RwLock<HashMap<String, RoomState>>>;
 struct PeerSession {
     has_media_task: bool,
     current_room_id: Option<String>,
+    remote_candidates: HashSet<SocketAddr>,
 }
 
 type Sessions = Arc<RwLock<HashMap<ParticipantId, PeerSession>>>;
@@ -114,6 +118,7 @@ pub struct SfuServer {
     bwe_kbps: Option<u32>,
     host_ip: std::net::IpAddr,
     public_ip: Option<std::net::IpAddr>,
+    allow_private_ice: bool,
     reader_abort: tokio::task::AbortHandle,
     media_tasks: std::sync::Mutex<tokio::task::JoinSet<()>>,
     taps: TapRegistry,
@@ -153,6 +158,7 @@ impl SfuServer {
             bwe_kbps: config.bwe_kbps,
             host_ip,
             public_ip: config.public_ip,
+            allow_private_ice: config.allow_private_ice_candidates,
             reader_abort: reader.abort_handle(),
             media_tasks: std::sync::Mutex::new(tokio::task::JoinSet::new()),
             taps: TapRegistry::default(),
@@ -270,6 +276,8 @@ impl SignalingHooks for SfuServer {
                     return true;
                 };
 
+                let sdp = self.filter_offer_candidates(pid, sdp, !has_media).await;
+
                 if has_media {
                     // Renegotiation path.
                     let p = room_peers.read().await;
@@ -284,10 +292,9 @@ impl SignalingHooks for SfuServer {
                     };
                     {
                         let (reply_tx, reply_rx) = oneshot::channel();
-                        let _ = peer.cmd_tx.send(PeerCmd::RenegotiationOffer {
-                            sdp: sdp.clone(),
-                            reply_tx,
-                        });
+                        let _ = peer
+                            .cmd_tx
+                            .send(PeerCmd::RenegotiationOffer { sdp, reply_tx });
                         drop(p);
 
                         match tokio::time::timeout(RENEGOTIATION_REPLY_TIMEOUT, reply_rx).await {
@@ -344,7 +351,7 @@ impl SignalingHooks for SfuServer {
                     }
                 }
 
-                let sdp = patch_sdp_directions(sdp);
+                let sdp = patch_sdp_directions(&sdp);
 
                 let offer = match SdpOffer::from_sdp_string(&sdp) {
                     Ok(o) => o,
@@ -487,10 +494,7 @@ impl SignalingHooks for SfuServer {
             }
 
             SdpMessage::IceCandidate { candidate, .. } => {
-                let ap = self.all_peers.read().await;
-                if let Some(peer) = ap.get(&pid) {
-                    let _ = peer.cmd_tx.send(PeerCmd::IceCandidate(candidate.clone()));
-                }
+                self.forward_remote_candidate(pid, candidate).await;
                 true
             }
 
@@ -737,6 +741,7 @@ impl SignalingHooks for SfuServer {
                         PeerSession {
                             has_media_task: false,
                             current_room_id: Some(room_id.clone()),
+                            remote_candidates: HashSet::new(),
                         },
                     );
                 }
@@ -930,6 +935,55 @@ async fn release_media_session(
 
 // Private helpers for SfuServer config access.
 impl SfuServer {
+    async fn forward_remote_candidate(&self, pid: ParticipantId, candidate: &str) {
+        let Ok(cand) = Candidate::from_sdp_string(candidate) else {
+            return;
+        };
+        {
+            let mut sess = self.sessions.write().await;
+            let Some(s) = sess.get_mut(&pid) else {
+                return;
+            };
+            match ice_filter::admit(
+                cand.addr(),
+                self.allow_private_ice,
+                &mut s.remote_candidates,
+            ) {
+                ice_filter::Admission::Accepted => {}
+                ice_filter::Admission::Refused => {
+                    debug!(participant = %pid, addr = %cand.addr(), "ice candidate refused");
+                    return;
+                }
+                ice_filter::Admission::CapReached => {
+                    debug!(participant = %pid, "ice candidate cap reached");
+                    return;
+                }
+            }
+        }
+        if let Some(peer) = self.all_peers.read().await.get(&pid) {
+            let _ = peer.cmd_tx.send(PeerCmd::IceCandidate(cand));
+        }
+    }
+
+    async fn filter_offer_candidates(&self, pid: ParticipantId, sdp: &str, fresh: bool) -> String {
+        let mut sess = self.sessions.write().await;
+        let mut scratch = HashSet::new();
+        let seen = match sess.get_mut(&pid) {
+            Some(s) => {
+                if fresh {
+                    s.remote_candidates.clear();
+                }
+                &mut s.remote_candidates
+            }
+            None => &mut scratch,
+        };
+        let (sdp, dropped) = ice_filter::filter_sdp_candidates(sdp, self.allow_private_ice, seen);
+        if dropped > 0 {
+            debug!(participant = %pid, dropped, "offer ice candidates refused");
+        }
+        sdp
+    }
+
     fn config_bwe_kbps(&self) -> Option<u64> {
         self.bwe_kbps.map(|v| v as u64)
     }
@@ -1030,6 +1084,7 @@ mod tests {
                 bwe_kbps: None,
                 host_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
                 public_ip: None,
+                allow_private_ice: false,
                 reader_abort: tokio::spawn(std::future::pending::<()>()).abort_handle(),
                 media_tasks: std::sync::Mutex::new(tokio::task::JoinSet::new()),
                 taps: TapRegistry::default(),
@@ -3500,5 +3555,197 @@ mod tests {
             .unwrap();
         assert!(!ctx.hooks.rooms.read().await.contains_key("r"));
         assert!(taps.contains_key("r"));
+    }
+
+    fn ice(candidate: String) -> SdpMessage {
+        SdpMessage::IceCandidate {
+            from: pid(1),
+            to: pid(1),
+            room_id: "r".into(),
+            candidate,
+            sdp_mid: None,
+            sdp_mline_index: None,
+        }
+    }
+
+    async fn forwarded_candidates(
+        ctx: &TestCtx,
+        candidates: &[String],
+    ) -> Vec<std::net::SocketAddr> {
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (ws_tx, _ws_rx) = WsSink::channel(8);
+        ctx.hooks.sessions.write().await.insert(
+            pid(1),
+            PeerSession {
+                has_media_task: true,
+                current_room_id: Some("r".into()),
+                remote_candidates: HashSet::new(),
+            },
+        );
+        ctx.hooks.all_peers.write().await.insert(
+            pid(1),
+            SfuPeer {
+                cmd_tx,
+                ws_tx: ws_tx.clone(),
+                gen: 1,
+                audio_inflight: Arc::default(),
+                video_inflight: Arc::default(),
+                udp_inflight: Arc::default(),
+                ice_ufrag: Arc::new(std::sync::RwLock::new("u".into())),
+            },
+        );
+        for c in candidates {
+            ctx.hooks
+                .on_message(&ice(c.clone()), "", pid(1), &ws_tx, &ctx.state)
+                .await;
+        }
+        let mut out = Vec::new();
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if let PeerCmd::IceCandidate(c) = cmd {
+                out.push(c.addr());
+            }
+        }
+        out
+    }
+
+    fn host(addr: &str) -> String {
+        let a: std::net::SocketAddr = addr.parse().unwrap();
+        format!(
+            "candidate:1 1 udp 2130706431 {} {} typ host",
+            a.ip(),
+            a.port()
+        )
+    }
+
+    #[tokio::test]
+    async fn client_candidates_on_internal_addresses_are_refused() {
+        let ctx = TestCtx::new().await;
+        let candidates: Vec<String> = [
+            "127.0.0.1:5000",
+            "169.254.10.1:5000",
+            "0.0.0.0:5000",
+            "224.0.0.251:5000",
+            "255.255.255.255:5000",
+            "[::1]:5000",
+            "[fe80::1]:5000",
+            "[::]:5000",
+            "[ff02::1]:5000",
+            "[::ffff:127.0.0.1]:5000",
+            "10.0.0.5:5000",
+            "192.168.1.10:5000",
+            "172.16.0.9:5000",
+            "[fd00::1]:5000",
+            "203.0.113.5:5000",
+            "[2001:db8::5]:5000",
+        ]
+        .iter()
+        .map(|a| host(a))
+        .collect();
+        let got = forwarded_candidates(&ctx, &candidates).await;
+        assert_eq!(
+            got,
+            vec![
+                "203.0.113.5:5000".parse().unwrap(),
+                "[2001:db8::5]:5000".parse().unwrap()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn private_client_candidates_pass_when_allowed() {
+        let mut ctx = TestCtx::new().await;
+        Arc::get_mut(&mut ctx.hooks).unwrap().allow_private_ice = true;
+        let candidates: Vec<String> = ["10.0.0.5:5000", "[fd00::1]:5000", "127.0.0.1:5000"]
+            .iter()
+            .map(|a| host(a))
+            .collect();
+        let got = forwarded_candidates(&ctx, &candidates).await;
+        assert_eq!(
+            got,
+            vec![
+                "10.0.0.5:5000".parse().unwrap(),
+                "[fd00::1]:5000".parse().unwrap()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn client_candidates_are_capped_per_session() {
+        let ctx = TestCtx::new().await;
+        let candidates: Vec<String> = (0..40)
+            .map(|i| host(&format!("203.0.113.5:{}", 5000 + i)))
+            .collect();
+        let got = forwarded_candidates(&ctx, &candidates).await;
+        assert_eq!(got.len(), 32);
+    }
+
+    #[tokio::test]
+    async fn renegotiation_offer_drops_internal_candidates() {
+        let ctx = TestCtx::new().await;
+        let (mut a, _ha) = ctx.connect_peer();
+        join_and_register(&ctx, &mut a, pid(1), "r").await;
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (_, peers, _) = ctx.hooks.room_media_for(&pid(1)).await.unwrap();
+        peers.write().await.get_mut(&pid(1)).unwrap().cmd_tx = cmd_tx;
+        let seen = tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                if let PeerCmd::RenegotiationOffer { sdp, reply_tx } = cmd {
+                    let _ = reply_tx.send("v=0".into());
+                    return sdp;
+                }
+            }
+            String::new()
+        });
+        a.drain().await;
+
+        let offer = format!(
+            "v=0\r\na={}\r\na={}\r\na={}\r\na=mid:0\r\n",
+            host("127.0.0.1:6379"),
+            host("169.254.169.254:80"),
+            host("203.0.113.5:5000"),
+        );
+        a.send(&SdpMessage::Offer {
+            from: pid(1),
+            to: None,
+            room_id: "r".into(),
+            sdp: offer,
+        });
+
+        let sdp = seen.await.unwrap();
+        assert_eq!(
+            sdp,
+            format!("v=0\r\na={}\r\na=mid:0\r\n", host("203.0.113.5:5000"))
+        );
+    }
+
+    #[tokio::test]
+    async fn offer_candidates_share_the_session_cap() {
+        let ctx = TestCtx::new().await;
+        ctx.hooks.sessions.write().await.insert(
+            pid(1),
+            PeerSession {
+                has_media_task: true,
+                current_room_id: Some("r".into()),
+                remote_candidates: HashSet::new(),
+            },
+        );
+        let offer: String = (0..40)
+            .map(|i| format!("a={}\r\n", host(&format!("203.0.113.5:{}", 5000 + i))))
+            .collect();
+        let first = ctx
+            .hooks
+            .filter_offer_candidates(pid(1), &offer, true)
+            .await;
+        assert_eq!(first.lines().count(), 32);
+        let again = ctx
+            .hooks
+            .filter_offer_candidates(pid(1), &offer, false)
+            .await;
+        assert_eq!(again, first);
+        let fresh = ctx
+            .hooks
+            .filter_offer_candidates(pid(1), &offer, true)
+            .await;
+        assert_eq!(fresh, first);
     }
 }

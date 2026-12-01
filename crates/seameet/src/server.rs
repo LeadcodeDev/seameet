@@ -312,6 +312,7 @@ pub struct SeaMeetServerBuilder {
     host_ip: Option<IpAddr>,
     public_ip: Option<IpAddr>,
     bwe_kbps: Option<u32>,
+    allow_private_ice_candidates: bool,
     auth_fn: Option<AuthFn>,
     rate_fn: Option<RateCheckFn>,
     rate_limit: Option<RateLimit>,
@@ -342,6 +343,7 @@ impl SeaMeetServerBuilder {
             host_ip: None,
             public_ip: None,
             bwe_kbps: None,
+            allow_private_ice_candidates: false,
             auth_fn: None,
             rate_fn: None,
             rate_limit: Some(RateLimit::default()),
@@ -413,6 +415,11 @@ impl SeaMeetServerBuilder {
 
     pub fn bwe_kbps(mut self, kbps: u32) -> Self {
         self.bwe_kbps = Some(kbps);
+        self
+    }
+
+    pub fn allow_private_ice_candidates(mut self, allow: bool) -> Self {
+        self.allow_private_ice_candidates = allow;
         self
     }
 
@@ -573,6 +580,7 @@ impl SeaMeetServerBuilder {
             host_ip: self.host_ip,
             public_ip: self.public_ip,
             bwe_kbps: self.bwe_kbps,
+            allow_private_ice_candidates: self.allow_private_ice_candidates,
         };
 
         let listener = if self.listener {
