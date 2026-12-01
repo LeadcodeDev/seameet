@@ -24,7 +24,7 @@ pub enum PeerCmd {
         data: Vec<u8>,
         source: SocketAddr,
     },
-    IceCandidate(String),
+    IceCandidate(Candidate),
     Media(ForwardedMedia),
     RequestKeyframe,
     RenegotiationOffer {
@@ -517,10 +517,8 @@ pub async fn run_media(
                             }
                         }
                     }
-                    Some(PeerCmd::IceCandidate(c)) => {
-                        if let Ok(cand) = Candidate::from_sdp_string(&c) {
-                            rtc.add_remote_candidate(cand);
-                        }
+                    Some(PeerCmd::IceCandidate(cand)) => {
+                        rtc.add_remote_candidate(cand);
                     }
                     Some(PeerCmd::Media(m)) => {
                         // Release the in-flight slot immediately — before any
