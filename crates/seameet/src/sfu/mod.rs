@@ -184,13 +184,16 @@ impl SfuServer {
 
     fn spawn_media<F>(&self, guard: MediaTaskGuard, fut: F)
     where
-        F: std::future::Future<Output = ()> + Send + 'static,
+        F: std::future::Future<Output = MediaExit> + Send + 'static,
     {
         let mut tasks = self.media_tasks.lock().unwrap_or_else(|e| e.into_inner());
         while tasks.try_join_next().is_some() {}
         tasks.spawn(async move {
-            let _guard = guard;
-            fut.await;
+            let mut guard = guard;
+            if let MediaExit::PathLost(ws_tx) = fut.await {
+                guard.release().await;
+                send_offer_error(&ws_tx, 503, MEDIA_SESSION_ENDED);
+            }
         });
     }
 
@@ -276,7 +279,7 @@ impl SignalingHooks for SfuServer {
                         if let Some(s) = self.sessions.write().await.get_mut(&pid) {
                             s.has_media_task = false;
                         }
-                        send_offer_error(self_tx, 503, "media session ended, send a new offer");
+                        send_offer_error(self_tx, 503, MEDIA_SESSION_ENDED);
                         return true;
                     };
                     {
@@ -312,11 +315,7 @@ impl SignalingHooks for SfuServer {
                                 if let Some(s) = self.sessions.write().await.get_mut(&pid) {
                                     s.has_media_task = false;
                                 }
-                                send_offer_error(
-                                    self_tx,
-                                    503,
-                                    "media session ended, send a new offer",
-                                );
+                                send_offer_error(self_tx, 503, MEDIA_SESSION_ENDED);
                             }
                         }
                     }
@@ -471,8 +470,9 @@ impl SignalingHooks for SfuServer {
                         media_room_id,
                         peer_gen,
                         tap,
+                        MEDIA_PATH_TIMEOUT,
                     )
-                    .await;
+                    .await
                 });
 
                 true
@@ -850,6 +850,8 @@ fn send_offer_error(tx: &WsSink, code: u16, message: &str) {
 }
 
 const RENEGOTIATION_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const MEDIA_PATH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const MEDIA_SESSION_ENDED: &str = "media session ended, send a new offer";
 
 struct MediaRelease {
     sessions: Sessions,
@@ -875,6 +877,14 @@ impl MediaRelease {
 }
 
 struct MediaTaskGuard(Option<MediaRelease>);
+
+impl MediaTaskGuard {
+    async fn release(&mut self) {
+        if let Some(release) = self.0.take() {
+            release.run().await;
+        }
+    }
+}
 
 impl Drop for MediaTaskGuard {
     fn drop(&mut self) {
@@ -2022,6 +2032,39 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(2), released)
             .await
             .expect("not released");
+    }
+
+    #[tokio::test]
+    async fn test_lost_media_path_releases_the_session_before_the_error() {
+        let ctx = TestCtx::new().await;
+        let (mut a, _ha) = ctx.connect_peer();
+        join_and_register(&ctx, &mut a, pid(1), "r").await;
+        let (_, room_peers, _) = ctx.hooks.room_media_for(&pid(1)).await.unwrap();
+        let (ws_tx, mut ws_rx) = WsSink::channel(8);
+
+        let guard = ctx.hooks.media_guard(pid(1), 0, Arc::clone(&room_peers));
+        ctx.hooks
+            .spawn_media(guard, async move { MediaExit::PathLost(ws_tx) });
+
+        let json = tokio::time::timeout(std::time::Duration::from_secs(2), ws_rx.recv())
+            .await
+            .expect("no error sent")
+            .unwrap();
+        assert!(matches!(
+            serde_json::from_str(&json),
+            Ok(SdpMessage::Error { code: 503, .. })
+        ));
+        assert!(
+            !ctx.hooks
+                .sessions
+                .read()
+                .await
+                .get(&pid(1))
+                .unwrap()
+                .has_media_task
+        );
+        assert!(!ctx.hooks.all_peers.read().await.contains_key(&pid(1)));
+        assert!(!room_peers.read().await.contains_key(&pid(1)));
     }
 
     #[tokio::test]

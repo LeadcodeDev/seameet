@@ -14,7 +14,7 @@ use str0m::change::SdpOffer;
 use str0m::media::{MediaKind, Mid};
 use str0m::net::Protocol;
 use str0m::rtp::ExtensionValues;
-use str0m::{Candidate, Event, Input, Output, Rtc};
+use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot, RwLock};
 use tracing::{debug, info, warn};
@@ -185,6 +185,40 @@ pub async fn udp_reader(socket: Arc<UdpSocket>, peers: Peers, routes: RouteTable
 
 // ── Media task (RTP mode) ───────────────────────────────────────────────
 
+pub(crate) enum MediaExit {
+    Closed,
+    PathLost(WsSink),
+}
+
+struct PathWatch {
+    lost_at: Option<Instant>,
+    limit: Duration,
+}
+
+impl PathWatch {
+    fn new(now: Instant, limit: Duration) -> Self {
+        Self {
+            lost_at: Some(now),
+            limit,
+        }
+    }
+
+    fn observe(&mut self, state: IceConnectionState, now: Instant) {
+        match state {
+            IceConnectionState::Connected | IceConnectionState::Completed => self.lost_at = None,
+            IceConnectionState::Disconnected => {
+                self.lost_at.get_or_insert(now);
+            }
+            IceConnectionState::New | IceConnectionState::Checking => {}
+        }
+    }
+
+    fn is_dead(&self, now: Instant) -> bool {
+        self.lost_at
+            .is_some_and(|t| now.saturating_duration_since(t) >= self.limit)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_media(
     mut rtc: Rtc,
@@ -203,7 +237,10 @@ pub async fn run_media(
     room_id: String,
     my_gen: u64,
     tap: Arc<RoomTap>,
-) {
+    path_timeout: Duration,
+) -> MediaExit {
+    let mut path = PathWatch::new(Instant::now(), path_timeout);
+    let mut path_lost = false;
     let mut own_audio_mid: Option<Mid> = None;
     let mut own_video_mid: Option<Mid> = None;
     let mut own_screen_mid: Option<Mid> = None;
@@ -274,6 +311,7 @@ pub async fn run_media(
             &mut rtp_rx_count,
             &mut new_media,
             &mut ice_connected,
+            &mut path,
             &ws_tx,
             &mut last_bwe_notify,
             &mut audio_levels,
@@ -350,6 +388,12 @@ pub async fn run_media(
 
         if !rtc.is_alive() {
             debug!(participant = %pid, "rtc no longer alive");
+            break;
+        }
+
+        if path.is_dead(Instant::now()) {
+            warn!(participant = %pid, "media path lost");
+            path_lost = true;
             break;
         }
 
@@ -754,6 +798,11 @@ pub async fn run_media(
         }
     }
     info!(participant = %pid, "media task ended");
+    if path_lost {
+        MediaExit::PathLost(ws_tx)
+    } else {
+        MediaExit::Closed
+    }
 }
 
 /// Returns the list of newly discovered (mid, kind) pairs from renegotiation.
@@ -841,6 +890,7 @@ async fn drain_outputs(
     rtp_rx_count: &mut u64,
     new_media: &mut Vec<(Mid, MediaKind)>,
     ice_connected: &mut bool,
+    path: &mut PathWatch,
     ws_tx: &WsSink,
     last_bwe_notify: &mut Instant,
     audio_levels: &mut HashMap<ParticipantId, f32>,
@@ -968,7 +1018,7 @@ async fn drain_outputs(
                 }
                 Event::IceConnectionStateChange(state) => {
                     debug!(participant = %pid, ?state, "ICE state");
-                    use str0m::IceConnectionState;
+                    path.observe(state, Instant::now());
                     if matches!(
                         state,
                         IceConnectionState::Checking | IceConnectionState::New
@@ -1492,6 +1542,71 @@ mod tests {
             video_inflight: Arc::new(AtomicUsize::new(0)),
         };
         (peer, cmd_rx)
+    }
+
+    #[test]
+    fn path_watch_ends_only_after_the_limit_without_connectivity() {
+        let t0 = Instant::now();
+        let limit = Duration::from_secs(15);
+        let mut path = PathWatch::new(t0, limit);
+        assert!(!path.is_dead(t0 + Duration::from_secs(14)));
+        assert!(path.is_dead(t0 + limit));
+
+        path.observe(IceConnectionState::Connected, t0 + Duration::from_secs(1));
+        assert!(!path.is_dead(t0 + Duration::from_secs(60)));
+
+        path.observe(
+            IceConnectionState::Disconnected,
+            t0 + Duration::from_secs(60),
+        );
+        path.observe(IceConnectionState::Checking, t0 + Duration::from_secs(61));
+        path.observe(
+            IceConnectionState::Disconnected,
+            t0 + Duration::from_secs(70),
+        );
+        assert!(!path.is_dead(t0 + Duration::from_secs(74)));
+        assert!(path.is_dead(t0 + Duration::from_secs(75)));
+
+        path.observe(IceConnectionState::Completed, t0 + Duration::from_secs(76));
+        assert!(!path.is_dead(t0 + Duration::from_secs(200)));
+    }
+
+    #[tokio::test]
+    async fn run_media_ends_when_the_path_never_connects() {
+        let (server, mids, audio_pt, video_pt) = setup_server_rtc(1, 1);
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let local_addr = socket.local_addr().unwrap();
+        let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (ws_tx, _ws_rx) = WsSink::channel(8);
+        let peers: Peers = Arc::new(RwLock::new(HashMap::new()));
+        let routes: RouteTable = Arc::new(DashMap::new());
+        let tap = crate::sfu::tap::room_tap(&Default::default(), "r");
+
+        let exit = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_media(
+                server,
+                socket,
+                local_addr,
+                pid(1),
+                cmd_rx,
+                Arc::new(AtomicUsize::new(0)),
+                Arc::new(AtomicUsize::new(0)),
+                peers,
+                routes,
+                audio_pt,
+                video_pt,
+                mids,
+                ws_tx,
+                "r".into(),
+                0,
+                tap,
+                Duration::from_millis(50),
+            ),
+        )
+        .await
+        .expect("media task still running");
+        assert!(matches!(exit, MediaExit::PathLost(_)));
     }
 
     #[tokio::test]
