@@ -8,6 +8,8 @@
 //! server need `sfu`.
 
 #[cfg(feature = "sfu")]
+pub(crate) mod apps;
+#[cfg(feature = "sfu")]
 pub mod engine;
 pub mod message;
 pub mod traits;
