@@ -305,10 +305,13 @@ impl SeaMeetServerBuilder {
         self
     }
 
-    /// Require end-to-end encryption for every participant. When enabled,
-    /// the server enforces that each peer publishes an `e2ee_public_key`
-    /// within [`Self::e2ee_join_timeout`] of their `Join`. Peers that
-    /// miss the deadline are disconnected with `403 e2ee_required`.
+    /// Require every participant to announce an E2EE key. When enabled, each
+    /// peer must send a well-formed `e2ee_public_key` for its own room within
+    /// [`Self::e2ee_join_timeout`] of its `Join`, or it is disconnected with
+    /// `403 e2ee_required`.
+    ///
+    /// This does not prove media is encrypted: the SFU forwards RTP without
+    /// inspecting it, so a client can announce a key and still send clear media.
     pub fn require_e2ee(mut self, required: bool) -> Self {
         self.require_e2ee = required;
         self

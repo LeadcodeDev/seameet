@@ -762,7 +762,7 @@ mod tests {
         ws.send(SdpMessage::E2eePublicKey {
             from: id,
             room_id: "e2ee-room".into(),
-            public_key: "test-pubkey".into(),
+            public_key: format!("B{}=", "A".repeat(86)),
             identity_key: None,
             signature: None,
         })
@@ -778,5 +778,45 @@ mod tests {
             }
             _ => {}
         }
+    }
+
+    /// A malformed key does not satisfy `require_e2ee`.
+    #[cfg(feature = "tungstenite")]
+    #[tokio::test]
+    async fn test_e2ee_required_ignores_malformed_key() {
+        let url = start_e2ee_server(Duration::from_millis(200)).await;
+        let id = ParticipantId::random();
+
+        let mut ws = WsSignaling::connect(&url).await.expect("connect");
+        ws.send(SdpMessage::Join {
+            participant: id,
+            room_id: "e2ee-room".into(),
+            display_name: None,
+            token: None,
+        })
+        .await
+        .expect("join");
+        ws.send(SdpMessage::E2eePublicKey {
+            from: id,
+            room_id: "e2ee-room".into(),
+            public_key: "test-pubkey".into(),
+            identity_key: None,
+            signature: None,
+        })
+        .await
+        .expect("e2ee public key");
+
+        let killed = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match ws.recv().await {
+                    Ok(SdpMessage::Error { message, .. }) if message == "e2ee_required" => return true,
+                    Ok(_) => continue,
+                    Err(_) => return false,
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(killed, "a malformed key must not disarm the deadline");
     }
 }
