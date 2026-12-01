@@ -608,6 +608,9 @@ pub async fn run_media(
                         }
                         // Capture whether slot existed BEFORE potential creation.
                         let had_slot = source_slots.contains_key(&m.source_pid);
+                        if !had_slot && !peers.read().await.contains_key(&m.source_pid) {
+                            continue;
+                        }
                         let had_screen_mid = source_slots.get(&m.source_pid)
                             .and_then(|s| s.screen_mid).is_some();
 
@@ -3859,10 +3862,28 @@ a=mid:3\r\n";
     struct MediaLoop {
         cmd_tx: mpsc::UnboundedSender<PeerCmd>,
         source_rx: mpsc::UnboundedReceiver<PeerCmd>,
-        _ws_rx: mpsc::Receiver<String>,
+        ws_rx: mpsc::Receiver<String>,
+    }
+
+    fn video_from(source: ParticipantId) -> PeerCmd {
+        PeerCmd::Media(ForwardedMedia {
+            seq_no: 1,
+            time: 90_000,
+            marker: true,
+            payload: Bytes::from(vec![0u8; 100]),
+            is_audio: false,
+            is_screen: false,
+            source_pid: source,
+            wallclock: Instant::now(),
+            ext_vals: Arc::new(ExtensionValues::default()),
+        })
     }
 
     async fn spawn_media_loop() -> MediaLoop {
+        spawn_media_loop_after(&[]).await
+    }
+
+    async fn spawn_media_loop_after(first: &[ParticipantId]) -> MediaLoop {
         let (server, mids, audio_pt, video_pt) = setup_server_rtc(2, 3);
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let local_addr = socket.local_addr().unwrap();
@@ -3892,23 +3913,14 @@ a=mid:3\r\n";
             Duration::from_secs(60),
             Arc::new(RoomSpeakers::default()),
         ));
-        cmd_tx
-            .send(PeerCmd::Media(ForwardedMedia {
-                seq_no: 1,
-                time: 90_000,
-                marker: true,
-                payload: Bytes::from(vec![0u8; 100]),
-                is_audio: false,
-                is_screen: false,
-                source_pid: pid(2),
-                wallclock: Instant::now(),
-                ext_vals: Arc::new(ExtensionValues::default()),
-            }))
-            .unwrap();
+        for source in first {
+            cmd_tx.send(video_from(*source)).unwrap();
+        }
+        cmd_tx.send(video_from(pid(2))).unwrap();
         MediaLoop {
             cmd_tx,
             source_rx,
-            _ws_rx: ws_rx,
+            ws_rx,
         }
     }
 
@@ -3969,5 +3981,19 @@ a=mid:3\r\n";
         tokio::time::sleep(Duration::from_millis(1500)).await;
         let requests = keyframe_requests(&mut media.source_rx);
         assert!((4..=12).contains(&requests), "{requests}");
+    }
+
+    #[tokio::test]
+    async fn media_from_a_source_outside_the_room_creates_no_slot() {
+        let mut media = spawn_media_loop_after(&[pid(3)]).await;
+        let mut routed = Vec::new();
+        while let Ok(Some(json)) =
+            tokio::time::timeout(Duration::from_millis(500), media.ws_rx.recv()).await
+        {
+            if let Ok(SdpMessage::SourceRouted { from, .. }) = serde_json::from_str(&json) {
+                routed.push(from);
+            }
+        }
+        assert_eq!(routed, vec![pid(2)]);
     }
 }

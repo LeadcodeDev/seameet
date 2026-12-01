@@ -825,17 +825,16 @@ impl SignalingHooks for SfuServer {
                     room_id: room_id.clone(),
                     track_id: 0,
                 };
+                let mut p = room_peers.write().await;
+                p.remove(&pid);
                 if let Ok(json) = serde_json::to_string(&screen_stopped) {
-                    let p = room_peers.read().await;
-                    for (id, peer) in p.iter() {
-                        if *id != pid {
-                            let _ = peer.ws_tx.send(json.clone());
-                            // Clear stale source slot so a reconnect gets fresh MIDs.
-                            let _ = peer.cmd_tx.send(PeerCmd::PeerLeft { pid });
-                        }
+                    for peer in p.values() {
+                        let _ = peer.ws_tx.send(json.clone());
+                        // Clear stale source slot so a reconnect gets fresh MIDs.
+                        let _ = peer.cmd_tx.send(PeerCmd::PeerLeft { pid });
                     }
                 }
-                room_peers.write().await.remove(&pid);
+                drop(p);
             }
             self.remove_room_if_unused(room_id, state).await;
         }
