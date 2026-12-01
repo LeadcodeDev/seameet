@@ -29,7 +29,7 @@ use str0m::{Candidate, Output, RtcConfig};
 use tap::{room_tap, TapRegistry};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot, RwLock};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 // ── Configuration ─────────────────────────────────────────────────────
 
@@ -171,13 +171,27 @@ impl SfuServer {
         tasks.abort_all();
     }
 
-    fn spawn_media<F>(&self, fut: F)
+    fn media_guard(&self, pid: ParticipantId, gen: u64, room_peers: Peers) -> MediaTaskGuard {
+        MediaTaskGuard(Some(MediaRelease {
+            sessions: Arc::clone(&self.sessions),
+            all_peers: Arc::clone(&self.all_peers),
+            room_peers,
+            routes: Arc::clone(&self.routes),
+            pid,
+            gen,
+        }))
+    }
+
+    fn spawn_media<F>(&self, guard: MediaTaskGuard, fut: F)
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
         let mut tasks = self.media_tasks.lock().unwrap_or_else(|e| e.into_inner());
         while tasks.try_join_next().is_some() {}
-        tasks.spawn(fut);
+        tasks.spawn(async move {
+            let _guard = guard;
+            fut.await;
+        });
     }
 
     pub fn signaling_state(&self) -> Arc<RwLock<SignalingState>> {
@@ -273,8 +287,8 @@ impl SignalingHooks for SfuServer {
                         });
                         drop(p);
 
-                        match reply_rx.await {
-                            Ok(answer_sdp) if !answer_sdp.is_empty() => {
+                        match tokio::time::timeout(RENEGOTIATION_REPLY_TIMEOUT, reply_rx).await {
+                            Ok(Ok(answer_sdp)) if !answer_sdp.is_empty() => {
                                 let answer_msg = SdpMessage::Answer {
                                     from: pid,
                                     to: pid,
@@ -285,12 +299,19 @@ impl SignalingHooks for SfuServer {
                                     let _ = self_tx.send(json);
                                 }
                             }
-                            Ok(_) => {
+                            Ok(Ok(_)) => {
                                 warn!(participant = %pid, "renegotiation produced empty SDP");
                                 send_offer_error(self_tx, 400, "renegotiation failed");
                             }
                             Err(_) => {
+                                warn!(participant = %pid, "renegotiation reply timed out");
+                                send_offer_error(self_tx, 504, "renegotiation timed out");
+                            }
+                            Ok(Err(_)) => {
                                 warn!(participant = %pid, "renegotiation reply channel closed");
+                                if let Some(s) = self.sessions.write().await.get_mut(&pid) {
+                                    s.has_media_task = false;
+                                }
                                 send_offer_error(
                                     self_tx,
                                     503,
@@ -427,13 +448,12 @@ impl SignalingHooks for SfuServer {
                     }
                 }
 
+                let guard = self.media_guard(pid, peer_gen, Arc::clone(&room_peers));
                 let peers_clone = Arc::clone(&room_peers);
                 let socket_clone = Arc::clone(&self.socket);
                 let routes_clone = Arc::clone(&self.routes);
                 let ws_tx_clone = self_tx.clone();
-                let sessions = Arc::clone(&self.sessions);
-                let all_peers = Arc::clone(&self.all_peers);
-                self.spawn_media(async move {
+                self.spawn_media(guard, async move {
                     run_media(
                         rtc,
                         socket_clone,
@@ -453,7 +473,6 @@ impl SignalingHooks for SfuServer {
                         tap,
                     )
                     .await;
-                    release_media_session(&sessions, &all_peers, pid, peer_gen).await;
                 });
 
                 true
@@ -830,6 +849,47 @@ fn send_offer_error(tx: &WsSink, code: u16, message: &str) {
     }
 }
 
+const RENEGOTIATION_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+struct MediaRelease {
+    sessions: Sessions,
+    all_peers: Peers,
+    room_peers: Peers,
+    routes: RouteTable,
+    pid: ParticipantId,
+    gen: u64,
+}
+
+impl MediaRelease {
+    async fn run(self) {
+        {
+            let mut p = self.room_peers.write().await;
+            if p.get(&self.pid).is_some_and(|p| p.gen == self.gen) {
+                p.remove(&self.pid);
+            }
+        }
+        if release_media_session(&self.sessions, &self.all_peers, self.pid, self.gen).await {
+            self.routes.retain(|_, v| *v != self.pid);
+        }
+    }
+}
+
+struct MediaTaskGuard(Option<MediaRelease>);
+
+impl Drop for MediaTaskGuard {
+    fn drop(&mut self) {
+        let Some(release) = self.0.take() else {
+            return;
+        };
+        if std::thread::panicking() {
+            error!(participant = %release.pid, "media task panicked");
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(release.run());
+        }
+    }
+}
+
 /// Resets a participant's session after its media task ended, unless a newer
 /// media task already replaced it, so the next offer starts a fresh one.
 async fn release_media_session(
@@ -837,15 +897,17 @@ async fn release_media_session(
     all_peers: &RwLock<HashMap<ParticipantId, SfuPeer>>,
     pid: ParticipantId,
     gen: u64,
-) {
+) -> bool {
     let mut ap = all_peers.write().await;
-    if ap.get(&pid).is_some_and(|p| p.gen == gen) {
-        ap.remove(&pid);
-        drop(ap);
-        if let Some(s) = sessions.write().await.get_mut(&pid) {
-            s.has_media_task = false;
-        }
+    if !ap.get(&pid).is_some_and(|p| p.gen == gen) {
+        return false;
     }
+    ap.remove(&pid);
+    drop(ap);
+    if let Some(s) = sessions.write().await.get_mut(&pid) {
+        s.has_media_task = false;
+    }
+    true
 }
 
 // Private helpers for SfuServer config access.
@@ -1868,6 +1930,98 @@ mod tests {
         assert_eq!(next_error_code(&mut a).await, 503);
         let sess = ctx.hooks.sessions.read().await;
         assert!(!sess.get(&pid(1)).unwrap().has_media_task);
+    }
+
+    #[tokio::test]
+    async fn test_closed_renegotiation_reply_gets_503_and_resets_session() {
+        let ctx = TestCtx::new().await;
+        let (mut a, _ha) = ctx.connect_peer();
+        join_and_register(&ctx, &mut a, pid(1), "r").await;
+
+        a.send(&SdpMessage::Offer {
+            from: pid(1),
+            to: None,
+            room_id: "r".into(),
+            sdp: "v=0".into(),
+        });
+
+        assert_eq!(next_error_code(&mut a).await, 503);
+        let sess = ctx.hooks.sessions.read().await;
+        assert!(!sess.get(&pid(1)).unwrap().has_media_task);
+    }
+
+    #[tokio::test]
+    async fn test_stalled_renegotiation_reply_times_out_with_an_error() {
+        let ctx = TestCtx::new().await;
+        let (mut a, _ha) = ctx.connect_peer();
+        join_and_register(&ctx, &mut a, pid(1), "r").await;
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (_, peers, _) = ctx.hooks.room_media_for(&pid(1)).await.unwrap();
+        peers.write().await.get_mut(&pid(1)).unwrap().cmd_tx = cmd_tx;
+        let held = tokio::spawn(async move {
+            let mut replies = Vec::new();
+            while let Some(cmd) = cmd_rx.recv().await {
+                if let PeerCmd::RenegotiationOffer { reply_tx, .. } = cmd {
+                    replies.push(reply_tx);
+                }
+            }
+            replies
+        });
+        a.drain().await;
+
+        tokio::time::pause();
+        a.send(&SdpMessage::Offer {
+            from: pid(1),
+            to: None,
+            room_id: "r".into(),
+            sdp: "v=0".into(),
+        });
+
+        let code = loop {
+            let json = a.out_rx.recv().await.unwrap();
+            if let Ok(SdpMessage::Error { code, .. }) = serde_json::from_str(&json) {
+                break code;
+            }
+        };
+        assert_eq!(code, 504);
+        held.abort();
+    }
+
+    #[tokio::test]
+    async fn test_panicking_media_task_releases_session_peers_and_routes() {
+        let ctx = TestCtx::new().await;
+        let (mut a, _ha) = ctx.connect_peer();
+        join_and_register(&ctx, &mut a, pid(1), "r").await;
+        let (_, room_peers, _) = ctx.hooks.room_media_for(&pid(1)).await.unwrap();
+        let route: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        ctx.hooks.routes.insert(route, pid(1));
+
+        let guard = ctx.hooks.media_guard(pid(1), 0, Arc::clone(&room_peers));
+        ctx.hooks.spawn_media(guard, async { panic!("media") });
+
+        let released = async {
+            loop {
+                let session_free = !ctx
+                    .hooks
+                    .sessions
+                    .read()
+                    .await
+                    .get(&pid(1))
+                    .unwrap()
+                    .has_media_task;
+                if session_free
+                    && !ctx.hooks.all_peers.read().await.contains_key(&pid(1))
+                    && !room_peers.read().await.contains_key(&pid(1))
+                    && !ctx.hooks.routes.contains_key(&route)
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), released)
+            .await
+            .expect("not released");
     }
 
     #[tokio::test]
