@@ -5,7 +5,7 @@ use base64::Engine;
 use p256::ecdh::diffie_hellman;
 use p256::elliptic_curve::sec1::ToSec1Point;
 use p256::elliptic_curve::Generate;
-use p256::{PublicKey, SecretKey};
+use p256::{FieldBytes, PublicKey, SecretKey};
 use zeroize::Zeroizing;
 
 const NONCE_LEN: usize = 12;
@@ -39,7 +39,8 @@ impl AppEcdhKey {
     }
 
     pub(crate) fn from_secret_bytes(bytes: &[u8]) -> Result<Self, KeyError> {
-        SecretKey::from_slice(bytes)
+        let bytes = <&FieldBytes>::try_from(bytes).map_err(|_| KeyError::MalformedKey)?;
+        SecretKey::from_bytes(bytes)
             .map(Self)
             .map_err(|_| KeyError::MalformedKey)
     }
@@ -101,6 +102,18 @@ mod tests {
 
     fn peer(public_key_b64: &str) -> PublicKey {
         PublicKey::from_sec1_bytes(&b64d(public_key_b64)).unwrap()
+    }
+
+    #[test]
+    fn rejects_secret_that_is_not_32_bytes() {
+        assert_eq!(
+            AppEcdhKey::from_secret_bytes(&[0x11; 31]).err(),
+            Some(KeyError::MalformedKey)
+        );
+        assert_eq!(
+            AppEcdhKey::from_secret_bytes(&[0x11; 33]).err(),
+            Some(KeyError::MalformedKey)
+        );
     }
 
     #[test]

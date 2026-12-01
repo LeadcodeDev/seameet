@@ -5,7 +5,7 @@ use base64::Engine;
 use p256::ecdsa::signature::{Signer, Verifier};
 use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
 use p256::elliptic_curve::Generate;
-use p256::PublicKey;
+use p256::{FieldBytes, PublicKey};
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -25,7 +25,8 @@ impl SystemIdentityKey {
 
     /// Restores an identity key from its 32-byte secret scalar.
     pub fn from_secret_bytes(bytes: &[u8]) -> Result<Self, KeyError> {
-        SigningKey::from_slice(bytes)
+        let bytes = <&FieldBytes>::try_from(bytes).map_err(|_| KeyError::MalformedKey)?;
+        SigningKey::from_bytes(bytes)
             .map(Self)
             .map_err(|_| KeyError::MalformedKey)
     }
@@ -273,7 +274,14 @@ mod tests {
         let identity = SystemIdentityKey::generate();
         let restored = SystemIdentityKey::from_secret_bytes(&*identity.to_secret_bytes()).unwrap();
         assert_eq!(restored.fingerprint(), identity.fingerprint());
-        assert!(SystemIdentityKey::from_secret_bytes(&[0u8; 31]).is_err());
+        assert_eq!(
+            SystemIdentityKey::from_secret_bytes(&[0x11; 31]).err(),
+            Some(KeyError::MalformedKey)
+        );
+        assert_eq!(
+            SystemIdentityKey::from_secret_bytes(&[0x11; 33]).err(),
+            Some(KeyError::MalformedKey)
+        );
     }
 
     #[test]
