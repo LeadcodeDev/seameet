@@ -343,6 +343,11 @@ describe('CallContext', () => {
       () => expect(hook.result.current.signalingState).toBe('open'),
       { timeout: 5000 },
     )
-    expect(hook.result.current.fatalError).toBeNull()
+    // The error is cleared by an effect that runs after the 'open' render
+    // commits, so it can land one render later: poll for it too.
+    await vi.waitFor(
+      () => expect(hook.result.current.fatalError).toBeNull(),
+      { timeout: 2000 },
+    )
   })
 })

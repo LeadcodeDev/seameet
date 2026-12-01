@@ -76,7 +76,7 @@ The builder exposes hooks for authentication, rate limiting, and custom connecti
 > **Authentication is required.** `build()` returns an error unless you call `on_authenticate(...)` or explicitly opt out for local development with `allow_unauthenticated_joins()` (which logs a loud warning at startup). See the [Security model](#security-model) section for the full picture.
 
 ```rust
-use seameet::SeaMeetServer;
+use seameet::{Admission, SeaMeetServer};
 
 #[tokio::main]
 async fn main() {
@@ -87,12 +87,12 @@ async fn main() {
         // Limits
         .max_room_members(20)
         .max_chat_history(200)
-        // Authentication hook: return the identity the token proves
-        // (Ok(Some(id))), accept an anonymous join (Ok(None)), or refuse.
-        // A join whose participant id differs from Ok(Some(id)) is refused.
+        // Authentication hook: return an Admission (identity, display name,
+        // role) or refuse. A join whose participant id differs from
+        // Admission::identified(id) is refused.
         .on_authenticate(|_room_id, token| async move {
             match token.as_deref() {
-                Some("secret") => Ok(None),
+                Some("secret") => Ok(Admission::anonymous()),
                 _ => Err("invalid token".into()),
             }
         })

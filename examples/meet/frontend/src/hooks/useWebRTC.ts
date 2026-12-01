@@ -43,6 +43,7 @@ export interface RemotePeer {
   screenStream: MediaStream | null
   videoConfig?: { width: number; height: number; fps: number }
   e2ee: boolean
+  role: 'host' | 'member'
 }
 
 export interface UseWebRTCOptions {
@@ -57,6 +58,8 @@ export interface UseWebRTCOptions {
 
 export interface UseWebRTCReturn {
   remotePeers: Map<string, RemotePeer>
+  localRole: 'host' | 'member'
+  localDisplayName: string | null
   connectionState: RTCPeerConnectionState
   handleMessage: (msg: SignalingMessage) => void
   startScreenShare: (screenStream: MediaStream) => Promise<void>
@@ -77,6 +80,8 @@ export function useWebRTC({
   const pcRef = useRef<RTCPeerConnection | null>(null)
   const remotePeersRef = useRef<Map<string, RemotePeer>>(new Map())
   const [remotePeers, setRemotePeers] = useState<Map<string, RemotePeer>>(new Map())
+  const [localRole, setLocalRole] = useState<'host' | 'member'>('member')
+  const [localDisplayName, setLocalDisplayName] = useState<string | null>(null)
   const [connectionState, setConnectionState] = useState<RTCPeerConnectionState>('new')
 
   const renegotiatingRef = useRef(false)
@@ -101,7 +106,7 @@ export function useWebRTC({
 
   // Last participants list from room_status — used to re-reconcile after pool growth.
   const lastParticipantsRef = useRef<Array<{
-    id: string; display_name?: string; audio_muted: boolean; video_muted: boolean; screen_sharing: boolean; e2ee?: boolean
+    id: string; display_name?: string; audio_muted: boolean; video_muted: boolean; screen_sharing: boolean; e2ee?: boolean; role?: 'host' | 'member'
   }>>([])
 
   // Tracks that arrived via ontrack before their peer/mid was reconciled.
@@ -223,6 +228,7 @@ export function useWebRTC({
       screenTransceiver: null,
       screenStream: null,
       e2ee: false,
+      role: 'member',
     }
     remotePeersRef.current.set(peerId, peer)
 
@@ -236,10 +242,13 @@ export function useWebRTC({
   }, [removeRemotePeer, bindPeerToMids, updateRemotePeersState])
 
   const reconcile = useCallback((participants: Array<{
-    id: string; display_name?: string; audio_muted: boolean; video_muted: boolean; screen_sharing: boolean; e2ee?: boolean
+    id: string; display_name?: string; audio_muted: boolean; video_muted: boolean; screen_sharing: boolean; e2ee?: boolean; role?: 'host' | 'member'
   }>) => {
     lastParticipantsRef.current = participants
     const myId = participantIdRef.current
+    const self = participants.find(p => p.id === myId)
+    setLocalRole(self?.role ?? 'member')
+    setLocalDisplayName(self?.display_name ?? null)
     const remote = participants.filter(p => p.id !== myId)
     const desired = new Set(remote.map(p => p.id))
 
@@ -261,6 +270,7 @@ export function useWebRTC({
         info.audioMuted = p.audio_muted
         info.videoMuted = p.video_muted
         info.e2ee = p.e2ee ?? false
+        info.role = p.role ?? 'member'
       }
     }
     // Defensive track-disable for E2EE peers when local client has no E2EE.
@@ -894,6 +904,8 @@ export function useWebRTC({
 
   return {
     remotePeers,
+    localRole,
+    localDisplayName,
     connectionState,
     handleMessage,
     startScreenShare,

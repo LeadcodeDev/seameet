@@ -18,6 +18,14 @@ function renderTile(props: Partial<React.ComponentProps<typeof VideoTile>> = {})
 }
 
 describe('VideoTile', () => {
+  it('renders host badge only when isHost', () => {
+    const { unmount } = renderTile({ isHost: true })
+    expect(screen.getByTestId('host-badge').textContent).toBe('Host')
+    unmount()
+    renderTile()
+    expect(screen.queryByTestId('host-badge')).toBeNull()
+  })
+
   it('shows video element when videoEnabled=true', () => {
     renderTile({ videoEnabled: true })
     const video = screen.getByTestId('video-element')

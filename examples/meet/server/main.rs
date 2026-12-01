@@ -8,7 +8,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use seameet::{ParticipantId, SeaMeetServer};
+use seameet::{ParticipantId, Role, SeaMeetServer};
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -35,7 +35,7 @@ impl AuthProvider for OpenAuth {
         _room_id: &str,
         _display_name: Option<&str>,
     ) -> AuthOutcome {
-        AuthOutcome::Anonymous
+        AuthOutcome::Anonymous { role: Role::Host }
     }
 }
 
@@ -75,7 +75,7 @@ impl AuthProvider for SharedSecretAuth {
         _display_name: Option<&str>,
     ) -> AuthOutcome {
         match bearer {
-            Some(token) if token == self.expected => AuthOutcome::Anonymous,
+            Some(token) if token == self.expected => AuthOutcome::Anonymous { role: Role::Member },
             Some(_) => AuthOutcome::Rejected("invalid token".to_owned()),
             None => AuthOutcome::Rejected("missing token".to_owned()),
         }

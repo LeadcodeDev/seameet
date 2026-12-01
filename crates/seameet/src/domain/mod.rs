@@ -1,5 +1,6 @@
 //! Core types and traits for the SeaMeet real-time communication framework.
 
+pub mod admission;
 pub mod error;
 #[cfg(feature = "room")]
 pub mod events;
@@ -11,6 +12,7 @@ pub mod track;
 #[cfg(feature = "room")]
 pub mod traits;
 
+pub use admission::{Admission, Role};
 pub use error::SeaMeetError;
 #[cfg(feature = "room")]
 pub use events::RoomEvent;

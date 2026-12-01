@@ -18,6 +18,8 @@ export function VideoGrid() {
     recentSpeakers,
     participantId,
     verificationStatus,
+    localRole,
+    localDisplayName,
   } = useCall()
 
   const peers = useMemo(() => Array.from(remotePeers.values()), [remotePeers])
@@ -47,13 +49,14 @@ export function VideoGrid() {
       {/* Local video */}
       <VideoTile
         stream={localStream}
-        name={displayName}
+        name={localDisplayName ?? displayName}
         isLocal
         audioEnabled={audioEnabled}
         videoEnabled={videoEnabled}
         e2eeActive={e2eeEnabled}
         e2eeNotReady={e2eeEnabled && e2eeNotReady.local}
         isActiveSpeaker={activeSpeakerId === participantId}
+        isHost={localRole === 'host'}
       />
 
       {/* Local screen share */}
@@ -81,6 +84,7 @@ export function VideoGrid() {
             e2eeNotReady={e2eeEnabled && e2eeNotReady.peers.has(peer.id)}
             isActiveSpeaker={peer.id === activeSpeakerId}
             verification={verificationStatus(peer.id)}
+            isHost={peer.role === 'host'}
           />
           {peer.screenStream && (
             <VideoTile

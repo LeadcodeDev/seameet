@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::domain::ParticipantId;
+use crate::domain::{ParticipantId, Role};
 use serde::{Deserialize, Serialize};
 
 /// Status of a single participant within a room, used in `RoomStatus` snapshots.
@@ -14,6 +14,8 @@ pub struct ParticipantStatus {
     pub screen_sharing: bool,
     #[serde(default)]
     pub e2ee: bool,
+    #[serde(default)]
+    pub role: Role,
 }
 
 /// Messages exchanged over the signaling channel.
@@ -618,6 +620,7 @@ mod tests {
                     video_muted: false,
                     screen_sharing: false,
                     e2ee: false,
+                    role: Role::Host,
                 },
                 ParticipantStatus {
                     id: id_b(),
@@ -626,6 +629,7 @@ mod tests {
                     video_muted: true,
                     screen_sharing: true,
                     e2ee: true,
+                    role: Role::Member,
                 },
             ],
             e2ee_required: false,
@@ -735,5 +739,31 @@ mod tests {
         assert_eq!(back.kind(), "screen_share_routed");
         assert_eq!(back.room_id(), Some("room-1"));
         assert_eq!(back, msg);
+    }
+
+    #[test]
+    fn participant_status_without_role_is_member() {
+        let json = format!(
+            r#"{{"type":"room_status","room_id":"r1","participants":[{{"id":"{}","audio_muted":false,"video_muted":false,"screen_sharing":false}}]}}"#,
+            id_a()
+        );
+        let SdpMessage::RoomStatus { participants, .. } =
+            serde_json::from_str::<SdpMessage>(&json).expect("de")
+        else {
+            panic!("expected room_status");
+        };
+        assert_eq!(participants[0].role, Role::Member);
+
+        let host = ParticipantStatus {
+            id: id_a(),
+            display_name: None,
+            audio_muted: false,
+            video_muted: false,
+            screen_sharing: false,
+            e2ee: false,
+            role: Role::Host,
+        };
+        let json = serde_json::to_string(&host).expect("ser");
+        assert!(json.contains("\"role\":\"host\""));
     }
 }

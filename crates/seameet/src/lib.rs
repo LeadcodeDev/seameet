@@ -13,14 +13,14 @@
 //! ```rust,no_run
 //! # #[cfg(feature = "sfu")]
 //! # async fn run() -> Result<(), seameet::SeaMeetError> {
-//! use seameet::SeaMeetServer;
+//! use seameet::{Admission, SeaMeetServer};
 //!
 //! let server = SeaMeetServer::builder()
 //!     .ws_addr("0.0.0.0:3001")
 //!     .udp_port(10000)
 //!     .on_authenticate(|_room, token| async move {
 //!         match token.as_deref() {
-//!             Some("secret") => Ok(None),
+//!             Some("secret") => Ok(Admission::anonymous()),
 //!             _ => Err("invalid token".to_owned()),
 //!         }
 //!     })
@@ -59,7 +59,7 @@ mod sfu;
 
 // ── Ids, errors, events ─────────────────────────────────────────────────
 
-pub use crate::domain::{ParticipantId, SeaMeetError};
+pub use crate::domain::{Admission, ParticipantId, Role, SeaMeetError};
 pub use uuid::Uuid;
 
 // ── Wire protocol ───────────────────────────────────────────────────────
