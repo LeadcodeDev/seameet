@@ -53,6 +53,8 @@ pub struct SfuConfig {
     pub public_ip: Option<std::net::IpAddr>,
     pub bwe_kbps: Option<u32>,
     pub allow_private_ice_candidates: bool,
+    pub udp_recv_buffer_size: Option<usize>,
+    pub udp_send_buffer_size: Option<usize>,
 }
 
 impl Default for SfuConfig {
@@ -64,6 +66,8 @@ impl Default for SfuConfig {
             public_ip: None,
             bwe_kbps: None,
             allow_private_ice_candidates: false,
+            udp_recv_buffer_size: None,
+            udp_send_buffer_size: None,
         }
     }
 }
@@ -135,6 +139,13 @@ pub struct SfuServer {
 impl SfuServer {
     pub async fn new(config: SfuConfig) -> Result<Arc<Self>, std::io::Error> {
         let shared_socket = Arc::new(UdpSocket::bind((config.udp_bind_ip, config.udp_port)).await?);
+        let sock = socket2::SockRef::from(&*shared_socket);
+        if let Some(size) = config.udp_recv_buffer_size {
+            sock.set_recv_buffer_size(size)?;
+        }
+        if let Some(size) = config.udp_send_buffer_size {
+            sock.set_send_buffer_size(size)?;
+        }
         let host_ip = config.resolved_host_ip();
         if config.host_ip.is_none() && config.udp_bind_ip.is_unspecified() {
             warn!(
@@ -418,7 +429,12 @@ impl SignalingHooks for SfuServer {
                 loop {
                     match rtc.poll_output() {
                         Ok(Output::Transmit(t)) => {
-                            let _ = self.socket.try_send_to(&t.contents, t.destination);
+                            media::send_datagram(
+                                &self.socket,
+                                &self.counters,
+                                &t.contents,
+                                t.destination,
+                            );
                         }
                         Ok(Output::Event(_)) => {}
                         Ok(Output::Timeout(_)) => break,
@@ -2223,6 +2239,21 @@ mod tests {
             config.resolved_host_ip(),
             std::net::IpAddr::from([192, 168, 1, 2])
         );
+    }
+
+    #[tokio::test]
+    async fn test_udp_buffer_sizes_are_applied() {
+        let config = SfuConfig {
+            udp_port: 0,
+            udp_bind_ip: std::net::IpAddr::from([127, 0, 0, 1]),
+            udp_recv_buffer_size: Some(4096),
+            udp_send_buffer_size: Some(4096),
+            ..Default::default()
+        };
+        let sfu = SfuServer::new(config).await.unwrap();
+        let sock = socket2::SockRef::from(&*sfu.socket);
+        assert!((4096..=8192).contains(&sock.recv_buffer_size().unwrap()));
+        assert!((4096..=8192).contains(&sock.send_buffer_size().unwrap()));
     }
 
     #[tokio::test]
