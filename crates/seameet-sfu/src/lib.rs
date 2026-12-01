@@ -153,13 +153,23 @@ impl SignalingHooks for SfuServer {
                 drop(sess);
 
                 let Some(room_peers) = self.room_peers_for(&pid).await else {
+                    send_offer_error(self_tx, 409, "offer before join");
                     return true;
                 };
 
                 if has_media {
                     // Renegotiation path.
                     let p = room_peers.read().await;
-                    if let Some(peer) = p.get(&pid) {
+                    let Some(peer) = p.get(&pid) else {
+                        drop(p);
+                        warn!(participant = %pid, "renegotiation without a live media task, starting fresh");
+                        if let Some(s) = self.sessions.write().await.get_mut(&pid) {
+                            s.has_media_task = false;
+                        }
+                        send_offer_error(self_tx, 503, "media session ended, send a new offer");
+                        return true;
+                    };
+                    {
                         let (reply_tx, reply_rx) = oneshot::channel();
                         let _ = peer.cmd_tx.send(PeerCmd::RenegotiationOffer {
                             sdp: sdp.clone(),
@@ -181,9 +191,11 @@ impl SignalingHooks for SfuServer {
                             }
                             Ok(_) => {
                                 warn!(participant = %pid, "renegotiation produced empty SDP");
+                                send_offer_error(self_tx, 400, "renegotiation failed");
                             }
                             Err(_) => {
                                 warn!(participant = %pid, "renegotiation reply channel closed");
+                                send_offer_error(self_tx, 503, "media session ended, send a new offer");
                             }
                         }
                     }
@@ -228,6 +240,7 @@ impl SignalingHooks for SfuServer {
                     Ok(o) => o,
                     Err(e) => {
                         warn!("bad SDP offer: {e}");
+                        send_offer_error(self_tx, 400, "invalid SDP offer");
                         return true;
                     }
                 };
@@ -236,6 +249,7 @@ impl SignalingHooks for SfuServer {
                     Ok(a) => a,
                     Err(e) => {
                         warn!("accept_offer failed: {e}");
+                        send_offer_error(self_tx, 400, "offer not accepted");
                         return true;
                     }
                 };
@@ -337,6 +351,8 @@ impl SignalingHooks for SfuServer {
                     .and_then(|s| s.current_room_id.clone())
                     .unwrap_or_default();
                 drop(sess);
+                let sessions = Arc::clone(&self.sessions);
+                let all_peers = Arc::clone(&self.all_peers);
                 tokio::spawn(async move {
                     run_media(
                         rtc,
@@ -356,6 +372,7 @@ impl SignalingHooks for SfuServer {
                         peer_gen,
                     )
                     .await;
+                    release_media_session(&sessions, &all_peers, pid, peer_gen).await;
                 });
 
                 true
@@ -687,6 +704,34 @@ impl SignalingHooks for SfuServer {
             if signaling_empty && media_empty {
                 rooms.remove(&room_id);
             }
+        }
+    }
+}
+
+fn send_offer_error(tx: &WsSink, code: u16, message: &str) {
+    let err = SdpMessage::Error {
+        code,
+        message: message.to_owned(),
+    };
+    if let Ok(json) = serde_json::to_string(&err) {
+        let _ = tx.send(json);
+    }
+}
+
+/// Resets a participant's session after its media task ended, unless a newer
+/// media task already replaced it, so the next offer starts a fresh one.
+async fn release_media_session(
+    sessions: &RwLock<HashMap<ParticipantId, PeerSession>>,
+    all_peers: &RwLock<HashMap<ParticipantId, SfuPeer>>,
+    pid: ParticipantId,
+    gen: u64,
+) {
+    let mut ap = all_peers.write().await;
+    if ap.get(&pid).is_some_and(|p| p.gen == gen) {
+        ap.remove(&pid);
+        drop(ap);
+        if let Some(s) = sessions.write().await.get_mut(&pid) {
+            s.has_media_task = false;
         }
     }
 }
@@ -1557,6 +1602,66 @@ mod tests {
 
         assert!(!ctx.hooks.rooms.read().await.contains_key("r"));
         assert!(ctx.state.read().await.room("r").is_none());
+    }
+
+    async fn next_error_code(peer: &mut TestPeer) -> u16 {
+        loop {
+            if let SdpMessage::Error { code, .. } = peer.recv_skip_status().await {
+                return code;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_invalid_offer_gets_an_error() {
+        let ctx = TestCtx::new().await;
+        let (mut a, _ha) = ctx.connect_peer();
+        join_plain(&mut a, pid(1), "r").await;
+
+        a.send(&SdpMessage::Offer {
+            from: pid(1),
+            to: None,
+            room_id: "r".into(),
+            sdp: "not sdp".into(),
+        });
+
+        assert_eq!(next_error_code(&mut a).await, 400);
+    }
+
+    #[tokio::test]
+    async fn test_offer_after_media_task_died_gets_an_error_and_resets_session() {
+        let ctx = TestCtx::new().await;
+        let (mut a, _ha) = ctx.connect_peer();
+        join_plain(&mut a, pid(1), "r").await;
+        if let Some(s) = ctx.hooks.sessions.write().await.get_mut(&pid(1)) {
+            s.has_media_task = true;
+        }
+
+        a.send(&SdpMessage::Offer {
+            from: pid(1),
+            to: None,
+            room_id: "r".into(),
+            sdp: "v=0".into(),
+        });
+
+        assert_eq!(next_error_code(&mut a).await, 503);
+        let sess = ctx.hooks.sessions.read().await;
+        assert!(!sess.get(&pid(1)).unwrap().has_media_task);
+    }
+
+    #[tokio::test]
+    async fn test_release_media_session_keeps_a_newer_task() {
+        let ctx = TestCtx::new().await;
+        let (mut a, _ha) = ctx.connect_peer();
+        join_and_register(&ctx, &mut a, pid(1), "r").await;
+        ctx.hooks.all_peers.write().await.get_mut(&pid(1)).unwrap().gen = 2;
+
+        release_media_session(&ctx.hooks.sessions, &ctx.hooks.all_peers, pid(1), 1).await;
+        assert!(ctx.hooks.sessions.read().await.get(&pid(1)).unwrap().has_media_task);
+
+        release_media_session(&ctx.hooks.sessions, &ctx.hooks.all_peers, pid(1), 2).await;
+        assert!(!ctx.hooks.sessions.read().await.get(&pid(1)).unwrap().has_media_task);
+        assert!(!ctx.hooks.all_peers.read().await.contains_key(&pid(1)));
     }
 
     #[tokio::test]

@@ -530,6 +530,11 @@ export function useWebRTC({
       return
     }
 
+    if (data.type === 'error') {
+      if (renegotiatingRef.current) finishRenegotiation()
+      return
+    }
+
     if (data.type === 'ice_candidate') {
       const pc = pcRef.current
       if (!pc) return

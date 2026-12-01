@@ -142,6 +142,7 @@ export function CallProvider({ participantId, displayName, roomId, authToken, in
       if (msg.type === 'error') {
         console.warn(`[CallContext] signaling error ${msg.code}: ${msg.message}`)
         setFatalError({ code: msg.code, message: msg.message })
+        webrtcHandlerRef.current(msg)
         return
       }
       webrtcHandlerRef.current(msg)
