@@ -50,7 +50,7 @@ struct OidcClaims {
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
-    seameet_role: Option<Role>,
+    seameet_role: Option<String>,
     #[serde(default)]
     seameet_room: Option<String>,
 }
@@ -169,8 +169,18 @@ impl JwksAuth {
         let data = decode::<OidcClaims>(bearer, key, &validation)
             .map_err(|e| format!("token rejected: {e}"))?;
         let claims = data.claims;
-        let role = match (claims.seameet_role, claims.seameet_room.as_deref()) {
-            (Some(Role::Host), Some(room)) if room == room_id => Role::Host,
+        let role = match (
+            claims.seameet_role.as_deref(),
+            claims.seameet_room.as_deref(),
+        ) {
+            (Some("host"), Some(room)) if room == room_id => Role::Host,
+            (Some(other), _) if !other.is_empty() && other != "host" && other != "member" => {
+                warn!(
+                    role = other,
+                    "unrecognized seameet_role claim, admitting as member"
+                );
+                Role::Member
+            }
             _ => Role::Member,
         };
         Ok(Validated {
@@ -486,6 +496,19 @@ mod tests {
             auth.authorize(Some(&token), "r1", None),
             AuthOutcome::Authenticated {
                 role: Role::Host,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn unknown_role_claim_admits_member() {
+        let auth = auth_with_pem_key();
+        let token = claims_token(None, Some("admin"), Some("r1"));
+        assert!(matches!(
+            auth.authorize(Some(&token), "r1", None),
+            AuthOutcome::Authenticated {
+                role: Role::Member,
                 ..
             }
         ));
