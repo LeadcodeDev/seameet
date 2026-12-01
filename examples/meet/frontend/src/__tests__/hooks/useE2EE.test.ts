@@ -100,6 +100,15 @@ async function freshEcdhPublicKey(): Promise<string> {
   return btoa(String.fromCharCode(...raw))
 }
 
+async function waitForLocalPublicKey(sig: { sent: unknown[] }): Promise<any> {
+  for (let i = 0; i < 100; i++) {
+    const msg = sig.sent.find((m: any) => m.type === 'e2ee_public_key' && m.from === 'local-id')
+    if (msg) return msg
+    await act(async () => { await new Promise(r => setTimeout(r, 20)) })
+  }
+  return undefined
+}
+
 async function flushAsync(): Promise<void> {
   await act(async () => {
     await new Promise(r => setTimeout(r, 50))
@@ -352,7 +361,7 @@ describe('useE2EE', () => {
 
     // Recover the local hook's broadcast pubkey from sig.sent so the fake peer
     // can derive the same shared secret the hook will derive on its side.
-    const localPubKeyMsg = sig.sent.find((m: any) => m.type === 'e2ee_public_key' && m.from === 'local-id') as any
+    const localPubKeyMsg = await waitForLocalPublicKey(sig)
     expect(localPubKeyMsg).toBeDefined()
     const localPubKeyBytes = Uint8Array.from(atob(localPubKeyMsg.public_key), c => c.charCodeAt(0))
     const localPubKey = await crypto.subtle.importKey(
@@ -446,7 +455,7 @@ describe('useE2EE', () => {
     const peerKeyPair = await crypto.subtle.generateKey(
       { name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveKey', 'deriveBits'],
     )
-    const localPubKeyMsg = sig.sent.find((m: any) => m.type === 'e2ee_public_key' && m.from === 'local-id') as any
+    const localPubKeyMsg = await waitForLocalPublicKey(sig)
     const localPubKeyBytes = Uint8Array.from(atob(localPubKeyMsg.public_key), c => c.charCodeAt(0))
     const localPubKey = await crypto.subtle.importKey(
       'raw', localPubKeyBytes, { name: 'ECDH', namedCurve: 'P-256' }, true, [],
@@ -695,7 +704,7 @@ describe('useE2EE', () => {
       { name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveKey', 'deriveBits'],
     )
     // Recover the local hook's broadcast pubkey from sig.sent.
-    const localPubKeyMsg = sig.sent.find((m: any) => m.type === 'e2ee_public_key' && m.from === 'local-id') as any
+    const localPubKeyMsg = await waitForLocalPublicKey(sig)
     expect(localPubKeyMsg).toBeDefined()
     const localPubKeyBytes = Uint8Array.from(atob(localPubKeyMsg.public_key), c => c.charCodeAt(0))
     const localPubKey = await crypto.subtle.importKey(
@@ -748,7 +757,7 @@ describe('useE2EE', () => {
     await flushAsync() // second flush for slower CI / full-suite load
 
     // Recover local pubkey for this new hook instance.
-    const localPubKeyMsg2 = sig2.sent.find((m: any) => m.type === 'e2ee_public_key' && m.from === 'local-id') as any
+    const localPubKeyMsg2 = await waitForLocalPublicKey(sig2)
     expect(localPubKeyMsg2).toBeDefined()
     const localPubKeyBytes2 = Uint8Array.from(atob(localPubKeyMsg2.public_key), c => c.charCodeAt(0))
     const localPubKey2 = await crypto.subtle.importKey(
