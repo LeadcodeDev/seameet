@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { defaultHttpUrl } from '@/lib/endpoints'
 
 /**
  * Server-issued participant identity created by
@@ -20,8 +21,7 @@ export interface UseRoomSessionResult {
   retry: () => void
 }
 
-const DEFAULT_HTTP_URL =
-  import.meta.env.VITE_HTTP_URL ?? `http://${window.location.hostname}:3002`
+const DEFAULT_HTTP_URL = import.meta.env.VITE_HTTP_URL ?? defaultHttpUrl(window.location)
 
 function cacheKey(roomId: string, displayName: string): string {
   return `seameet-session:${roomId}:${displayName}`

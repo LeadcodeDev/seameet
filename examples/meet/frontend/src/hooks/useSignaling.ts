@@ -1,5 +1,6 @@
 import { useRef, useCallback, useState, useEffect } from 'react'
 import type { SignalingMessage } from '@/types'
+import { defaultWsUrl } from '@/lib/endpoints'
 
 const QUEUE_CAP = 100
 const NON_QUEUEABLE = new Set(['offer', 'answer', 'ice_candidate', 'join'])
@@ -25,7 +26,7 @@ export interface UseSignalingReturn {
   sendChatMessage: (from: string, roomId: string, content: string, displayName?: string) => void
 }
 
-const DEFAULT_WS_URL = import.meta.env.VITE_WS_URL ?? `ws://${window.location.hostname}:3001`
+const DEFAULT_WS_URL = import.meta.env.VITE_WS_URL ?? defaultWsUrl(window.location)
 
 export function useSignaling({ url, onMessage }: UseSignalingOptions): UseSignalingReturn {
   const wsUrl = url ?? DEFAULT_WS_URL

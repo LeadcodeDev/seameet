@@ -321,6 +321,7 @@ Environment variables for the server:
 | `PUBLIC_IP`          | unset                  | Public IP for ICE candidates (required behind NAT)                                           |
 | `HOST_IP`            | auto-detect            | Local IP advertised as the ICE host candidate. The example detects the outbound interface when unset; the library itself never does |
 | `SEAMEET_AUTH_TOKEN` | unset                  | Shared secret checked on `POST /rooms/:id/participants` and on the WebSocket `Join`. **If unset and no JWKS is configured, the server starts in OPEN mode.** |
+| `SEAMEET_ALLOWED_ORIGINS` | local dev origins | Comma-separated browser origins allowed by CORS on the HTTP API (ports 3000 and 5173 on localhost by default) |
 | `RUST_LOG`           | `meet=info,str0m=warn` | Log filter                                                                                   |
 
 ## Feature flags

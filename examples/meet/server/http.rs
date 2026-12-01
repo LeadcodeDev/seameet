@@ -1,14 +1,14 @@
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use seameet::ParticipantId;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -45,6 +45,22 @@ pub enum AuthOutcome {
 #[derive(Clone)]
 pub struct AppState {
     pub auth: Arc<dyn AuthProvider>,
+    /// Browser origins allowed to call the HTTP API.
+    pub allowed_origins: Vec<HeaderValue>,
+}
+
+/// Origins of the example frontend in development.
+pub const DEFAULT_ALLOWED_ORIGINS: &str =
+    "http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173,http://127.0.0.1:5173";
+
+/// Parses a comma-separated origin list, e.g. `SEAMEET_ALLOWED_ORIGINS`.
+/// Entries that are not valid header values are skipped.
+pub fn parse_allowed_origins(raw: &str) -> Vec<HeaderValue> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|origin| !origin.is_empty())
+        .filter_map(|origin| HeaderValue::from_str(origin).ok())
+        .collect()
 }
 
 #[derive(Debug, Deserialize)]
@@ -74,9 +90,9 @@ pub fn router(state: AppState) -> Router {
         .route("/rooms/:room_id/participants", post(create_participant))
         .layer(
             CorsLayer::new()
-                .allow_origin(Any)
-                .allow_methods(Any)
-                .allow_headers(Any),
+                .allow_origin(AllowOrigin::list(state.allowed_origins.clone()))
+                .allow_methods([Method::POST])
+                .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]),
         )
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -190,6 +206,42 @@ mod tests {
             authorize_join(&auth, "r", Some("t")),
             Err("invalid token".to_owned())
         );
+    }
+
+    async fn cors_origin_header(origin: &str) -> Option<HeaderValue> {
+        use tower::ServiceExt;
+        let app = router(AppState {
+            auth: Arc::new(Fixed(AuthOutcome::Anonymous)),
+            allowed_origins: parse_allowed_origins("https://meet.example.com"),
+        });
+        let request = axum::http::Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/rooms/r/participants")
+            .header(header::ORIGIN, origin)
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        response
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .cloned()
+    }
+
+    #[tokio::test]
+    async fn cors_allows_only_listed_origins() {
+        assert_eq!(
+            cors_origin_header("https://meet.example.com").await,
+            Some(HeaderValue::from_static("https://meet.example.com"))
+        );
+        assert_eq!(cors_origin_header("https://evil.example").await, None);
+    }
+
+    #[test]
+    fn origin_list_is_parsed_and_trimmed() {
+        let origins = parse_allowed_origins(" https://a.example , ,http://b.example:3000");
+        assert_eq!(origins.len(), 2);
+        assert_eq!(origins[1], "http://b.example:3000");
     }
 
     #[test]
