@@ -462,15 +462,14 @@ export function useWebRTC({
     }
     console.log(`[WebRTC] pre-allocated ${totalSlots} transceiver pairs`)
 
-    // Prefer VP9 over VP8 for ~30-50% better compression at same quality.
-    // Safari without VP9 encode support will fall back to VP8 via SDP negotiation.
+    // The SFU only accepts VP8: it relabels forwarded RTP with each
+    // receiver's payload type, so every participant must use the same codec.
     try {
       const videoCodecs = RTCRtpReceiver.getCapabilities?.('video')?.codecs ?? []
       if (videoCodecs.length > 0) {
-        const vp9 = videoCodecs.filter(c => c.mimeType === 'video/VP9')
         const vp8 = videoCodecs.filter(c => c.mimeType === 'video/VP8')
-        const rest = videoCodecs.filter(c => c.mimeType !== 'video/VP9' && c.mimeType !== 'video/VP8')
-        const preferredCodecs = [...vp9, ...vp8, ...rest]
+        const rest = videoCodecs.filter(c => c.mimeType !== 'video/VP8')
+        const preferredCodecs = [...vp8, ...rest]
         if (localVideoTransceiverRef.current) {
           try { localVideoTransceiverRef.current.setCodecPreferences(preferredCodecs) } catch { /* browser may not support */ }
         }

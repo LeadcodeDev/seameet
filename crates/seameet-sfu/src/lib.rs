@@ -211,16 +211,7 @@ impl SignalingHooks for SfuServer {
                     .map(Bitrate::kbps)
                     .unwrap_or(Bitrate::kbps(8_000));
 
-                let mut config = RtcConfig::new()
-                    .set_rtp_mode(true)
-                    .enable_raw_packets(true)
-                    .enable_bwe(Some(bwe));
-                {
-                    let cc = config.codec_config();
-                    cc.enable_h264(false);
-                    cc.enable_vp9(true);
-                }
-                let mut rtc = config.build();
+                let mut rtc = sfu_rtc_config(bwe).build();
 
                 if let Ok(c) = Candidate::host(local_addr, Protocol::Udp) {
                     rtc.add_local_candidate(c);
@@ -706,6 +697,20 @@ impl SignalingHooks for SfuServer {
             }
         }
     }
+}
+
+/// `Rtc` configuration for one participant. A single video codec (VP8) is
+/// enabled: forwarded RTP is relabelled with the receiver's payload type,
+/// which is only correct when sender and receiver use the same codec.
+fn sfu_rtc_config(bwe: Bitrate) -> RtcConfig {
+    let mut config = RtcConfig::new()
+        .set_rtp_mode(true)
+        .enable_raw_packets(true)
+        .enable_bwe(Some(bwe));
+    let cc = config.codec_config();
+    cc.enable_h264(false);
+    cc.enable_vp9(false);
+    config
 }
 
 fn send_offer_error(tx: &WsSink, code: u16, message: &str) {
@@ -1664,6 +1669,23 @@ mod tests {
         release_media_session(&ctx.hooks.sessions, &ctx.hooks.all_peers, pid(1), 2).await;
         assert!(!ctx.hooks.sessions.read().await.get(&pid(1)).unwrap().has_media_task);
         assert!(!ctx.hooks.all_peers.read().await.contains_key(&pid(1)));
+    }
+
+    #[test]
+    fn test_sfu_answers_with_vp8_only() {
+        use str0m::media::{Direction, MediaKind};
+        let mut browser = RtcConfig::new().build();
+        let mut changes = browser.sdp_api();
+        changes.add_media(MediaKind::Video, Direction::SendRecv, None, None);
+        let (offer, _pending) = changes.apply().unwrap();
+        assert!(offer.to_sdp_string().contains("VP9"));
+
+        let mut sfu = sfu_rtc_config(Bitrate::kbps(1_000)).build();
+        let answer = sfu.sdp_api().accept_offer(offer).unwrap().to_sdp_string();
+
+        assert!(answer.contains("VP8/90000"));
+        assert!(!answer.contains("VP9"));
+        assert!(!answer.contains("H264"));
     }
 
     #[tokio::test]
