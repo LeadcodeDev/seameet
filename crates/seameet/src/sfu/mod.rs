@@ -3613,7 +3613,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel(8);
         assert!(room_tap(&taps, "r").install(tap::TapSender::new(
             tx,
-            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            Arc::new(crate::sfu::tap::TapDrops::default()),
             "r"
         )));
         b.disconnect();

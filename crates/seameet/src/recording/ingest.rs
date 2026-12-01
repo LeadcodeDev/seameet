@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -18,7 +17,7 @@ use super::opus::{
 };
 use crate::apps::{FrameDecryptor, FrameError};
 use crate::domain::{ParticipantId, RecordingId, Role};
-use crate::sfu::tap::{RosterSnapshot, TappedPacket};
+use crate::sfu::tap::{RosterSnapshot, TapDrops, TappedPacket};
 
 pub(crate) trait Decrypt: Send + 'static {
     fn decrypt(&mut self, from: ParticipantId, frame: &[u8]) -> Result<Vec<u8>, FrameError>;
@@ -49,7 +48,7 @@ pub(crate) struct RecordingMeta {
     pub started_utc: SystemTime,
     pub recorder: RecorderInfo,
     pub e2ee_required: bool,
-    pub dropped: Arc<AtomicU64>,
+    pub drops: Arc<TapDrops>,
 }
 
 pub(crate) enum IngestOutput {
@@ -504,7 +503,7 @@ impl TrackState {
         self.first_decrypted_ms.get_or_insert(t);
     }
 
-    fn to_track(&self, e2ee_required: bool) -> Track {
+    fn to_track(&self, e2ee_required: bool, drops: &TapDrops) -> Track {
         Track {
             participant_id: self.pid,
             display_name: self.display_name.clone(),
@@ -521,7 +520,9 @@ impl TrackState {
             presence: self.presence.clone(),
             packets: self.packets,
             discarded_packets: self.discarded,
-            lost_ms: 0,
+            lost_ms: drops
+                .of(self.pid)
+                .saturating_mul(FRAME_SAMPLES / SAMPLES_PER_MS),
             segments: self.segments.clone(),
         }
     }
@@ -692,11 +693,11 @@ impl<D: Decrypt> Ingest<D> {
             interrupted: false,
             recorder: self.meta.recorder.clone(),
             failure: None,
-            dropped_packets: self.meta.dropped.load(Ordering::Relaxed),
+            dropped_packets: self.meta.drops.total(),
             tracks: self
                 .tracks
                 .values()
-                .map(|track| track.to_track(self.meta.e2ee_required))
+                .map(|track| track.to_track(self.meta.e2ee_required, &self.meta.drops))
                 .collect(),
             events: self.events.clone(),
         }
@@ -721,7 +722,6 @@ mod tests {
     use crate::recording::opus::{read_audio_packets, SILENCE_FRAME};
     use crate::signaling::message::ParticipantStatus;
     use std::collections::{HashMap, HashSet};
-    use std::sync::atomic::Ordering;
     use uuid::Uuid;
 
     #[derive(Default)]
@@ -794,7 +794,7 @@ mod tests {
                     fingerprint: "12345".into(),
                 },
                 e2ee_required,
-                dropped: Arc::new(AtomicU64::new(0)),
+                drops: Arc::new(TapDrops::default()),
             };
             Self {
                 ingest: Ingest::new(FakeDecryptor::default(), meta),
@@ -1541,11 +1541,19 @@ mod tests {
 
     #[test]
     fn manifest_snapshot_reads_dropped_packets() {
-        let f = Fixture::new(false);
-        f.ingest.meta.dropped.store(3, Ordering::Relaxed);
+        let mut f = Fixture::new(false);
+        f.roster(
+            0,
+            vec![member(a(), false, false), member(b(), false, false)],
+        );
+        for _ in 0..3 {
+            f.ingest.meta.drops.record(a());
+        }
         let m = f.manifest();
         assert_eq!(m.dropped_packets, 3);
         assert_eq!(m.status, ManifestStatus::Recording);
+        assert_eq!(track(&m, a()).lost_ms, 60);
+        assert_eq!(track(&m, b()).lost_ms, 0);
     }
 
     #[test]

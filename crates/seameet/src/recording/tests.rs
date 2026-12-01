@@ -585,6 +585,32 @@ async fn undecryptable_participant_is_reported_to_hosts() {
 }
 
 #[tokio::test]
+async fn dropped_audio_is_reported_to_hosts_once() {
+    let dir = TempDir::new().unwrap();
+    let server = recorded(&dir).await;
+    let mut a = Peer::join_with(&server, HOST).await;
+    let mut b = Peer::join(&server).await;
+    start(&a);
+    started(&mut a).await;
+    let tap = room_tap(&server.recordings().taps, ROOM);
+    tap.degrade();
+    tap.degrade();
+    assert_eq!(
+        error(&mut a, 503).await,
+        "recording: degraded, audio dropped"
+    );
+    participants(&mut a).await;
+    participants(&mut b).await;
+    let notices = |p: &Peer| {
+        p.seen
+            .iter()
+            .filter(|m| matches!(m, SdpMessage::Error { code: 503, .. }))
+            .count()
+    };
+    assert_eq!((notices(&a), notices(&b)), (1, 0));
+}
+
+#[tokio::test]
 async fn sink_failure_stops_and_clears_the_banner() {
     let server = server(|b| roles(b).recording_sink(RejectingSink)).await;
     let mut events = server.events();

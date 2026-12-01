@@ -3919,7 +3919,7 @@ a=mid:3\r\n";
         let (tx, mut rx) = mpsc::channel(8);
         assert!(tap.install(TapSender::new(
             tx,
-            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            Arc::new(crate::sfu::tap::TapDrops::default()),
             "room"
         )));
         let original = Bytes::copy_from_slice(b"opus-frame");
