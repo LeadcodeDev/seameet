@@ -106,7 +106,7 @@ impl PeerConnection {
     }
 
     /// Creates a local SDP offer. Returns the offer string and a pending
-    /// state that must be completed with [`complete_offer`](Self::complete_offer).
+    /// state that must be completed with [`set_answer`](Self::set_answer).
     pub fn create_offer(&mut self) -> Result<Option<(String, str0m::change::SdpPendingOffer)>, SeaMeetError> {
         let api = self.rtc.sdp_api();
         match api.apply() {

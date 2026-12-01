@@ -6,7 +6,7 @@
 //!
 //! ## Quick start
 //!
-//! [`SeaMeetServer`] (feature `sfu`) is the entry point. It binds the
+//! `SeaMeetServer` (feature `sfu`) is the entry point. It binds the
 //! WebSocket signaling listener and the UDP media socket, then runs until the
 //! listener closes.
 //!
@@ -34,7 +34,7 @@
 //! ## Features
 //!
 //! - `tungstenite` (default): WebSocket signaling transport.
-//! - `sfu`: [`SeaMeetServer`] and the signaling engine. Implies `tungstenite`.
+//! - `sfu`: `SeaMeetServer` and the signaling engine. Implies `tungstenite`.
 //! - `opus-ffi`, `vp8-ffi`: native codecs through FFI for the `room` API.
 //! - `room`: experimental in-process `Room` API. It does not carry media to
 //!   remote browsers yet.

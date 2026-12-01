@@ -486,7 +486,7 @@ pub trait SignalingHooks: Send + Sync + 'static {
 
     /// Whether every peer must announce an E2EE key: a peer that does not
     /// send a well-formed `e2ee_public_key` for its own room within
-    /// [`e2ee_join_timeout`] after `Join` is disconnected with an
+    /// [`e2ee_join_timeout`](SignalingHooks::e2ee_join_timeout) after `Join` is disconnected with an
     /// `e2ee_required` error.
     ///
     /// This only checks that a key was announced. The server cannot see
@@ -497,7 +497,7 @@ pub trait SignalingHooks: Send + Sync + 'static {
     }
 
     /// Window during which a freshly joined peer must announce its E2EE
-    /// public key. Only consulted when [`require_e2ee`] is true.
+    /// public key. Only consulted when [`require_e2ee`](SignalingHooks::require_e2ee) is true.
     /// Default: 5 seconds.
     fn e2ee_join_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_secs(5)
