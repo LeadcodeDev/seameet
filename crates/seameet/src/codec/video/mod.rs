@@ -28,16 +28,14 @@ impl Default for Vp8EncoderConfig {
 }
 
 // ---------------------------------------------------------------------------
-// Stub implementation (no vp8-ffi feature)
+// Stub implementation: no native VP8 binding is wired yet
 // ---------------------------------------------------------------------------
-#[cfg(not(feature = "vp8-ffi"))]
 mod inner {
     use super::*;
 
     /// VP8 video encoder.
     ///
-    /// Without the `vp8-ffi` feature this is a **stub** that produces a
-    /// minimal 1×1 black keyframe. Enable `vp8-ffi` for real encoding.
+    /// This is a **stub** that produces a minimal 1×1 black keyframe.
     #[derive(Debug)]
     pub struct Vp8Encoder {
         config: Vp8EncoderConfig,
@@ -67,7 +65,7 @@ mod inner {
     impl Encoder<VideoFrame, EncodedVideo> for Vp8Encoder {
         fn encode(&mut self, input: VideoFrame) -> Result<EncodedVideo, SeaMeetError> {
             tracing::warn!(
-                "using VP8 stub encoder — enable feature `vp8-ffi` for real encoding"
+                "using VP8 stub encoder: no native VP8 encoder is available"
             );
             let is_keyframe = self.frame_count % self.config.keyframe_interval == 0;
             self.frame_count += 1;
@@ -82,8 +80,7 @@ mod inner {
 
     /// VP8 video decoder.
     ///
-    /// Without the `vp8-ffi` feature this is a **stub** that produces a 1×1
-    /// black frame. Enable `vp8-ffi` for real decoding.
+    /// This is a **stub** that produces a 1×1 black frame.
     #[derive(Debug)]
     pub struct Vp8Decoder {
         config: Vp8EncoderConfig,
@@ -99,7 +96,7 @@ mod inner {
     impl Decoder<EncodedVideo, VideoFrame> for Vp8Decoder {
         fn decode(&mut self, input: EncodedVideo) -> Result<VideoFrame, SeaMeetError> {
             tracing::warn!(
-                "using VP8 stub decoder — enable feature `vp8-ffi` for real decoding"
+                "using VP8 stub decoder: no native VP8 decoder is available"
             );
             let size = (self.config.width * self.config.height * 3) as usize;
             Ok(VideoFrame {
@@ -108,69 +105,6 @@ mod inner {
                 height: self.config.height,
                 pts: input.pts,
             })
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Real FFI implementation (vp8-ffi feature)
-// ---------------------------------------------------------------------------
-#[cfg(feature = "vp8-ffi")]
-mod inner {
-    use super::*;
-
-    /// VP8 video encoder backed by `libvpx` via the `vpx` crate.
-    #[derive(Debug)]
-    pub struct Vp8Encoder {
-        config: Vp8EncoderConfig,
-        // In a real implementation this would hold vpx::Encoder state.
-    }
-
-    impl Vp8Encoder {
-        /// Creates a new [`Vp8Encoder`] with the given configuration.
-        pub fn new(config: Vp8EncoderConfig) -> Result<Self, SeaMeetError> {
-            if config.width == 0 || config.height == 0 {
-                return Err(SeaMeetError::Codec(
-                    "VP8 width and height must be > 0".into(),
-                ));
-            }
-            Ok(Self { config })
-        }
-
-        /// Returns the encoder configuration.
-        pub fn config(&self) -> &Vp8EncoderConfig {
-            &self.config
-        }
-    }
-
-    impl Encoder<VideoFrame, EncodedVideo> for Vp8Encoder {
-        fn encode(&mut self, input: VideoFrame) -> Result<EncodedVideo, SeaMeetError> {
-            // Real vpx encoding would go here.
-            Err(SeaMeetError::Codec(
-                "vp8-ffi encode not yet implemented".into(),
-            ))
-        }
-    }
-
-    /// VP8 video decoder backed by `libvpx` via the `vpx` crate.
-    #[derive(Debug)]
-    pub struct Vp8Decoder {
-        config: Vp8EncoderConfig,
-    }
-
-    impl Vp8Decoder {
-        /// Creates a new [`Vp8Decoder`] with the given configuration.
-        pub fn new(config: Vp8EncoderConfig) -> Result<Self, SeaMeetError> {
-            Ok(Self { config })
-        }
-    }
-
-    impl Decoder<EncodedVideo, VideoFrame> for Vp8Decoder {
-        fn decode(&mut self, input: EncodedVideo) -> Result<VideoFrame, SeaMeetError> {
-            // Real vpx decoding would go here.
-            Err(SeaMeetError::Codec(
-                "vp8-ffi decode not yet implemented".into(),
-            ))
         }
     }
 }

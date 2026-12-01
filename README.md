@@ -332,7 +332,6 @@ The `seameet` crate uses feature flags to keep the dependency tree lean:
 | `tungstenite` | yes     | WebSocket signaling transport via `tokio-tungstenite` |
 | `sfu`         | no      | `SeaMeetServer`, its builder and the signaling engine (implies `tungstenite`) |
 | `opus-ffi`    | no      | Native Opus encoder/decoder through FFI bindings (implies `room`) |
-| `vp8-ffi`     | no      | Native VP8 encoder/decoder through FFI bindings (implies `room`) |
 | `room`        | no      | Experimental in-process `Room` API and its media pipeline (`pipeline`, `rtp` modules) |
 
 ```toml
@@ -343,7 +342,7 @@ seameet = { version = "0.1", features = ["sfu"] }
 seameet = "0.1"
 
 # With native codecs
-seameet = { version = "0.1", features = ["sfu", "opus-ffi", "vp8-ffi"] }
+seameet = { version = "0.1", features = ["sfu", "opus-ffi"] }
 ```
 
 ## License
