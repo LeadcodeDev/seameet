@@ -575,6 +575,16 @@ impl SeaMeetServerBuilder {
             bwe_kbps: self.bwe_kbps,
         };
 
+        let listener = if self.listener {
+            Some(
+                WsListener::bind(&self.ws_addr)
+                    .await?
+                    .with_max_connections(self.max_connections),
+            )
+        } else {
+            None
+        };
+
         let sfu = SfuServer::new(sfu_config).await?;
         #[cfg(feature = "recording")]
         let taps = sfu.taps();
@@ -600,16 +610,6 @@ impl SeaMeetServerBuilder {
             e2ee_join_timeout: self.e2ee_join_timeout,
             auth_timeout: self.auth_timeout,
         });
-
-        let listener = if self.listener {
-            Some(
-                WsListener::bind(&self.ws_addr)
-                    .await?
-                    .with_max_connections(self.max_connections),
-            )
-        } else {
-            None
-        };
 
         #[cfg(feature = "system-apps")]
         let system_apps = SystemApps::new(
@@ -1233,5 +1233,26 @@ pub(crate) mod tests {
         .await
         .expect("room closed");
         server.shutdown_handle().shutdown();
+    }
+
+    #[tokio::test]
+    async fn test_failed_ws_bind_releases_udp_port() {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let ws_addr = taken.local_addr().unwrap();
+        let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let udp_addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let result = SeaMeetServer::builder()
+            .ws_addr(ws_addr.to_string())
+            .udp_bind_ip(udp_addr.ip())
+            .udp_port(udp_addr.port())
+            .allow_unauthenticated_joins()
+            .build()
+            .await;
+        assert!(result.is_err());
+
+        tokio::task::yield_now().await;
+        std::net::UdpSocket::bind(udp_addr).expect("udp port still bound");
     }
 }

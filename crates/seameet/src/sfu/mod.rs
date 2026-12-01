@@ -117,6 +117,7 @@ pub struct SfuServer {
     reader_abort: tokio::task::AbortHandle,
     media_tasks: std::sync::Mutex<tokio::task::JoinSet<()>>,
     taps: TapRegistry,
+    signaling: Arc<RwLock<SignalingState>>,
 }
 
 impl SfuServer {
@@ -155,6 +156,7 @@ impl SfuServer {
             reader_abort: reader.abort_handle(),
             media_tasks: std::sync::Mutex::new(tokio::task::JoinSet::new()),
             taps: TapRegistry::default(),
+            signaling: Arc::new(RwLock::new(SignalingState::new())),
         }))
     }
 
@@ -179,7 +181,7 @@ impl SfuServer {
     }
 
     pub fn signaling_state(&self) -> Arc<RwLock<SignalingState>> {
-        Arc::new(RwLock::new(SignalingState::new()))
+        Arc::clone(&self.signaling)
     }
 
     pub fn udp_local_addr(&self) -> SocketAddr {
@@ -210,6 +212,12 @@ impl SfuServer {
 
         let rooms = self.rooms.read().await;
         rooms.get(&room_id).map(|r| Arc::clone(&r.peers))
+    }
+}
+
+impl Drop for SfuServer {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -945,10 +953,11 @@ mod tests {
                 reader_abort: tokio::spawn(std::future::pending::<()>()).abort_handle(),
                 media_tasks: std::sync::Mutex::new(tokio::task::JoinSet::new()),
                 taps: TapRegistry::default(),
+                signaling: Arc::new(RwLock::new(SignalingState::new())),
             });
 
             Self {
-                state: Arc::new(RwLock::new(SignalingState::new())),
+                state: hooks.signaling_state(),
                 hooks,
             }
         }
@@ -1935,6 +1944,33 @@ mod tests {
             std::net::IpAddr::from([127, 0, 0, 1])
         );
         sfu.shutdown();
+    }
+
+    #[tokio::test]
+    async fn test_signaling_state_is_shared() {
+        let config = SfuConfig {
+            udp_port: 0,
+            udp_bind_ip: std::net::IpAddr::from([127, 0, 0, 1]),
+            ..Default::default()
+        };
+        let sfu = SfuServer::new(config).await.unwrap();
+        assert!(Arc::ptr_eq(&sfu.signaling_state(), &sfu.signaling_state()));
+        sfu.shutdown();
+    }
+
+    #[tokio::test]
+    async fn test_drop_releases_udp_port() {
+        let config = SfuConfig {
+            udp_port: 0,
+            udp_bind_ip: std::net::IpAddr::from([127, 0, 0, 1]),
+            ..Default::default()
+        };
+        let sfu = SfuServer::new(config).await.unwrap();
+        let addr = sfu.udp_local_addr();
+        drop(sfu);
+
+        tokio::task::yield_now().await;
+        std::net::UdpSocket::bind(addr).expect("udp port still bound");
     }
 
     #[test]
