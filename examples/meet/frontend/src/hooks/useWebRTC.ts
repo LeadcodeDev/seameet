@@ -2,11 +2,14 @@ import { useRef, useState, useEffect, useCallback } from 'react'
 import type { SignalingMessage } from '@/types'
 import type { UseSignalingReturn } from '@/hooks/useSignaling'
 import type { VideoSettings } from '@/hooks/useMediaDevices'
+import { parseIceServers } from '@/lib/iceServers'
 
 // Pre-allocate transceiver slots to avoid renegotiation when peers join.
 // str0m's accept_offer in RTP mode does not support renegotiation reliably,
 // so the initial SDP offer includes enough audio+video pairs for future peers.
 const MAX_PEER_SLOTS = 7
+
+const ICE_SERVERS = parseIceServers(import.meta.env.VITE_ICE_SERVERS)
 
 // How long to wait for an SDP answer before forcibly releasing the renegotiation
 // lock. Used for both the initial offer and subsequent renegotiations.
@@ -386,12 +389,7 @@ export function useWebRTC({
       sharedScreen?.getVideoTracks().some(t => t.readyState === 'live') ? sharedScreen : null
     updateRemotePeersState()
 
-    const pc = new RTCPeerConnection({
-      iceServers: [
-        { urls: 'stun:stun.l.google.com:19302' },
-        { urls: 'stun:stun1.l.google.com:19302' },
-      ],
-    })
+    const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS })
     pcRef.current = pc
 
     pc.onicecandidate = (evt) => {

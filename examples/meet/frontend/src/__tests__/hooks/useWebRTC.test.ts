@@ -96,6 +96,14 @@ describe('useWebRTC', () => {
     expect(signaling.sendOffer).toHaveBeenCalled()
   })
 
+  it('uses no third-party ICE server by default', async () => {
+    const { result } = renderWebRTC()
+    await join(result)
+
+    const pc = MockRTCPeerConnection.instances.at(-1)!
+    expect(pc.config?.iceServers ?? []).toEqual([])
+  })
+
   it('ready with peers creates entries in remotePeers', async () => {
     const { result } = renderWebRTC()
 
