@@ -18,10 +18,9 @@ use crate::server_event::ServerEvent;
 
 type AuthFn = Box<
     dyn Fn(
-            ParticipantId,
             String,
             Option<String>,
-        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>
+        ) -> Pin<Box<dyn Future<Output = Result<Option<ParticipantId>, String>> + Send>>
         + Send
         + Sync,
 >;
@@ -112,15 +111,20 @@ impl<H: SignalingHooks> SignalingHooks for ClosureHooks<H> {
         participant: ParticipantId,
         room_id: &str,
         token: Option<&str>,
-    ) -> Result<(), String> {
-        let result = if let Some(f) = &self.auth_fn {
-            let room_owned = room_id.to_owned();
-            let token_owned = token.map(|t| t.to_owned());
-            f(participant, room_owned, token_owned).await
-        } else {
-            self.inner
-                .on_authenticate(participant, room_id, token)
-                .await
+    ) -> Result<Option<ParticipantId>, String> {
+        let result = match &self.auth_fn {
+            Some(f) => f(room_id.to_owned(), token.map(str::to_owned)).await,
+            None => {
+                self.inner
+                    .on_authenticate(participant, room_id, token)
+                    .await
+            }
+        };
+        let result = match result {
+            Ok(Some(identity)) if identity != participant => {
+                Err("participant id does not match token".to_owned())
+            }
+            other => other,
         };
 
         if let Err(ref reason) = result {
@@ -368,14 +372,16 @@ impl SeaMeetServerBuilder {
 
     // ── Security (closures) ──────────────────────────────────────────
 
+    /// Authenticates each `join` from its room and token. Return
+    /// `Ok(Some(id))` when the token proves an identity (the join is refused
+    /// unless the client used that participant id), `Ok(None)` to accept an
+    /// anonymous join, or `Err(reason)` to refuse it with a 401.
     pub fn on_authenticate<F, Fut>(mut self, f: F) -> Self
     where
-        F: Fn(ParticipantId, String, Option<String>) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<(), String>> + Send + 'static,
+        F: Fn(String, Option<String>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Option<ParticipantId>, String>> + Send + 'static,
     {
-        self.auth_fn = Some(Box::new(move |pid, room, token| {
-            Box::pin(f(pid, room, token))
-        }));
+        self.auth_fn = Some(Box::new(move |room, token| Box::pin(f(room, token))));
         self
     }
 
@@ -699,6 +705,49 @@ mod tests {
         )
         .await
         .expect("run_until did not return");
+    }
+
+    async fn first_join_reply(server: &SeaMeetServer, claimed: u128) -> SdpMessage {
+        let handler = server.connection_handler();
+        let (conn, in_tx, mut out_rx) = mock_connection();
+        tokio::spawn(async move { handler.handle(conn).await });
+        let join = SdpMessage::Join {
+            participant: ParticipantId::new(uuid::Uuid::from_u128(claimed)),
+            room_id: "r".into(),
+            display_name: None,
+            token: Some("t".into()),
+        };
+        in_tx.send(serde_json::to_string(&join).unwrap()).unwrap();
+        loop {
+            let raw = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+                .await
+                .expect("timed out")
+                .expect("sink closed");
+            match serde_json::from_str(&raw) {
+                Ok(msg @ (SdpMessage::Ready { .. } | SdpMessage::Error { .. })) => return msg,
+                _ => continue,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_join_must_use_the_identity_the_token_proves() {
+        let server = SeaMeetServer::builder()
+            .without_listener()
+            .udp_port(0)
+            .on_authenticate(|_room, _token| async {
+                Ok(Some(ParticipantId::new(uuid::Uuid::from_u128(7))))
+            })
+            .build()
+            .await
+            .unwrap();
+
+        assert!(matches!(first_join_reply(&server, 7).await, SdpMessage::Ready { .. }));
+        assert!(matches!(
+            first_join_reply(&server, 8).await,
+            SdpMessage::Error { code: 401, .. }
+        ));
+        server.shutdown_handle().shutdown();
     }
 
     #[tokio::test]

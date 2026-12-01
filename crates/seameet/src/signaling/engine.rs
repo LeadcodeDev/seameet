@@ -455,21 +455,22 @@ pub trait SignalingHooks: Send + Sync + 'static {
         state: &Arc<RwLock<SignalingState>>,
     ) -> impl Future<Output = ()> + Send;
 
-    /// Called when a participant sends a `Join` message. Return `Ok(())` to
-    /// allow the join, or `Err(reason)` to reject it.
+    /// Called when a connection sends its `Join`. Returns what the `token`
+    /// proves: `Ok(Some(id))` for an identity, `Ok(None)` for an anonymous
+    /// join the policy accepts, or `Err(reason)` to reject it.
     ///
-    /// The `token` parameter comes from the optional `token` field in the
-    /// `Join` message. Consumers should implement this method to validate
-    /// JWTs, API keys, or any other authentication mechanism.
+    /// `claimed` is the participant id chosen by the client, for logging only:
+    /// when the hook returns an identity, the engine refuses a join whose
+    /// claimed id differs from it, so the client cannot pick its identity.
     ///
-    /// Default: allows all joins.
+    /// Default: anonymous joins are allowed.
     fn on_authenticate(
         &self,
-        _participant: ParticipantId,
+        _claimed: ParticipantId,
         _room_id: &str,
         _token: Option<&str>,
-    ) -> impl Future<Output = Result<(), String>> + Send {
-        async { Ok(()) }
+    ) -> impl Future<Output = Result<Option<ParticipantId>, String>> + Send {
+        async { Ok(None) }
     }
 
     /// Called before processing each incoming message. Return `true` to allow
@@ -1109,10 +1110,17 @@ pub async fn run_connection<H: SignalingHooks>(
                     .map(|name| sanitize_display_name(name, max_name));
 
                 // ── Authenticate ───────────────────────────────────────
-                if let Err(reason) = hooks
+                let auth = match hooks
                     .on_authenticate(*participant, room_id, token.as_deref())
                     .await
                 {
+                    Ok(Some(identity)) if identity != *participant => {
+                        Err("participant id does not match token".to_owned())
+                    }
+                    Ok(_) => Ok(()),
+                    Err(reason) => Err(reason),
+                };
+                if let Err(reason) = auth {
                     warn!(participant = %participant, room = room_id, "auth rejected: {reason}");
                     let err = SdpMessage::Error {
                         code: 401,

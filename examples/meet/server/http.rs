@@ -138,18 +138,16 @@ async fn create_participant(
 
 /// Authorizes a WebSocket `join` with the same provider as the HTTP route.
 ///
-/// When the provider derives an identity from the token, the participant id
-/// sent in `join` must be that identity.
+/// Returns the identity the token proves, if any; the server then refuses a
+/// `join` that claims another participant id.
 pub fn authorize_join(
     auth: &dyn AuthProvider,
-    pid: ParticipantId,
     room_id: &str,
     token: Option<&str>,
-) -> Result<(), String> {
+) -> Result<Option<ParticipantId>, String> {
     match auth.authorize(token.filter(|t| !t.is_empty()), room_id, None) {
-        AuthOutcome::Authenticated(expected) if expected == pid => Ok(()),
-        AuthOutcome::Authenticated(_) => Err("participant id does not match token".to_owned()),
-        AuthOutcome::Anonymous => Ok(()),
+        AuthOutcome::Authenticated(identity) => Ok(Some(identity)),
+        AuthOutcome::Anonymous => Ok(None),
         AuthOutcome::Rejected(reason) => Err(reason),
     }
 }
@@ -179,17 +177,16 @@ mod tests {
     }
 
     #[test]
-    fn join_with_token_identity_must_use_that_identity() {
+    fn join_with_token_returns_its_identity() {
         let auth = Fixed(AuthOutcome::Authenticated(pid(1)));
-        assert_eq!(authorize_join(&auth, pid(1), "r", Some("t")), Ok(()));
-        assert!(authorize_join(&auth, pid(2), "r", Some("t")).is_err());
+        assert_eq!(authorize_join(&auth, "r", Some("t")), Ok(Some(pid(1))));
     }
 
     #[test]
     fn join_rejected_by_provider_is_refused() {
         let auth = Fixed(AuthOutcome::Rejected("invalid token".to_owned()));
         assert_eq!(
-            authorize_join(&auth, pid(1), "r", Some("t")),
+            authorize_join(&auth, "r", Some("t")),
             Err("invalid token".to_owned())
         );
     }
@@ -197,6 +194,6 @@ mod tests {
     #[test]
     fn anonymous_join_is_accepted() {
         let auth = Fixed(AuthOutcome::Anonymous);
-        assert_eq!(authorize_join(&auth, pid(1), "r", None), Ok(()));
+        assert_eq!(authorize_join(&auth, "r", None), Ok(None));
     }
 }

@@ -90,10 +90,12 @@ async fn main() {
         // Limits
         .max_room_members(20)
         .max_chat_history(200)
-        // Authentication hook
-        .on_authenticate(|participant, room_id, token| async move {
-            match token {
-                Some(t) if t == "secret" => Ok(()),
+        // Authentication hook: return the identity the token proves
+        // (Ok(Some(id))), accept an anonymous join (Ok(None)), or refuse.
+        // A join whose participant id differs from Ok(Some(id)) is refused.
+        .on_authenticate(|_room_id, token| async move {
+            match token.as_deref() {
+                Some("secret") => Ok(None),
                 _ => Err("invalid token".into()),
             }
         })

@@ -156,8 +156,8 @@ async fn main() {
     // route. With JWKS, the participant id must be the one derived from the
     // token's `sub`.
     let ws_auth = Arc::clone(&auth);
-    builder = builder.on_authenticate(move |pid, room_id, token| {
-        let result = authorize_join(ws_auth.as_ref(), pid, &room_id, token.as_deref());
+    builder = builder.on_authenticate(move |room_id, token| {
+        let result = authorize_join(ws_auth.as_ref(), &room_id, token.as_deref());
         async move { result }
     });
 
