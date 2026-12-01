@@ -179,10 +179,10 @@ mod tests {
         let decoded = RtpPacket::from_bytes(&bytes).expect("decode");
 
         assert_eq!(decoded.version, 2);
-        assert_eq!(decoded.padding, false);
-        assert_eq!(decoded.extension, false);
+        assert!(!decoded.padding);
+        assert!(!decoded.extension);
         assert_eq!(decoded.cc, 0);
-        assert_eq!(decoded.marker, false);
+        assert!(!decoded.marker);
         assert_eq!(decoded.payload_type, PT_AUDIO);
         assert_eq!(decoded.sequence_number, 42);
         assert_eq!(decoded.timestamp, 160);

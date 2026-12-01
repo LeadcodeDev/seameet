@@ -860,111 +860,6 @@ pub async fn dispatch(
     }
 }
 
-// ── Tests ───────────────────────────────────────────────────────────────
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::domain::ParticipantId;
-    use tokio::sync::mpsc;
-
-    /// Fill a room to exactly `cap` members via `dispatch`, then verify that
-    /// a (cap+1)-th `Join` via `dispatch` is rejected with a 403 and does NOT
-    /// increase room membership. This exercises the atomic re-check added
-    /// under the write lock in the `Join` branch.
-    ///
-    /// Note: we keep all sinks alive for the duration of the test so that
-    /// `prune_stale` (which checks `sink.is_closed()`) does not evict the
-    /// existing members before the overflow join is attempted.
-    #[test]
-    fn p256_public_key_shape() {
-        let valid = format!("B{}=", "A".repeat(86));
-        assert!(is_p256_public_key(&valid));
-        assert!(!is_p256_public_key("k"));
-        assert!(!is_p256_public_key(&format!("A{}=", "A".repeat(86))));
-        assert!(!is_p256_public_key(&format!("B{}==", "A".repeat(85))));
-        assert!(!is_p256_public_key(&format!("B{}=", "!".repeat(86))));
-    }
-
-    #[test]
-    fn display_name_is_cut_on_a_character_boundary() {
-        let name = format!("{}é", "a".repeat(63));
-        assert_eq!(sanitize_display_name(&name, 64), name);
-        let long = "é".repeat(100);
-        assert_eq!(sanitize_display_name(&long, 64).chars().count(), 64);
-        assert_eq!(sanitize_display_name("a\u{0}b\nc", 64), "abc");
-    }
-
-    #[tokio::test]
-    async fn test_dispatch_rejects_overfull_join() {
-        let cap: usize = 2;
-        let state: Arc<RwLock<SignalingState>> = Arc::new(RwLock::new(SignalingState::new()));
-        let room_id = "capacity-test-room";
-
-        // Keep all sink halves alive so prune_stale does not evict members.
-        let mut _live_sinks: Vec<mpsc::Receiver<String>> = Vec::new();
-
-        // Fill the room to `cap` members.
-        for _ in 0..cap {
-            let pid = ParticipantId::random();
-            let (sink_tx, sink_rx) = WsSink::channel(OUTBOUND_QUEUE_CAP);
-            _live_sinks.push(sink_rx);
-            let join_msg = SdpMessage::Join {
-                participant: pid,
-                room_id: room_id.to_owned(),
-                display_name: None,
-                token: None,
-            };
-            let raw = serde_json::to_string(&join_msg).unwrap();
-            dispatch(&join_msg, &raw, pid, &sink_tx, &state, 1000, cap).await;
-        }
-
-        // Verify the room is at capacity.
-        {
-            let st = state.read().await;
-            assert_eq!(
-                st.room(room_id).map(|r| r.member_count()).unwrap_or(0),
-                cap,
-                "room should be at cap before the over-limit join"
-            );
-        }
-
-        // Attempt to join one more participant.
-        let overflow_pid = ParticipantId::random();
-        let (overflow_tx, mut overflow_rx) = WsSink::channel(OUTBOUND_QUEUE_CAP);
-        let overflow_join = SdpMessage::Join {
-            participant: overflow_pid,
-            room_id: room_id.to_owned(),
-            display_name: None,
-            token: None,
-        };
-        let overflow_raw = serde_json::to_string(&overflow_join).unwrap();
-        dispatch(&overflow_join, &overflow_raw, overflow_pid, &overflow_tx, &state, 1000, cap).await;
-
-        // The room count MUST NOT have increased.
-        {
-            let st = state.read().await;
-            assert_eq!(
-                st.room(room_id).map(|r| r.member_count()).unwrap_or(0),
-                cap,
-                "room member count must not increase beyond cap"
-            );
-        }
-
-        // The overflow participant must have received a 403 error.
-        let mut got_403 = false;
-        while let Ok(raw_json) = overflow_rx.try_recv() {
-            if let Ok(SdpMessage::Error { code, .. }) = serde_json::from_str::<SdpMessage>(&raw_json) {
-                if code == 403 {
-                    got_403 = true;
-                    break;
-                }
-            }
-        }
-        assert!(got_403, "overflow joiner must receive a 403 error");
-    }
-}
-
 // ── Connection lifecycle ────────────────────────────────────────────────
 
 /// Runs the full lifecycle of a single connection through the signaling engine.
@@ -1273,5 +1168,110 @@ pub async fn run_connection<H: SignalingHooks>(
 
         // Notify hooks about the disconnect.
         hooks.on_disconnect(pid, &affected, &state).await;
+    }
+}
+
+// ── Tests ───────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::ParticipantId;
+    use tokio::sync::mpsc;
+
+    /// Fill a room to exactly `cap` members via `dispatch`, then verify that
+    /// a (cap+1)-th `Join` via `dispatch` is rejected with a 403 and does NOT
+    /// increase room membership. This exercises the atomic re-check added
+    /// under the write lock in the `Join` branch.
+    ///
+    /// Note: we keep all sinks alive for the duration of the test so that
+    /// `prune_stale` (which checks `sink.is_closed()`) does not evict the
+    /// existing members before the overflow join is attempted.
+    #[test]
+    fn p256_public_key_shape() {
+        let valid = format!("B{}=", "A".repeat(86));
+        assert!(is_p256_public_key(&valid));
+        assert!(!is_p256_public_key("k"));
+        assert!(!is_p256_public_key(&format!("A{}=", "A".repeat(86))));
+        assert!(!is_p256_public_key(&format!("B{}==", "A".repeat(85))));
+        assert!(!is_p256_public_key(&format!("B{}=", "!".repeat(86))));
+    }
+
+    #[test]
+    fn display_name_is_cut_on_a_character_boundary() {
+        let name = format!("{}é", "a".repeat(63));
+        assert_eq!(sanitize_display_name(&name, 64), name);
+        let long = "é".repeat(100);
+        assert_eq!(sanitize_display_name(&long, 64).chars().count(), 64);
+        assert_eq!(sanitize_display_name("a\u{0}b\nc", 64), "abc");
+    }
+
+    #[tokio::test]
+    async fn test_dispatch_rejects_overfull_join() {
+        let cap: usize = 2;
+        let state: Arc<RwLock<SignalingState>> = Arc::new(RwLock::new(SignalingState::new()));
+        let room_id = "capacity-test-room";
+
+        // Keep all sink halves alive so prune_stale does not evict members.
+        let mut _live_sinks: Vec<mpsc::Receiver<String>> = Vec::new();
+
+        // Fill the room to `cap` members.
+        for _ in 0..cap {
+            let pid = ParticipantId::random();
+            let (sink_tx, sink_rx) = WsSink::channel(OUTBOUND_QUEUE_CAP);
+            _live_sinks.push(sink_rx);
+            let join_msg = SdpMessage::Join {
+                participant: pid,
+                room_id: room_id.to_owned(),
+                display_name: None,
+                token: None,
+            };
+            let raw = serde_json::to_string(&join_msg).unwrap();
+            dispatch(&join_msg, &raw, pid, &sink_tx, &state, 1000, cap).await;
+        }
+
+        // Verify the room is at capacity.
+        {
+            let st = state.read().await;
+            assert_eq!(
+                st.room(room_id).map(|r| r.member_count()).unwrap_or(0),
+                cap,
+                "room should be at cap before the over-limit join"
+            );
+        }
+
+        // Attempt to join one more participant.
+        let overflow_pid = ParticipantId::random();
+        let (overflow_tx, mut overflow_rx) = WsSink::channel(OUTBOUND_QUEUE_CAP);
+        let overflow_join = SdpMessage::Join {
+            participant: overflow_pid,
+            room_id: room_id.to_owned(),
+            display_name: None,
+            token: None,
+        };
+        let overflow_raw = serde_json::to_string(&overflow_join).unwrap();
+        dispatch(&overflow_join, &overflow_raw, overflow_pid, &overflow_tx, &state, 1000, cap).await;
+
+        // The room count MUST NOT have increased.
+        {
+            let st = state.read().await;
+            assert_eq!(
+                st.room(room_id).map(|r| r.member_count()).unwrap_or(0),
+                cap,
+                "room member count must not increase beyond cap"
+            );
+        }
+
+        // The overflow participant must have received a 403 error.
+        let mut got_403 = false;
+        while let Ok(raw_json) = overflow_rx.try_recv() {
+            if let Ok(SdpMessage::Error { code, .. }) = serde_json::from_str::<SdpMessage>(&raw_json) {
+                if code == 403 {
+                    got_403 = true;
+                    break;
+                }
+            }
+        }
+        assert!(got_403, "overflow joiner must receive a 403 error");
     }
 }

@@ -181,6 +181,7 @@ pub async fn udp_reader(socket: Arc<UdpSocket>, peers: Peers, routes: RouteTable
 
 // ── Media task (RTP mode) ───────────────────────────────────────────────
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_media(
     mut rtc: Rtc,
     socket: Arc<UdpSocket>,
@@ -818,6 +819,7 @@ pub fn handle_renegotiation(
     new_mids
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn drain_outputs(
     rtc: &mut Rtc,
     socket: &UdpSocket,
@@ -840,7 +842,7 @@ async fn drain_outputs(
     // This is the authoritative source — no heuristic needed.
     let screen_ssrc: Option<u32> = own_screen_mid.and_then(|mid| {
         let mut api = rtc.direct_api();
-        api.stream_rx_by_mid(mid, None).map(|rx| (*rx.ssrc()).into())
+        api.stream_rx_by_mid(mid, None).map(|rx| *rx.ssrc())
     });
 
     loop {
@@ -868,9 +870,9 @@ async fn drain_outputs(
 
                     // Determine screen share by comparing SSRC against the
                     // screen mid's known SSRC (resolved from str0m).
-                    let ssrc_raw: u32 = (*pkt.header.ssrc).into();
+                    let ssrc_raw: u32 = *pkt.header.ssrc;
                     let is_screen = !is_audio
-                        && screen_ssrc.map_or(false, |ss| ss == ssrc_raw);
+                        && (screen_ssrc == Some(ssrc_raw));
 
                     if *rtp_rx_count <= 5 || *rtp_rx_count % 500 == 0 {
                         info!(
@@ -912,7 +914,7 @@ async fn drain_outputs(
                             };
                             if try_reserve_media_slot(counter, cap) {
                                 let _ = peer.cmd_tx.send(PeerCmd::Media(ForwardedMedia {
-                                    seq_no: (*pkt.seq_no).into(),
+                                    seq_no: (*pkt.seq_no),
                                     time: pkt.header.timestamp,
                                     marker: pkt.header.marker,
                                     payload: payload.clone(),
@@ -1057,6 +1059,7 @@ fn announce_slots(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn get_or_create_slot<'a>(
     source_pid: ParticipantId,
     source_slots: &'a mut HashMap<ParticipantId, SourceSlot>,
@@ -1191,6 +1194,7 @@ fn map_seq(src: u64, next: &mut u64, offset: &mut Option<i64>) -> u64 {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_forwarded_rtp(
     rtc: &mut Rtc,
     media: &ForwardedMedia,
@@ -1227,7 +1231,6 @@ fn write_forwarded_rtp(
     let mut api = rtc.direct_api();
     let Some(stream_tx) = api.stream_tx_by_mid(mid, None) else {
         // Log all known mids and which ones have TX streams
-        drop(api);
         let mut has_tx = Vec::new();
         let mut no_tx = Vec::new();
         let mut api2 = rtc.direct_api();

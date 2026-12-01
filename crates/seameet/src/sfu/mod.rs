@@ -692,7 +692,7 @@ impl SignalingHooks for SfuServer {
                     if let Some(room) = rooms.get(room_id) {
                         let p = room.peers.read().await;
                         let remote_count = p.len();
-                        for (_id, peer) in p.iter() {
+                        for peer in p.values() {
                             let _ = peer.cmd_tx.send(PeerCmd::PeerCountChanged {
                                 remote_peer_count: remote_count,
                             });

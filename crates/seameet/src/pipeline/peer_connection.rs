@@ -374,15 +374,12 @@ impl PeerConnection {
             }
             Event::IceConnectionStateChange(state) => {
                 debug!(?state, "ICE state changed");
-                match state {
-                    IceConnectionState::Disconnected => {
-                        let _ = self.event_tx.send(PeerEvent::Disconnected);
-                    }
-                    _ => {}
+                if state == IceConnectionState::Disconnected {
+                    let _ = self.event_tx.send(PeerEvent::Disconnected);
                 }
             }
             Event::RtpPacket(pkt) => {
-                let seq_no: u64 = (*pkt.seq_no).into();
+                let seq_no: u64 = *pkt.seq_no;
                 let our_pkt = RtpPacket {
                     version: pkt.header.version,
                     padding: pkt.header.has_padding,
