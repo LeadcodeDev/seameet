@@ -34,6 +34,7 @@ pub(crate) const CHUNK_SAMPLES: u64 = 2_880_000;
 pub(crate) const CHUNK_MAX_AGE: Duration = Duration::from_secs(60);
 pub(crate) const UNDECRYPTABLE_AFTER: Duration = Duration::from_secs(10);
 pub(crate) const RESYNC_MS: i64 = 1_000;
+const RESYNC: u64 = RESYNC_MS.unsigned_abs();
 pub(crate) const SEGMENT_CAP: usize = 10;
 pub(crate) const SEGMENT_WINDOW: Duration = Duration::from_secs(60);
 
@@ -197,6 +198,8 @@ struct SegmentState {
     anchor_at: Instant,
     elapsed: u64,
     start_ms: u64,
+    floor_ms: u64,
+    last_ms: u64,
     chunk: u32,
     cursor: u64,
     open: Option<OpenChunk>,
@@ -333,6 +336,7 @@ impl TrackState {
         id: RecordingId,
         ssrc: u32,
         t: u64,
+        floor_ms: u64,
         at: Instant,
         closed: &mut Closed,
     ) {
@@ -347,6 +351,8 @@ impl TrackState {
             anchor_at: at,
             elapsed: 0,
             start_ms: t,
+            floor_ms,
+            last_ms: t,
             chunk: 0,
             cursor: 0,
             open: None,
@@ -358,23 +364,16 @@ impl TrackState {
         });
     }
 
-    fn reanchor(&mut self, packet: &TappedPacket, at: Instant) -> bool {
-        let Some(seg) = self.segment.as_mut() else {
-            return false;
-        };
+    fn reanchored(&self, packet: &TappedPacket, t: u64) -> Option<u64> {
+        let seg = self.segment.as_ref()?;
         let d = i64::from(packet.rtp_ts.wrapping_sub(seg.last_rtp) as i32);
-        let wall = signed_ms(seg.anchor_at, at).max(0).unsigned_abs() * SAMPLES_PER_MS;
-        let rtp = if seg.ssrc == packet.ssrc && d > 0 {
+        let gap = t.saturating_sub(seg.last_ms) + RESYNC;
+        let pos = if seg.ssrc == packet.ssrc && d > 0 && d.unsigned_abs() / SAMPLES_PER_MS <= gap {
             seg.elapsed + d.unsigned_abs()
         } else {
-            seg.cursor
+            t.saturating_sub(seg.start_ms) * SAMPLES_PER_MS
         };
-        seg.elapsed = rtp.min(wall).max(seg.cursor);
-        if let Some(anchor) = at.checked_sub(Duration::from_millis(seg.elapsed / SAMPLES_PER_MS)) {
-            seg.anchor_at = seg.anchor_at.max(anchor);
-        }
-        seg.ssrc = packet.ssrc;
-        true
+        Some(pos.max(seg.cursor))
     }
 
     fn write(
@@ -390,7 +389,7 @@ impl TrackState {
             return;
         };
         let at = packet.received_at;
-        let restart = match self.segment.as_mut() {
+        let advance = match self.segment.as_ref() {
             Some(seg) if seg.ssrc == packet.ssrc => {
                 let d = i64::from(packet.rtp_ts.wrapping_sub(seg.last_rtp) as i32);
                 let step = signed_ms(seg.last_at, at) - d / SAMPLES_PER_MS as i64;
@@ -401,34 +400,60 @@ impl TrackState {
                 }
                 let elapsed = seg.elapsed + d.unsigned_abs();
                 let drift = signed_ms(seg.anchor_at, at) - (elapsed / SAMPLES_PER_MS) as i64;
-                if d <= 0 || stepped || drift.abs() > RESYNC_MS {
-                    true
+                if d <= 0 || stepped || drift > RESYNC_MS {
+                    let delayed = d > 0 && step > RESYNC_MS;
+                    Err(if delayed {
+                        seg.last_ms
+                    } else {
+                        t.saturating_sub(RESYNC)
+                    })
                 } else {
-                    seg.elapsed = elapsed;
-                    false
+                    Ok(elapsed)
                 }
             }
-            _ => true,
+            _ => Err(t.saturating_sub(RESYNC)),
         };
-        if restart {
-            if self.limit.admit(self.pid, at) {
-                self.start_segment(id, packet.ssrc, t, at, closed);
-            } else if !self.reanchor(packet, at) {
-                self.discarded += 1;
-                return;
+        let (pos, reset) = match advance {
+            Ok(pos) => (pos, false),
+            Err(floor_ms) if self.limit.admit(self.pid, at) => {
+                self.start_segment(id, packet.ssrc, t, floor_ms, at, closed);
+                (0, true)
             }
-        }
+            Err(_) => match self.reanchored(packet, t) {
+                Some(pos) => (pos, true),
+                None => {
+                    self.discarded += 1;
+                    return;
+                }
+            },
+        };
         let Some(seg) = self.segment.as_mut() else {
             return;
         };
         seg.last_rtp = packet.rtp_ts;
         seg.last_at = at;
-        seg.start_ms = seg
+        seg.last_ms = t;
+        seg.ssrc = packet.ssrc;
+        let start_ms = seg
             .start_ms
-            .min(t.saturating_sub(seg.elapsed / SAMPLES_PER_MS));
-        let start_ms = seg.start_ms;
-        let frames = seg.elapsed.saturating_sub(seg.cursor) / FRAME_SAMPLES;
-        seg.cursor += frames * FRAME_SAMPLES + u64::from(samples);
+            .min(t.saturating_sub(pos / SAMPLES_PER_MS))
+            .max(seg.floor_ms);
+        let frames = pos.saturating_sub(seg.cursor) / FRAME_SAMPLES;
+        let end = seg.cursor + frames * FRAME_SAMPLES + u64::from(samples);
+        if start_ms + end / SAMPLES_PER_MS > t + RESYNC {
+            self.discarded += 1;
+            return;
+        }
+        if let Some(anchor) = at.checked_sub(Duration::from_millis(pos / SAMPLES_PER_MS)) {
+            seg.anchor_at = if reset {
+                anchor
+            } else {
+                seg.anchor_at.min(anchor)
+            };
+        }
+        seg.elapsed = pos;
+        seg.start_ms = start_ms;
+        seg.cursor = end;
         if let Some(segment) = self.segments.last_mut() {
             segment.start_ms = start_ms;
         }
@@ -1181,7 +1206,7 @@ mod tests {
         }
         let (m, _) = f.finish(2_000);
         let t = track(&m, a());
-        assert!(t.segments.len() > 1);
+        assert!(t.discarded_packets > 0);
         let end = t
             .segments
             .iter()
@@ -1249,40 +1274,153 @@ mod tests {
         assert_eq!(audio, (0..200u8).map(opus).collect::<Vec<_>>());
     }
 
+    fn arrivals(cycles: u32, lossy: u32) -> Vec<(u32, u64)> {
+        let mut out = Vec::new();
+        let mut last = 0;
+        let mut n = 0u32;
+        let mut arrive = |n: u32, release: u64, out: &mut Vec<(u32, u64)>| {
+            last = if out.is_empty() {
+                release
+            } else {
+                release.max(last + 1)
+            };
+            out.push((n, last));
+        };
+        for _ in 0..cycles {
+            let stall = u64::from(n + 50) * 20 + 1_500;
+            for k in 0..125 {
+                let release = if k < 50 { u64::from(n) * 20 } else { stall };
+                arrive(n, release, &mut out);
+                n += 1;
+            }
+        }
+        for i in 0..lossy {
+            if i % 10 != 9 {
+                arrive(n, u64::from(n) * 20, &mut out);
+            }
+            n += 1;
+        }
+        out
+    }
+
+    fn feed(f: &mut Fixture, from: ParticipantId, arrivals: &[(u32, u64)]) {
+        for &(n, at) in arrivals {
+            f.pkt(from, 1, n * 960, at, opus(n as u8));
+        }
+    }
+
+    fn timeline(m: &Manifest, out: &[IngestOutput], who: ParticipantId) -> Vec<(u64, Vec<u8>)> {
+        let all: HashMap<String, Vec<Vec<u8>>> = chunks(out).into_iter().collect();
+        let mut segments = track(m, who).segments.clone();
+        segments.sort_by_key(|s| (s.start_ms, s.index));
+        let mut cursor = 0;
+        let mut placed = Vec::new();
+        for segment in &segments {
+            cursor = u64::max(cursor, segment.start_ms / 20 * 20);
+            for chunk in &segment.chunks {
+                for packet in &all[chunk.key.as_str()] {
+                    if packet.as_slice() != SILENCE_FRAME {
+                        placed.push((cursor, packet.clone()));
+                    }
+                    cursor += 20;
+                }
+            }
+        }
+        placed
+    }
+
+    fn assert_placed(placed: &[(u64, Vec<u8>)], arrivals: &[(u32, u64)]) {
+        assert_eq!(placed.len(), arrivals.len());
+        for ((at, packet), &(n, _)) in placed.iter().zip(arrivals) {
+            assert_eq!(packet, &opus(n as u8), "packet {n}");
+            let expected = u64::from(n) * 20;
+            assert!(
+                at.abs_diff(expected) <= 60,
+                "packet {n} at {at} ms, sent at {expected} ms"
+            );
+        }
+    }
+
     #[test]
     fn bursty_link_keeps_all_audio_past_the_segment_cap() {
         let mut f = Fixture::new(false);
         f.roster(0, vec![member(a(), false, false)]);
-        let mut wall = 0;
-        let mut rtp = 0u32;
-        let mut sent = Vec::new();
-        for _ in 0..15 {
-            for _ in 0..50 {
-                f.pkt(a(), 1, rtp, wall, opus(sent.len() as u8));
-                sent.push(opus(sent.len() as u8));
-                rtp = rtp.wrapping_add(960);
-                wall += 20;
-            }
-            wall += 1_500;
-            for _ in 0..75 {
-                f.pkt(a(), 1, rtp, wall, opus(sent.len() as u8));
-                sent.push(opus(sent.len() as u8));
-                rtp = rtp.wrapping_add(960);
-                wall += 1;
-            }
-        }
+        let arrivals = arrivals(15, 0);
+        let wall = arrivals.last().expect("arrivals").1;
         assert!(wall < 60_000, "{wall}");
+        feed(&mut f, a(), &arrivals);
         let (m, out) = f.finish(wall + 100);
         let t = track(&m, a());
-        assert_eq!(t.segments.len(), SEGMENT_CAP);
-        assert_eq!(t.packets, sent.len() as u64);
+        assert!(t.segments.len() <= SEGMENT_CAP);
+        assert_eq!(t.packets, arrivals.len() as u64);
         assert_eq!(t.discarded_packets, 0);
-        let audio: Vec<Vec<u8>> = chunks(&out)
-            .into_iter()
-            .flat_map(|(_, packets)| packets)
-            .filter(|p| p.as_slice() != SILENCE_FRAME)
-            .collect();
-        assert_eq!(audio, sent);
+        assert_placed(&timeline(&m, &out, a()), &arrivals);
+    }
+
+    #[test]
+    fn loss_after_a_burst_stays_silence() {
+        let mut f = Fixture::new(false);
+        f.roster(0, vec![member(a(), false, false)]);
+        let arrivals = arrivals(12, 500);
+        feed(&mut f, a(), &arrivals);
+        let wall = arrivals.last().expect("arrivals").1;
+        let (m, out) = f.finish(wall + 100);
+        let t = track(&m, a());
+        assert_eq!(t.packets, arrivals.len() as u64);
+        assert_eq!(t.discarded_packets, 0);
+        assert_placed(&timeline(&m, &out, a()), &arrivals);
+    }
+
+    fn track_end(t: &Track) -> u64 {
+        t.segments
+            .iter()
+            .map(|s| s.start_ms + s.chunks.iter().map(|c| c.samples).sum::<u64>() / 48)
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn faster_than_real_time_sender_never_runs_ahead_of_wall_time() {
+        let mut f = Fixture::new(false);
+        f.roster(
+            0,
+            vec![member(a(), false, false), member(b(), false, false)],
+        );
+        for i in 0..3000u32 {
+            f.pkt(a(), 1, i * 960, u64::from(i / 10), opus(i as u8));
+        }
+        for i in 0..100u32 {
+            f.pkt(b(), 2, i * 960, 300 + u64::from(i) * 20, opus(i as u8));
+        }
+        let (m, _) = f.finish(2_300);
+        let flooded = track(&m, a());
+        assert!(track_end(flooded) <= 300 + 1_000, "{}", track_end(flooded));
+        assert!(flooded.discarded_packets > 0);
+        let honest = track(&m, b());
+        assert_eq!(honest.packets, 100);
+        assert_eq!(honest.segments.len(), 1);
+        assert_eq!(honest.segments[0].start_ms, 300);
+        assert_eq!(track_end(honest), 2_300);
+        assert_eq!(m.duration_ms, 2_300);
+    }
+
+    #[test]
+    fn long_packets_on_a_short_rtp_clock_stay_behind_wall_time() {
+        let mut f = Fixture::new(false);
+        f.roster(0, vec![member(a(), false, false)]);
+        for i in 0..200u32 {
+            f.pkt(
+                a(),
+                1,
+                i * 960,
+                u64::from(i) * 20,
+                vec![0x1B, 0x02, i as u8],
+            );
+        }
+        let (m, _) = f.finish(4_000);
+        let t = track(&m, a());
+        assert!(track_end(t) <= 3_980 + 1_000, "{}", track_end(t));
+        assert!(t.discarded_packets > 0);
     }
 
     #[test]
