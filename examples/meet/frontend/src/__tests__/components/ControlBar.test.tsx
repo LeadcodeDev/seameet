@@ -26,14 +26,17 @@ vi.mock('@/components/SafetyNumberPanel', () => ({
 }))
 
 // Mock Radix Tooltip to avoid TooltipProvider requirement
-vi.mock('@/components/ui/tooltip', () => ({
-  Tooltip: ({ children }: { children: React.ReactNode }) => <>{children}</>,
-  TooltipTrigger: React.forwardRef(({ children, asChild, ...props }: { children: React.ReactNode; asChild?: boolean; [key: string]: unknown }, _ref: React.Ref<HTMLElement>) => {
-    if (asChild && React.isValidElement(children)) return children
-    return <span {...props}>{children}</span>
-  }),
-  TooltipContent: ({ children }: { children: React.ReactNode }) => <span>{children}</span>,
-}))
+vi.mock('@/components/ui/tooltip', async () => {
+  const { forwardRef, isValidElement } = await vi.importActual<typeof import('react')>('react')
+  return {
+    Tooltip: ({ children }: { children: React.ReactNode }) => <>{children}</>,
+    TooltipTrigger: forwardRef(({ children, asChild, ...props }: { children: React.ReactNode; asChild?: boolean; [key: string]: unknown }, _ref: React.Ref<HTMLElement>) => {
+      if (asChild && isValidElement(children)) return children
+      return <span {...props}>{children}</span>
+    }),
+    TooltipContent: ({ children }: { children: React.ReactNode }) => <span>{children}</span>,
+  }
+})
 
 function setCallValues(overrides: Record<string, unknown> = {}) {
   callValues = {

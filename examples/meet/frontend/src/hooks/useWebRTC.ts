@@ -236,7 +236,7 @@ export function useWebRTC({
   }, [removeRemotePeer, bindPeerToMids, updateRemotePeersState])
 
   const reconcile = useCallback((participants: Array<{
-    id: string; display_name?: string; audio_muted: boolean; video_muted: boolean; e2ee?: boolean
+    id: string; display_name?: string; audio_muted: boolean; video_muted: boolean; screen_sharing: boolean; e2ee?: boolean
   }>) => {
     lastParticipantsRef.current = participants
     const myId = participantIdRef.current
