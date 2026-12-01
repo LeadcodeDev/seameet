@@ -946,13 +946,35 @@ pub async fn dispatch(
                 let _ = peer_tx.send(raw.to_owned());
             }
         }
-        // Chat: store in history then broadcast to ALL members (including sender)
-        SdpMessage::ChatMessage { room_id, .. } => {
+        SdpMessage::ChatMessage {
+            room_id,
+            content,
+            timestamp,
+            encrypted,
+            key_id,
+            ..
+        } => {
             let mut st = state.write().await;
-            if let Some(room) = st.room_mut(room_id) {
-                room.push_chat(raw, max_chat_history);
-                room.broadcast_all(raw);
-            }
+            let Some(room) = st.room_mut(room_id) else {
+                return;
+            };
+            let Some(sender) = room.get(&pid) else {
+                return;
+            };
+            let rebuilt = SdpMessage::ChatMessage {
+                from: pid,
+                room_id: room_id.clone(),
+                display_name: sender.display_name.clone(),
+                content: content.clone(),
+                timestamp: *timestamp,
+                encrypted: *encrypted,
+                key_id: *key_id,
+            };
+            let Ok(json) = serde_json::to_string(&rebuilt) else {
+                return;
+            };
+            room.broadcast_all(&json);
+            room.push_chat(&json, max_chat_history);
         }
         // ActiveSpeaker: server-only, ignore if received from client.
         SdpMessage::ActiveSpeaker { .. } => {}

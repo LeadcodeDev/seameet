@@ -1591,6 +1591,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_chat_message_is_rebuilt_from_the_connection() {
+        let ctx = TestCtx::new().await;
+        let (mut a, _ha) = ctx.connect_peer();
+        let (mut b, _hb) = ctx.connect_peer();
+        for (peer, id, name) in [(&mut a, pid(1), "Alice"), (&mut b, pid(2), "Bob")] {
+            peer.send(&SdpMessage::Join {
+                participant: id,
+                room_id: "r".into(),
+                display_name: Some(name.into()),
+                token: None,
+            });
+            peer.recv().await;
+        }
+        b.drain().await;
+
+        let raw = serde_json::json!({
+            "type": "chat_message",
+            "from": pid(1),
+            "room_id": "r",
+            "display_name": "Bob",
+            "content": "hi",
+            "timestamp": 7,
+            "padding": "x".repeat(32 * 1024),
+        });
+        a.tx.send(raw.to_string()).unwrap();
+
+        let received = b.recv_skip_status().await;
+        let SdpMessage::ChatMessage {
+            from,
+            display_name,
+            content,
+            timestamp,
+            ..
+        } = received
+        else {
+            panic!("expected chat_message, got {received:?}");
+        };
+        assert_eq!(from, pid(1));
+        assert_eq!(display_name.as_deref(), Some("Alice"));
+        assert_eq!(content, "hi");
+        assert_eq!(timestamp, 7);
+
+        let st = ctx.state.read().await;
+        let history = st.room("r").unwrap().chat_history();
+        assert_eq!(history.len(), 1);
+        let stored: serde_json::Value = serde_json::from_str(&history[0]).unwrap();
+        assert!(stored.get("padding").is_none());
+        assert_eq!(stored["display_name"], "Alice");
+        assert!(history[0].len() < 1024);
+    }
+
+    #[tokio::test]
     async fn test_messages_for_another_room_are_dropped() {
         let ctx = TestCtx::new().await;
         let (mut a, _ha) = ctx.connect_peer();
