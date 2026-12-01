@@ -2,6 +2,8 @@
 
 mod fs;
 #[allow(dead_code)]
+mod ingest;
+#[allow(dead_code)]
 mod key;
 #[allow(dead_code)]
 mod sink;

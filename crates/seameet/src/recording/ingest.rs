@@ -1,0 +1,1058 @@
+use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use bytes::Bytes;
+use tokio::time::Instant;
+use tracing::warn;
+use uuid::Uuid;
+
+use super::key::{chunk_key, ObjectKey};
+use super::manifest::{
+    rfc3339_millis, Chunk, Event, EventKind, Manifest, ManifestStatus, Presence, RecorderInfo,
+    Segment, Track, TrackStatus,
+};
+use super::opus::{
+    packet_samples, stream_serial, OggOpusWriter, FRAME_SAMPLES, SAMPLES_PER_MS, SILENCE_FRAME,
+};
+use crate::apps::{FrameDecryptor, FrameError};
+use crate::domain::{ParticipantId, RecordingId, Role};
+use crate::sfu::tap::{RosterSnapshot, TappedPacket};
+
+pub(crate) trait Decrypt: Send + 'static {
+    fn decrypt(&mut self, from: ParticipantId, frame: &[u8]) -> Result<Vec<u8>, FrameError>;
+}
+
+impl Decrypt for FrameDecryptor {
+    fn decrypt(&mut self, from: ParticipantId, frame: &[u8]) -> Result<Vec<u8>, FrameError> {
+        FrameDecryptor::decrypt(self, from, frame)
+    }
+}
+
+pub(crate) const CHUNK_SAMPLES: u64 = 2_880_000;
+pub(crate) const CHUNK_MAX_AGE: Duration = Duration::from_secs(60);
+pub(crate) const UNDECRYPTABLE_AFTER: Duration = Duration::from_secs(10);
+pub(crate) const RESYNC_MS: i64 = 1_000;
+
+const TOKEN_COST: u64 = 1_000;
+const TOKEN_CAP: u64 = 5_000;
+const WARN_EVERY: Duration = Duration::from_secs(10);
+
+pub(crate) struct RecordingMeta {
+    pub id: RecordingId,
+    pub room_id: String,
+    pub started: Instant,
+    pub started_utc: SystemTime,
+    pub recorder: RecorderInfo,
+    pub e2ee_required: bool,
+    pub dropped: Arc<AtomicU64>,
+}
+
+pub(crate) enum IngestOutput {
+    Chunk {
+        key: ObjectKey,
+        bytes: Bytes,
+        manifest: Bytes,
+    },
+    Undecryptable {
+        participant: ParticipantId,
+        display_name: Option<String>,
+    },
+}
+
+type Closed = Vec<(ObjectKey, Bytes)>;
+
+fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn signed_ms(from: Instant, to: Instant) -> i64 {
+    let ms = |d: Duration| i64::try_from(d.as_millis()).unwrap_or(i64::MAX);
+    if to >= from {
+        ms(to - from)
+    } else {
+        -ms(from - to)
+    }
+}
+
+struct DecryptGuard {
+    tokens: u64,
+    refilled_at: Option<Instant>,
+    failures: u64,
+    suppressed: u64,
+    warned_at: Option<Instant>,
+}
+
+impl DecryptGuard {
+    fn new() -> Self {
+        Self {
+            tokens: TOKEN_CAP,
+            refilled_at: None,
+            failures: 0,
+            suppressed: 0,
+            warned_at: None,
+        }
+    }
+
+    fn refill(&mut self, at: Instant) {
+        let next = match self.refilled_at {
+            Some(last) if at > last => {
+                let gained = millis(at - last);
+                self.tokens = self.tokens.saturating_add(gained).min(TOKEN_CAP);
+                if self.tokens == TOKEN_CAP {
+                    at
+                } else {
+                    last + Duration::from_millis(gained)
+                }
+            }
+            Some(last) => last,
+            None => at,
+        };
+        self.refilled_at = Some(next);
+    }
+
+    fn blocked(&mut self, at: Instant) -> bool {
+        self.refill(at);
+        self.tokens < TOKEN_COST
+    }
+
+    fn fail(&mut self, participant: ParticipantId, at: Instant) {
+        self.refill(at);
+        self.tokens = self.tokens.saturating_sub(TOKEN_COST);
+        self.failures += 1;
+        let due = self
+            .warned_at
+            .is_none_or(|last| at.saturating_duration_since(last) >= WARN_EVERY);
+        if due {
+            warn!(
+                %participant,
+                failures = self.failures,
+                suppressed = self.suppressed,
+                "frames failed authentication"
+            );
+            self.warned_at = Some(at);
+            self.suppressed = 0;
+        } else {
+            self.suppressed += 1;
+        }
+    }
+}
+
+struct OpenChunk {
+    writer: OggOpusWriter,
+    opened_at: Instant,
+}
+
+struct SegmentState {
+    ssrc: u32,
+    index: u32,
+    last_rtp: u32,
+    last_at: Instant,
+    elapsed: u64,
+    start_ms: u64,
+    chunk: u32,
+    cursor: u64,
+    open: Option<OpenChunk>,
+}
+
+struct TrackState {
+    pid: ParticipantId,
+    display_name: Option<String>,
+    role: Role,
+    e2ee: bool,
+    present: bool,
+    audio_muted: bool,
+    presence: Vec<Presence>,
+    first_e2ee_at: Option<Instant>,
+    first_decrypted_ms: Option<u64>,
+    warned: bool,
+    guard: DecryptGuard,
+    packets: u64,
+    discarded: u64,
+    segments: Vec<Segment>,
+    segment: Option<SegmentState>,
+    next_index: u32,
+}
+
+impl TrackState {
+    fn new(pid: ParticipantId) -> Self {
+        Self {
+            pid,
+            display_name: None,
+            role: Role::Member,
+            e2ee: false,
+            present: false,
+            audio_muted: false,
+            presence: Vec::new(),
+            first_e2ee_at: None,
+            first_decrypted_ms: None,
+            warned: false,
+            guard: DecryptGuard::new(),
+            packets: 0,
+            discarded: 0,
+            segments: Vec::new(),
+            segment: None,
+            next_index: 0,
+        }
+    }
+
+    fn undecryptable(&self) -> bool {
+        self.first_e2ee_at.is_some() && self.first_decrypted_ms.is_none()
+    }
+
+    fn check_undecryptable(&mut self, at: Instant) -> Option<IngestOutput> {
+        let first = self.first_e2ee_at?;
+        if self.warned
+            || self.first_decrypted_ms.is_some()
+            || at.saturating_duration_since(first) < UNDECRYPTABLE_AFTER
+        {
+            return None;
+        }
+        self.warned = true;
+        Some(IngestOutput::Undecryptable {
+            participant: self.pid,
+            display_name: self.display_name.clone(),
+        })
+    }
+
+    fn close_presence(&mut self, t: u64) {
+        self.present = false;
+        if let Some(last) = self.presence.last_mut() {
+            if last.to_ms.is_none() {
+                last.to_ms = Some(t);
+            }
+        }
+    }
+
+    fn chunk_opened_at(&self) -> Option<Instant> {
+        Some(self.segment.as_ref()?.open.as_ref()?.opened_at)
+    }
+
+    fn close_chunk(&mut self, id: RecordingId, closed: &mut Closed) {
+        let Some(seg) = self.segment.as_mut() else {
+            return;
+        };
+        let Some(open) = seg.open.take() else {
+            return;
+        };
+        let samples = open.writer.granule();
+        let key = chunk_key(id, self.pid, seg.index, seg.chunk);
+        seg.chunk += 1;
+        match open.writer.finish() {
+            Ok(bytes) => {
+                if let Some(segment) = self.segments.last_mut() {
+                    segment.chunks.push(Chunk {
+                        key: key.clone(),
+                        samples,
+                    });
+                }
+                closed.push((key, Bytes::from(bytes)));
+            }
+            Err(error) => warn!(%key, %error, "recording chunk could not be finished"),
+        }
+    }
+
+    fn push(
+        &mut self,
+        id: RecordingId,
+        packet: &[u8],
+        samples: u32,
+        at: Instant,
+        closed: &mut Closed,
+    ) {
+        let serial = stream_serial(self.pid);
+        let Some(seg) = self.segment.as_mut() else {
+            return;
+        };
+        let open = seg.open.get_or_insert_with(|| OpenChunk {
+            writer: OggOpusWriter::new(serial),
+            opened_at: at,
+        });
+        if let Err(error) = open.writer.push(packet, samples) {
+            warn!(%error, "recording packet could not be written");
+            return;
+        }
+        if open.writer.granule() >= CHUNK_SAMPLES {
+            self.close_chunk(id, closed);
+        }
+    }
+
+    fn start_segment(
+        &mut self,
+        id: RecordingId,
+        ssrc: u32,
+        t: u64,
+        at: Instant,
+        closed: &mut Closed,
+    ) {
+        self.close_chunk(id, closed);
+        let index = self.next_index;
+        self.next_index += 1;
+        self.segment = Some(SegmentState {
+            ssrc,
+            index,
+            last_rtp: 0,
+            last_at: at,
+            elapsed: 0,
+            start_ms: t,
+            chunk: 0,
+            cursor: 0,
+            open: None,
+        });
+        self.segments.push(Segment {
+            index,
+            start_ms: t,
+            chunks: Vec::new(),
+        });
+    }
+
+    fn write(
+        &mut self,
+        id: RecordingId,
+        packet: &TappedPacket,
+        opus: &[u8],
+        t: u64,
+        closed: &mut Closed,
+    ) {
+        let Some(samples) = packet_samples(opus) else {
+            self.discarded += 1;
+            return;
+        };
+        let at = packet.received_at;
+        let restart = match self.segment.as_mut() {
+            Some(seg) if seg.ssrc == packet.ssrc => {
+                let d = packet.rtp_ts.wrapping_sub(seg.last_rtp) as i32;
+                if d <= 0 {
+                    self.discarded += 1;
+                    return;
+                }
+                let wall = signed_ms(seg.last_at, at);
+                let rtp = i64::from(d) / SAMPLES_PER_MS as i64;
+                if (wall - rtp).abs() > RESYNC_MS {
+                    true
+                } else {
+                    seg.elapsed += u64::from(d.unsigned_abs());
+                    false
+                }
+            }
+            _ => true,
+        };
+        if restart {
+            self.start_segment(id, packet.ssrc, t, at, closed);
+        }
+        let Some(seg) = self.segment.as_mut() else {
+            return;
+        };
+        seg.last_rtp = packet.rtp_ts;
+        seg.last_at = at;
+        seg.start_ms = seg
+            .start_ms
+            .min(t.saturating_sub(seg.elapsed / SAMPLES_PER_MS));
+        let start_ms = seg.start_ms;
+        let frames = seg.elapsed.saturating_sub(seg.cursor) / FRAME_SAMPLES;
+        seg.cursor += frames * FRAME_SAMPLES + u64::from(samples);
+        if let Some(segment) = self.segments.last_mut() {
+            segment.start_ms = start_ms;
+        }
+        for _ in 0..frames {
+            self.push(id, &SILENCE_FRAME, FRAME_SAMPLES as u32, at, closed);
+        }
+        self.push(id, opus, samples, at, closed);
+        self.packets += 1;
+        self.first_decrypted_ms.get_or_insert(t);
+    }
+
+    fn to_track(&self, e2ee_required: bool) -> Track {
+        Track {
+            participant_id: self.pid,
+            display_name: self.display_name.clone(),
+            role: self.role,
+            status: if self.undecryptable() {
+                TrackStatus::Undecryptable
+            } else {
+                TrackStatus::Ok
+            },
+            e2ee: e2ee_required || self.e2ee || self.first_e2ee_at.is_some(),
+            file: None,
+            duration_ms: 0,
+            first_decrypted_ms: self.first_decrypted_ms,
+            presence: self.presence.clone(),
+            packets: self.packets,
+            discarded_packets: self.discarded,
+            lost_ms: 0,
+            segments: self.segments.clone(),
+        }
+    }
+}
+
+pub(crate) struct Ingest<D: Decrypt> {
+    decryptor: D,
+    meta: RecordingMeta,
+    tracks: BTreeMap<Uuid, TrackState>,
+    events: Vec<Event>,
+    last_ms: u64,
+}
+
+impl<D: Decrypt> Ingest<D> {
+    pub(crate) fn new(decryptor: D, meta: RecordingMeta) -> Self {
+        Self {
+            decryptor,
+            meta,
+            tracks: BTreeMap::new(),
+            events: Vec::new(),
+            last_ms: 0,
+        }
+    }
+
+    pub(crate) fn manifest_json(&self) -> Bytes {
+        serde_json::to_vec(&self.snapshot())
+            .map(Bytes::from)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn on_packet(&mut self, packet: TappedPacket, out: &mut Vec<IngestOutput>) {
+        let at = packet.received_at;
+        let t = self.offset(at);
+        let track = self
+            .tracks
+            .entry(*packet.from.as_uuid())
+            .or_insert_with(|| TrackState::new(packet.from));
+        let decrypted;
+        let opus: &[u8] = if self.meta.e2ee_required || track.e2ee {
+            track.first_e2ee_at.get_or_insert(at);
+            if track.guard.blocked(at) {
+                track.discarded += 1;
+                return;
+            }
+            match self.decryptor.decrypt(packet.from, &packet.payload) {
+                Ok(plain) => {
+                    decrypted = plain;
+                    &decrypted
+                }
+                Err(error) => {
+                    if error == FrameError::Authentication {
+                        track.guard.fail(packet.from, at);
+                    }
+                    track.discarded += 1;
+                    out.extend(track.check_undecryptable(at));
+                    return;
+                }
+            }
+        } else {
+            &packet.payload
+        };
+        let mut closed = Vec::new();
+        track.write(self.meta.id, &packet, opus, t, &mut closed);
+        self.emit(closed, out);
+    }
+
+    pub(crate) fn on_roster(&mut self, roster: RosterSnapshot, out: &mut Vec<IngestOutput>) {
+        let t = self.offset(roster.at);
+        let mut seen = HashSet::with_capacity(roster.participants.len());
+        for status in roster.participants {
+            seen.insert(status.id);
+            let track = self
+                .tracks
+                .entry(*status.id.as_uuid())
+                .or_insert_with(|| TrackState::new(status.id));
+            track.display_name = status.display_name;
+            track.role = status.role;
+            track.e2ee = status.e2ee;
+            if !track.present {
+                track.present = true;
+                track.presence.push(Presence {
+                    from_ms: t,
+                    to_ms: None,
+                });
+                self.events.push(event(t, EventKind::Join, status.id));
+                if status.audio_muted {
+                    self.events.push(event(t, EventKind::Mute, status.id));
+                }
+            } else if track.audio_muted != status.audio_muted {
+                let kind = if status.audio_muted {
+                    EventKind::Mute
+                } else {
+                    EventKind::Unmute
+                };
+                self.events.push(event(t, kind, status.id));
+            }
+            track.audio_muted = status.audio_muted;
+        }
+        let mut closed = Vec::new();
+        for track in self.tracks.values_mut() {
+            if track.present && !seen.contains(&track.pid) {
+                track.close_presence(t);
+                self.events.push(event(t, EventKind::Leave, track.pid));
+            }
+            if track
+                .chunk_opened_at()
+                .is_some_and(|opened| roster.at.saturating_duration_since(opened) > CHUNK_MAX_AGE)
+            {
+                track.close_chunk(self.meta.id, &mut closed);
+            }
+            out.extend(track.check_undecryptable(roster.at));
+        }
+        self.emit(closed, out);
+    }
+
+    pub(crate) fn finish(mut self, at: Instant, out: &mut Vec<IngestOutput>) -> Manifest {
+        let t = self.offset(at);
+        let mut closed = Vec::new();
+        for track in self.tracks.values_mut() {
+            track.close_chunk(self.meta.id, &mut closed);
+            track.close_presence(t);
+        }
+        self.last_ms = t;
+        self.emit(closed, out);
+        let mut manifest = self.snapshot();
+        manifest.ended_at = Some(rfc3339_millis(
+            self.meta.started_utc + Duration::from_millis(t),
+        ));
+        manifest.duration_ms = t;
+        manifest
+    }
+
+    fn offset(&mut self, at: Instant) -> u64 {
+        let t = millis(at.saturating_duration_since(self.meta.started));
+        self.last_ms = self.last_ms.max(t);
+        t
+    }
+
+    fn emit(&self, closed: Closed, out: &mut Vec<IngestOutput>) {
+        if closed.is_empty() {
+            return;
+        }
+        let manifest = self.manifest_json();
+        out.extend(closed.into_iter().map(|(key, bytes)| IngestOutput::Chunk {
+            key,
+            bytes,
+            manifest: manifest.clone(),
+        }));
+    }
+
+    fn snapshot(&self) -> Manifest {
+        Manifest {
+            version: 1,
+            recording_id: self.meta.id,
+            room_id: self.meta.room_id.clone(),
+            status: ManifestStatus::Recording,
+            started_at: rfc3339_millis(self.meta.started_utc),
+            ended_at: None,
+            duration_ms: self.last_ms,
+            stop_reason: None,
+            interrupted: false,
+            recorder: self.meta.recorder.clone(),
+            failure: None,
+            dropped_packets: self.meta.dropped.load(Ordering::Relaxed),
+            tracks: self
+                .tracks
+                .values()
+                .map(|track| track.to_track(self.meta.e2ee_required))
+                .collect(),
+            events: self.events.clone(),
+        }
+    }
+}
+
+fn event(t_ms: u64, kind: EventKind, participant_id: ParticipantId) -> Event {
+    Event {
+        t_ms,
+        kind,
+        participant_id,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::Role;
+    use crate::recording::manifest::{
+        Chunk, EventKind, ManifestStatus, Presence, Track, TrackStatus,
+    };
+    use crate::recording::opus::{read_audio_packets, SILENCE_FRAME};
+    use crate::signaling::message::ParticipantStatus;
+    use std::collections::{HashMap, HashSet};
+    use std::sync::atomic::Ordering;
+    use uuid::Uuid;
+
+    #[derive(Default)]
+    struct FakeDecryptor {
+        keys: HashSet<ParticipantId>,
+        calls: HashMap<ParticipantId, usize>,
+    }
+
+    impl Decrypt for FakeDecryptor {
+        fn decrypt(&mut self, from: ParticipantId, frame: &[u8]) -> Result<Vec<u8>, FrameError> {
+            *self.calls.entry(from).or_default() += 1;
+            if !self.keys.contains(&from) {
+                Err(FrameError::NoKey)
+            } else if frame.first() == Some(&0xBA) {
+                Err(FrameError::Authentication)
+            } else {
+                Ok(frame[1..].to_vec())
+            }
+        }
+    }
+
+    fn pid(n: u128) -> ParticipantId {
+        ParticipantId::new(Uuid::from_u128(n))
+    }
+
+    fn a() -> ParticipantId {
+        pid(0x0a)
+    }
+
+    fn b() -> ParticipantId {
+        pid(0x0b)
+    }
+
+    fn opus(n: u8) -> Vec<u8> {
+        vec![0x78, n]
+    }
+
+    fn sealed(n: u8) -> Vec<u8> {
+        vec![0x00, 0x78, n]
+    }
+
+    fn member(id: ParticipantId, e2ee: bool, audio_muted: bool) -> ParticipantStatus {
+        ParticipantStatus {
+            id,
+            display_name: None,
+            audio_muted,
+            video_muted: false,
+            screen_sharing: false,
+            e2ee,
+            role: Role::Member,
+        }
+    }
+
+    struct Fixture {
+        ingest: Ingest<FakeDecryptor>,
+        base: Instant,
+        out: Vec<IngestOutput>,
+    }
+
+    impl Fixture {
+        fn new(e2ee_required: bool) -> Self {
+            let base = Instant::now();
+            let meta = RecordingMeta {
+                id: RecordingId::random(),
+                room_id: "room".into(),
+                started: base,
+                started_utc: SystemTime::UNIX_EPOCH,
+                recorder: RecorderInfo {
+                    app_id: pid(0xaa),
+                    fingerprint: "12345".into(),
+                },
+                e2ee_required,
+                dropped: Arc::new(AtomicU64::new(0)),
+            };
+            Self {
+                ingest: Ingest::new(FakeDecryptor::default(), meta),
+                base,
+                out: Vec::new(),
+            }
+        }
+
+        fn at(&self, ms: u64) -> Instant {
+            self.base + Duration::from_millis(ms)
+        }
+
+        fn pkt(
+            &mut self,
+            from: ParticipantId,
+            ssrc: u32,
+            rtp_ts: u32,
+            at_ms: u64,
+            payload: Vec<u8>,
+        ) {
+            let packet = TappedPacket {
+                from,
+                ssrc,
+                rtp_ts,
+                received_at: self.at(at_ms),
+                payload: Bytes::from(payload),
+            };
+            self.ingest.on_packet(packet, &mut self.out);
+        }
+
+        fn roster(&mut self, at_ms: u64, participants: Vec<ParticipantStatus>) {
+            let roster = RosterSnapshot {
+                at: self.at(at_ms),
+                participants,
+            };
+            self.ingest.on_roster(roster, &mut self.out);
+        }
+
+        fn add_key(&mut self, id: ParticipantId) {
+            self.ingest.decryptor.keys.insert(id);
+        }
+
+        fn calls(&self, id: ParticipantId) -> usize {
+            self.ingest.decryptor.calls.get(&id).copied().unwrap_or(0)
+        }
+
+        fn manifest(&self) -> Manifest {
+            serde_json::from_slice(&self.ingest.manifest_json()).expect("manifest")
+        }
+
+        fn finish(self, at_ms: u64) -> (Manifest, Vec<IngestOutput>) {
+            let at = self.at(at_ms);
+            let mut out = self.out;
+            let manifest = self.ingest.finish(at, &mut out);
+            (manifest, out)
+        }
+    }
+
+    fn track(m: &Manifest, id: ParticipantId) -> &Track {
+        m.tracks
+            .iter()
+            .find(|t| t.participant_id == id)
+            .expect("track")
+    }
+
+    fn chunks(out: &[IngestOutput]) -> Vec<(String, Vec<Vec<u8>>)> {
+        out.iter()
+            .filter_map(|o| match o {
+                IngestOutput::Chunk { key, bytes, .. } => Some((
+                    key.as_str().to_owned(),
+                    read_audio_packets(bytes.clone()).expect("ogg"),
+                )),
+                IngestOutput::Undecryptable { .. } => None,
+            })
+            .collect()
+    }
+
+    fn undecryptable(out: &[IngestOutput]) -> Vec<ParticipantId> {
+        out.iter()
+            .filter_map(|o| match o {
+                IngestOutput::Undecryptable { participant, .. } => Some(*participant),
+                IngestOutput::Chunk { .. } => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn clear_track_places_packets_on_rtp_time() {
+        let mut f = Fixture::new(false);
+        f.roster(0, vec![member(a(), false, false)]);
+        f.pkt(a(), 1, 0, 0, opus(0));
+        f.pkt(a(), 1, 960, 20, opus(1));
+        f.pkt(a(), 1, 1920, 40, opus(2));
+        f.pkt(a(), 1, 4800, 100, opus(3));
+        let (m, out) = f.finish(200);
+        let got = chunks(&out);
+        assert_eq!(got.len(), 1);
+        let s = SILENCE_FRAME.to_vec();
+        assert_eq!(
+            got[0].1,
+            vec![opus(0), opus(1), opus(2), s.clone(), s, opus(3)]
+        );
+        let t = track(&m, a());
+        assert_eq!(t.packets, 4);
+        assert_eq!(t.segments[0].start_ms, 0);
+    }
+
+    #[test]
+    fn segment_start_uses_least_delayed_packet() {
+        let mut f = Fixture::new(false);
+        f.pkt(a(), 1, 0, 130, opus(0));
+        f.pkt(a(), 1, 960, 120, opus(1));
+        let (m, _) = f.finish(200);
+        assert_eq!(track(&m, a()).segments[0].start_ms, 100);
+    }
+
+    #[test]
+    fn rtp_timestamp_wraparound_is_continuous() {
+        let mut f = Fixture::new(false);
+        f.pkt(a(), 1, u32::MAX - 959, 0, opus(0));
+        f.pkt(a(), 1, 0, 20, opus(1));
+        let (m, out) = f.finish(100);
+        let t = track(&m, a());
+        assert_eq!(t.segments.len(), 1);
+        assert_eq!(t.packets, 2);
+        assert_eq!(chunks(&out)[0].1, vec![opus(0), opus(1)]);
+    }
+
+    #[test]
+    fn new_ssrc_starts_a_new_segment() {
+        let mut f = Fixture::new(false);
+        f.roster(0, vec![member(a(), false, false)]);
+        for i in 0..=50u32 {
+            f.pkt(a(), 1, i * 960, u64::from(i) * 20, opus(i as u8));
+        }
+        f.roster(1250, vec![]);
+        f.roster(5000, vec![member(a(), false, false)]);
+        for i in 0..5u32 {
+            f.pkt(
+                a(),
+                2,
+                123_456 + i * 960,
+                5000 + u64::from(i) * 20,
+                opus(i as u8),
+            );
+        }
+        let snapshot = f.manifest();
+        assert_eq!(
+            track(&snapshot, a()).presence,
+            vec![
+                Presence {
+                    from_ms: 0,
+                    to_ms: Some(1250)
+                },
+                Presence {
+                    from_ms: 5000,
+                    to_ms: None
+                }
+            ]
+        );
+        let events: Vec<_> = snapshot
+            .events
+            .iter()
+            .map(|e| (e.t_ms, e.kind.clone()))
+            .collect();
+        assert_eq!(
+            events,
+            vec![
+                (0, EventKind::Join),
+                (1250, EventKind::Leave),
+                (5000, EventKind::Join)
+            ]
+        );
+        let (m, out) = f.finish(6000);
+        let t = track(&m, a());
+        assert_eq!(t.segments.len(), 2);
+        assert_eq!(t.segments[1].start_ms, 5000);
+        let keys: Vec<_> = chunks(&out).into_iter().map(|(k, _)| k).collect();
+        assert_eq!(keys.len(), 2);
+        assert!(keys[0].ends_with("-0/00000.opus"), "{}", keys[0]);
+        assert!(keys[1].ends_with("-1/00000.opus"), "{}", keys[1]);
+    }
+
+    #[test]
+    fn rtp_stall_against_wall_clock_resegments() {
+        let mut f = Fixture::new(false);
+        f.pkt(a(), 1, 0, 0, opus(0));
+        f.pkt(a(), 1, 960, 20, opus(1));
+        f.pkt(a(), 1, 1920, 3020, opus(2));
+        let (m, _) = f.finish(4000);
+        let t = track(&m, a());
+        assert_eq!(t.segments.len(), 2);
+        assert!(t.segments[1].start_ms >= 3000);
+    }
+
+    #[test]
+    fn mute_events_follow_the_roster() {
+        let mut f = Fixture::new(false);
+        f.roster(0, vec![member(a(), false, false)]);
+        f.roster(500, vec![member(a(), false, true)]);
+        f.roster(900, vec![member(a(), false, false)]);
+        let events: Vec<_> = f
+            .manifest()
+            .events
+            .iter()
+            .map(|e| (e.t_ms, e.kind.clone(), e.participant_id))
+            .collect();
+        assert_eq!(
+            events,
+            vec![
+                (0, EventKind::Join, a()),
+                (500, EventKind::Mute, a()),
+                (900, EventKind::Unmute, a())
+            ]
+        );
+    }
+
+    #[test]
+    fn chunks_rotate_every_60_seconds_of_audio() {
+        let mut f = Fixture::new(false);
+        for i in 0..3001u32 {
+            f.pkt(a(), 1, i * 960, u64::from(i) * 20, opus(i as u8));
+            let expected = usize::from(i >= 2999);
+            assert_eq!(f.out.len(), expected, "after packet {}", i + 1);
+        }
+        let IngestOutput::Chunk { key, manifest, .. } = &f.out[0] else {
+            panic!("expected a chunk");
+        };
+        assert!(key.as_str().ends_with("-0/00000.opus"));
+        let text = std::str::from_utf8(manifest).expect("utf8");
+        assert!(text.contains("\"status\":\"recording\""));
+        let parsed: Manifest = serde_json::from_slice(manifest).expect("manifest");
+        assert_eq!(
+            track(&parsed, a()).segments[0].chunks,
+            vec![Chunk {
+                key: key.clone(),
+                samples: 2_880_000
+            }]
+        );
+        let (m, out) = f.finish(61_000);
+        let got = chunks(&out);
+        assert_eq!(got.len(), 2);
+        assert!(got[1].0.ends_with("-0/00001.opus"));
+        assert_eq!(track(&m, a()).segments[0].chunks[1].samples, 960);
+    }
+
+    #[test]
+    fn idle_chunk_is_closed_after_60_seconds_wall_clock() {
+        let mut f = Fixture::new(false);
+        f.roster(0, vec![member(a(), false, false)]);
+        for i in 0..10u32 {
+            f.pkt(a(), 1, i * 960, u64::from(i) * 20, opus(i as u8));
+        }
+        assert!(f.out.is_empty());
+        f.roster(61_000, vec![member(a(), false, false)]);
+        assert_eq!(chunks(&f.out).len(), 1);
+    }
+
+    #[test]
+    fn e2ee_frames_before_the_key_are_discarded() {
+        let mut f = Fixture::new(false);
+        f.roster(0, vec![member(a(), true, false)]);
+        for i in 0..5u32 {
+            f.pkt(a(), 1, i * 960, u64::from(i) * 20, sealed(i as u8));
+        }
+        f.add_key(a());
+        for i in 5..10u32 {
+            f.pkt(a(), 1, i * 960, u64::from(i) * 20, sealed(i as u8));
+        }
+        let (m, _) = f.finish(1000);
+        let t = track(&m, a());
+        assert_eq!(t.packets, 5);
+        assert_eq!(t.discarded_packets, 5);
+        assert_eq!(t.first_decrypted_ms, Some(100));
+        assert_eq!(t.segments[0].start_ms, 100);
+        assert!(t.e2ee);
+    }
+
+    fn undecryptable_for_12_seconds(f: &mut Fixture) {
+        f.roster(0, vec![member(a(), true, false)]);
+        for i in 0..=600u32 {
+            let at = u64::from(i) * 20;
+            let before = f.out.len();
+            f.pkt(a(), 1, i * 960, at, sealed(i as u8));
+            let fired = undecryptable(&f.out[before..]);
+            if at == 10_000 {
+                assert_eq!(fired, vec![a()]);
+            } else {
+                assert!(fired.is_empty(), "at {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn undecryptable_after_10_seconds_warns_once() {
+        let mut f = Fixture::new(false);
+        undecryptable_for_12_seconds(&mut f);
+        let before = f.out.len();
+        f.roster(12_500, vec![member(a(), true, false)]);
+        f.roster(30_000, vec![member(a(), true, false)]);
+        assert_eq!(f.out.len(), before);
+        assert_eq!(undecryptable(&f.out), vec![a()]);
+        let (m, _) = f.finish(31_000);
+        assert_eq!(track(&m, a()).status, TrackStatus::Undecryptable);
+    }
+
+    #[test]
+    fn late_key_turns_the_track_ok() {
+        let mut f = Fixture::new(false);
+        undecryptable_for_12_seconds(&mut f);
+        f.add_key(a());
+        f.pkt(a(), 1, 750 * 960, 15_000, sealed(0));
+        let (m, _) = f.finish(16_000);
+        let t = track(&m, a());
+        assert_eq!(t.status, TrackStatus::Ok);
+        assert_eq!(t.first_decrypted_ms, Some(15_000));
+    }
+
+    #[test]
+    fn forged_frames_are_rate_limited_per_sender() {
+        let mut f = Fixture::new(false);
+        f.roster(0, vec![member(a(), true, false), member(b(), true, false)]);
+        f.add_key(a());
+        f.add_key(b());
+        for i in 0..50u32 {
+            let at = u64::from(i) * 19;
+            f.pkt(b(), 2, i * 1920, at, vec![0xBA, 1]);
+            f.pkt(a(), 1, i * 960, at, sealed(i as u8));
+            f.pkt(b(), 2, i * 1920 + 960, at + 9, vec![0xBA, 2]);
+        }
+        assert!(f.calls(b()) <= 6, "{}", f.calls(b()));
+        let m = f.manifest();
+        assert_eq!(track(&m, a()).packets, 50);
+        assert_eq!(track(&m, b()).discarded_packets, 100);
+    }
+
+    #[test]
+    fn server_e2ee_requirement_forces_decrypt() {
+        let mut f = Fixture::new(true);
+        f.roster(0, vec![member(a(), false, false)]);
+        f.pkt(a(), 1, 0, 0, opus(0));
+        assert_eq!(f.calls(a()), 1);
+        let m = f.manifest();
+        assert_eq!(track(&m, a()).packets, 0);
+        assert_eq!(track(&m, a()).discarded_packets, 1);
+    }
+
+    #[test]
+    fn late_or_duplicate_packet_is_discarded() {
+        let mut f = Fixture::new(false);
+        f.pkt(a(), 1, 960, 0, opus(0));
+        f.pkt(a(), 1, 0, 20, opus(1));
+        f.pkt(a(), 1, 960, 40, opus(2));
+        let t = f.manifest();
+        assert_eq!(track(&t, a()).packets, 1);
+        assert_eq!(track(&t, a()).discarded_packets, 2);
+    }
+
+    #[test]
+    fn display_name_and_role_come_from_roster() {
+        let mut f = Fixture::new(false);
+        let mut host = member(a(), false, false);
+        host.display_name = Some("Awen".into());
+        host.role = Role::Host;
+        f.roster(0, vec![host]);
+        let m = f.manifest();
+        let t = track(&m, a());
+        assert_eq!(t.display_name.as_deref(), Some("Awen"));
+        assert_eq!(t.role, Role::Host);
+        assert_eq!(
+            t.presence,
+            vec![Presence {
+                from_ms: 0,
+                to_ms: None
+            }]
+        );
+    }
+
+    #[test]
+    fn unknown_sender_gets_a_track() {
+        let mut f = Fixture::new(false);
+        f.pkt(b(), 1, 0, 0, opus(0));
+        let m = f.manifest();
+        let t = track(&m, b());
+        assert_eq!(t.display_name, None);
+        assert_eq!(t.role, Role::Member);
+        assert!(t.presence.is_empty());
+        assert_eq!(t.packets, 1);
+    }
+
+    #[test]
+    fn manifest_snapshot_reads_dropped_packets() {
+        let f = Fixture::new(false);
+        f.ingest.meta.dropped.store(3, Ordering::Relaxed);
+        let m = f.manifest();
+        assert_eq!(m.dropped_packets, 3);
+        assert_eq!(m.status, ManifestStatus::Recording);
+    }
+
+    #[test]
+    fn finish_closes_presence_and_sets_the_end() {
+        let mut f = Fixture::new(false);
+        f.roster(0, vec![member(a(), false, false)]);
+        let (m, _) = f.finish(2_500);
+        assert_eq!(track(&m, a()).presence[0].to_ms, Some(2_500));
+        assert_eq!(m.duration_ms, 2_500);
+        assert_eq!(m.ended_at.as_deref(), Some("1970-01-01T00:00:02.500Z"));
+    }
+}
