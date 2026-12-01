@@ -275,6 +275,25 @@ async fn detach_after_the_room_closed_returns() {
 }
 
 #[tokio::test]
+async fn app_reports_it_was_dropped_with_the_room() {
+    let server = server(|b| b).await;
+    let a = Peer::join(&server).await;
+    let mut app = attach(&server).await;
+    let decryptor = app.take_decryptor().unwrap();
+    assert!(app.is_attached());
+    assert!(!decryptor.is_detached());
+    drop(a);
+    timeout(Duration::from_secs(2), async {
+        while app.is_attached() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("app never reported detached");
+    assert!(decryptor.is_detached());
+}
+
+#[tokio::test]
 async fn injected_identity_key_sets_the_fingerprint() {
     let secret = [0x11; 32];
     let server =

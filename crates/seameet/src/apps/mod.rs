@@ -47,7 +47,7 @@ impl SystemApps {
     }
 
     /// Attaches an app to a room that has at least one participant.
-    /// The app is dropped when the room closes; its decryptor then receives no further keys.
+    /// The app is dropped when the room closes: `AttachedApp::is_attached` and `FrameDecryptor::is_detached` then report it.
     pub async fn attach(&self, room_id: &str, spec: AppSpec) -> Result<AttachedApp, AttachError> {
         let (inbox_tx, inbox) = mpsc::channel(APP_INBOX_CAP);
         let id = {
@@ -105,12 +105,17 @@ impl AttachedApp {
         &self.room_id
     }
 
+    /// Returns false once the app is gone: detached, or dropped when its room closed.
+    pub fn is_attached(&self) -> bool {
+        !self.task.is_finished()
+    }
+
     /// Takes the frame decryptor fed with the participants' sender keys. Returns `Some` once.
     pub fn take_decryptor(&mut self) -> Option<FrameDecryptor> {
         self.decryptor.take()
     }
 
-    /// Detaches the app and waits until `app_detached` has been broadcast.
+    /// Detaches the app and waits until its runtime stopped. Broadcasts `app_detached` unless the room already closed.
     pub async fn detach(self) {
         let _ = self.stop.send(());
         let _ = self.task.await;

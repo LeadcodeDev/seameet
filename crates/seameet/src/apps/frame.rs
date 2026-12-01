@@ -93,6 +93,11 @@ impl FrameDecryptor {
             .is_some_and(|chains| !chains.is_empty())
     }
 
+    /// Returns true once the app is gone and no further sender keys will arrive.
+    pub fn is_detached(&self) -> bool {
+        self.updates.is_closed()
+    }
+
     fn drain(&mut self) {
         while let Ok(event) = self.updates.try_recv() {
             match event {
