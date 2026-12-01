@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { renderHook, act } from '@testing-library/react'
-import { useE2EE, KEY_SWITCH_DELAY_MS, type UseE2EEOptions } from '@/hooks/useE2EE'
+import { useE2EE, KEY_SWITCH_DELAY_MS, publicKeySigningPayload, type UseE2EEOptions } from '@/hooks/useE2EE'
 
 // ── Mock Worker ─────────────────────────────────────────────────────────
 
@@ -75,6 +75,31 @@ function defaultOptions(overrides?: Partial<UseE2EEOptions>): UseE2EEOptions {
   }
 }
 
+const identities = new Map<string, CryptoKeyPair>()
+
+async function signedPublicKey(from: string, publicKey: string, identity?: CryptoKeyPair) {
+  let pair = identity ?? identities.get(from)
+  if (!pair) {
+    pair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']) as CryptoKeyPair
+    identities.set(from, pair)
+  }
+  const identityRaw = new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey))
+  const signature = await crypto.subtle.sign(
+    { name: 'ECDSA', hash: 'SHA-256' }, pair.privateKey, publicKeySigningPayload(publicKey, from),
+  )
+  return {
+    public_key: publicKey,
+    identity_key: btoa(String.fromCharCode(...identityRaw)),
+    signature: btoa(String.fromCharCode(...new Uint8Array(signature))),
+  }
+}
+
+async function freshEcdhPublicKey(): Promise<string> {
+  const pair = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveKey', 'deriveBits'])
+  const raw = new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey))
+  return btoa(String.fromCharCode(...raw))
+}
+
 async function flushAsync(): Promise<void> {
   await act(async () => {
     await new Promise(r => setTimeout(r, 50))
@@ -146,7 +171,7 @@ describe('useE2EE', () => {
 
     await act(async () => {
       await result.current.handleMessage({
-        type: 'e2ee_public_key', from: 'intruder', room_id: 'room-1', public_key: publicKey,
+        type: 'e2ee_public_key', from: 'intruder', room_id: 'room-1', ...(await signedPublicKey('intruder', publicKey)),
       } as any)
     })
     await flushAsync()
@@ -161,7 +186,7 @@ describe('useE2EE', () => {
     await act(async () => {
       await result.current.onPeerLeft('intruder')
       await result.current.handleMessage({
-        type: 'e2ee_public_key', from: 'intruder', room_id: 'room-1', public_key: publicKey,
+        type: 'e2ee_public_key', from: 'intruder', room_id: 'room-1', ...(await signedPublicKey('intruder', publicKey)),
       } as any)
     })
     await flushAsync()
@@ -264,6 +289,42 @@ describe('useE2EE', () => {
     expect(result.current.safetyNumbers).toBeInstanceOf(Map)
   })
 
+  it('safety number survives an ECDH rotation and changes with the identity key (#37)', async () => {
+    const { result } = renderHook(() => useE2EE(defaultOptions()))
+    await flushAsync()
+    const send = async (fields: Record<string, string>) => {
+      await act(async () => {
+        await result.current.handleMessage({ type: 'e2ee_public_key', from: 'peer-9', room_id: 'room-1', ...fields } as any)
+      })
+      await flushAsync()
+      return result.current.safetyNumbers.get('peer-9')
+    }
+
+    const first = await send(await signedPublicKey('peer-9', await freshEcdhPublicKey()))
+    expect(first).toMatch(/^(\d{5} ){11}\d{5}$/)
+    const afterRotation = await send(await signedPublicKey('peer-9', await freshEcdhPublicKey()))
+    expect(afterRotation).toBe(first)
+
+    const other = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']) as CryptoKeyPair
+    const afterIdentityChange = await send(await signedPublicKey('peer-9', await freshEcdhPublicKey(), other))
+    expect(afterIdentityChange).not.toBe(first)
+  })
+
+  it('ignores a public key that is unsigned or signed for another sender (#37)', async () => {
+    const { result } = renderHook(() => useE2EE(defaultOptions()))
+    await flushAsync()
+    const key = await freshEcdhPublicKey()
+    const signedForOther = await signedPublicKey('someone-else', key)
+
+    await act(async () => {
+      await result.current.handleMessage({ type: 'e2ee_public_key', from: 'peer-8', room_id: 'room-1', public_key: key } as any)
+      await result.current.handleMessage({ type: 'e2ee_public_key', from: 'peer-8', room_id: 'room-1', ...signedForOther } as any)
+    })
+    await flushAsync()
+
+    expect(result.current.safetyNumbers.has('peer-8')).toBe(false)
+  })
+
   it('localKeyId starts at 0', async () => {
     const { result } = renderHook(() => useE2EE(defaultOptions()))
     await flushAsync()
@@ -337,7 +398,7 @@ describe('useE2EE', () => {
         type: 'e2ee_public_key',
         from: 'peer-1',
         room_id: 'room-1',
-        public_key: peerPubKeyBase64,
+        ...(await signedPublicKey('peer-1', peerPubKeyBase64)),
       } as any)
     })
     await flushAsync()
@@ -411,7 +472,7 @@ describe('useE2EE', () => {
         type: 'e2ee_public_key',
         from: 'peer-x',
         room_id: 'room-1',
-        public_key: peerPubKeyBase64,
+        ...(await signedPublicKey('peer-x', peerPubKeyBase64)),
       } as any)
       await result.current.handleMessage({
         type: 'e2ee_sender_key',
@@ -458,7 +519,7 @@ describe('useE2EE', () => {
       await act(async () => {
         await result.current.onPeerJoined('peer-1')
         await result.current.handleMessage({
-          type: 'e2ee_public_key', from: 'peer-1', room_id: 'room-1', public_key: btoa(String.fromCharCode(...raw)),
+          type: 'e2ee_public_key', from: 'peer-1', room_id: 'room-1', ...(await signedPublicKey('peer-1', btoa(String.fromCharCode(...raw)))),
         } as any)
       })
       await flushAsync()
@@ -739,7 +800,7 @@ describe('useE2EE', () => {
         type: 'e2ee_public_key',
         from: 'slow-peer',
         room_id: 'room-1',
-        public_key: peerPubKeyBase642,
+        ...(await signedPublicKey('slow-peer', peerPubKeyBase642)),
       } as any)
     })
     await flushAsync()

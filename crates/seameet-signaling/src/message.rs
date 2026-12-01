@@ -211,6 +211,14 @@ pub enum SdpMessage {
         room_id: String,
         /// Base64-encoded ECDH P-256 public key.
         public_key: String,
+        /// Base64-encoded ECDSA P-256 identity key of the sender, stable for
+        /// its session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        identity_key: Option<String>,
+        /// Base64-encoded ECDSA signature by `identity_key` over the raw
+        /// `public_key` bytes followed by the UTF-8 `from` id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature: Option<String>,
     },
     /// E2EE: sends an encrypted sender key to a specific participant.
     E2eeSenderKey {
@@ -657,6 +665,8 @@ mod tests {
             from: id_a(),
             room_id: "r1".into(),
             public_key: "base64pubkey==".into(),
+            identity_key: None,
+            signature: None,
         };
         let json = serde_json::to_string(&msg).expect("ser");
         assert!(json.contains("\"type\":\"e2ee_public_key\""));
