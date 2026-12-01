@@ -3,10 +3,11 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use tokio::sync::mpsc;
+use tracing::warn;
 
 use super::key::ObjectKey;
 use super::manifest::Manifest;
-use super::sink::{put_with_retry, RecordingSink};
+use super::sink::{put_with_retry, redact, RecordingSink};
 use super::{STORAGE_BUFFER_BYTES, STORAGE_RETRY_BUDGET};
 
 pub(crate) enum StorageJob {
@@ -40,7 +41,10 @@ impl StorageJob {
 async fn put<S: RecordingSink>(sink: &S, key: &ObjectKey, body: Bytes) -> Result<(), String> {
     put_with_retry(sink, key, body, STORAGE_RETRY_BUDGET)
         .await
-        .map_err(|error| format!("{key}: {error}"))
+        .map_err(|error| {
+            warn!(%key, %error, "recording storage put failed");
+            format!("put {key}: {}", redact(&error))
+        })
 }
 
 async fn store<S: RecordingSink>(
@@ -201,7 +205,7 @@ mod tests {
         let failure = run_storage(Arc::clone(&sink), key("r/manifest.json"), rx)
             .await
             .unwrap_err();
-        assert!(failure.reason.contains("r/manifest.json"));
+        assert_eq!(failure.reason, "put r/manifest.json: storage backend error");
         assert!(start.elapsed() > STORAGE_RETRY_BUDGET - Duration::from_secs(30));
         assert!(start.elapsed() <= STORAGE_RETRY_BUDGET);
         drop(tx);
