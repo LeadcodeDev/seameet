@@ -79,22 +79,16 @@ fn signed_ms(from: Instant, to: Instant) -> i64 {
     }
 }
 
-struct DecryptGuard {
+struct Bucket {
     tokens: u64,
     refilled_at: Option<Instant>,
-    failures: u64,
-    suppressed: u64,
-    warned_at: Option<Instant>,
 }
 
-impl DecryptGuard {
+impl Bucket {
     fn new() -> Self {
         Self {
             tokens: TOKEN_CAP,
             refilled_at: None,
-            failures: 0,
-            suppressed: 0,
-            warned_at: None,
         }
     }
 
@@ -115,14 +109,46 @@ impl DecryptGuard {
         self.refilled_at = Some(next);
     }
 
-    fn blocked(&mut self, at: Instant) -> bool {
+    fn full(&mut self, at: Instant) -> bool {
+        self.refill(at);
+        self.tokens == TOKEN_CAP
+    }
+
+    fn empty(&mut self, at: Instant) -> bool {
         self.refill(at);
         self.tokens < TOKEN_COST
     }
 
-    fn fail(&mut self, participant: ParticipantId, at: Instant) {
+    fn spend(&mut self, at: Instant) {
         self.refill(at);
         self.tokens = self.tokens.saturating_sub(TOKEN_COST);
+    }
+}
+
+struct DecryptGuard {
+    bucket: Bucket,
+    failures: u64,
+    suppressed: u64,
+    warned_at: Option<Instant>,
+}
+
+impl DecryptGuard {
+    fn new() -> Self {
+        Self {
+            bucket: Bucket::new(),
+            failures: 0,
+            suppressed: 0,
+            warned_at: None,
+        }
+    }
+
+    fn blocked(&mut self, shared: &mut Bucket, at: Instant) -> bool {
+        self.bucket.empty(at) || (!self.bucket.full(at) && shared.empty(at))
+    }
+
+    fn fail(&mut self, shared: &mut Bucket, participant: ParticipantId, at: Instant) {
+        self.bucket.spend(at);
+        shared.spend(at);
         self.failures += 1;
         let due = self
             .warned_at
@@ -494,6 +520,7 @@ pub(crate) struct Ingest<D: Decrypt> {
     tracks: BTreeMap<Uuid, TrackState>,
     events: Vec<Event>,
     last_ms: u64,
+    failures: Bucket,
 }
 
 impl<D: Decrypt> Ingest<D> {
@@ -504,6 +531,7 @@ impl<D: Decrypt> Ingest<D> {
             tracks: BTreeMap::new(),
             events: Vec::new(),
             last_ms: 0,
+            failures: Bucket::new(),
         }
     }
 
@@ -527,7 +555,7 @@ impl<D: Decrypt> Ingest<D> {
         let decrypted;
         let opus: &[u8] = if self.meta.e2ee_required || track.e2ee {
             track.first_e2ee_at.get_or_insert(at);
-            if track.guard.blocked(at) {
+            if track.guard.blocked(&mut self.failures, at) {
                 track.discarded += 1;
                 return;
             }
@@ -538,7 +566,7 @@ impl<D: Decrypt> Ingest<D> {
                 }
                 Err(error) => {
                     if error == FrameError::Authentication {
-                        track.guard.fail(packet.from, at);
+                        track.guard.fail(&mut self.failures, packet.from, at);
                     }
                     track.discarded += 1;
                     out.extend(track.check_undecryptable(at));
@@ -1091,6 +1119,29 @@ mod tests {
         let m = f.manifest();
         assert_eq!(track(&m, a()).packets, 50);
         assert_eq!(track(&m, b()).discarded_packets, 100);
+    }
+
+    #[test]
+    fn forged_frames_share_one_budget_per_recording() {
+        let mut f = Fixture::new(false);
+        let forgers: Vec<ParticipantId> = (0x100..0x120).map(pid).collect();
+        let mut roster = vec![member(a(), true, false)];
+        roster.extend(forgers.iter().map(|id| member(*id, true, false)));
+        f.roster(0, roster);
+        f.add_key(a());
+        for id in &forgers {
+            f.add_key(*id);
+        }
+        for i in 0..50u32 {
+            let at = u64::from(i) * 20;
+            for (n, id) in (0u32..).zip(&forgers) {
+                f.pkt(*id, 10 + n, i * 960, at, vec![0xBA, 1]);
+            }
+            f.pkt(a(), 1, i * 960, at, sealed(i as u8));
+        }
+        let forged: usize = forgers.iter().map(|id| f.calls(*id)).sum();
+        assert!(forged <= forgers.len() + 6, "{forged}");
+        assert_eq!(track(&f.manifest(), a()).packets, 50);
     }
 
     #[test]
