@@ -10,6 +10,8 @@ interface MockCallValues {
   verificationStatus: (peerId: string) => 'unverified' | 'verified' | 'changed'
   markPeerVerified: (peerId: string) => void
   clearPeerVerification: (peerId: string) => void
+  e2eeIdentityFingerprints: Map<string, string>
+  connectedApps: Map<string, { id: string; name: string; purpose: string }>
 }
 
 let mockCallValues: MockCallValues
@@ -31,6 +33,8 @@ function setup(overrides: Partial<MockCallValues> = {}) {
     verificationStatus: () => 'unverified',
     markPeerVerified: vi.fn(),
     clearPeerVerification: vi.fn(),
+    e2eeIdentityFingerprints: new Map(),
+    connectedApps: new Map(),
     ...overrides,
   }
 }
@@ -94,5 +98,27 @@ describe('SafetyNumberPanel', () => {
     fireEvent.click(getByTestId('e2ee-indicator'))
     fireEvent.click(getByTestId('btn-unverify'))
     expect(clearPeerVerification).toHaveBeenCalledWith('p1')
+  })
+
+  it('lists apps under Applications, not as participants', () => {
+    setup({
+      e2eeSafetyNumbers: new Map([
+        ['p1', '11111 22222 33333'],
+        ['a1', '99999 99999 99999'],
+      ]),
+      e2eeIdentityFingerprints: new Map([['a1', 'AB12 CD34']]),
+      connectedApps: new Map([['a1', { id: 'a1', name: 'Recorder', purpose: 'Records' }]]),
+    })
+    const { getByTestId, getAllByTestId, queryAllByTestId } = render(<SafetyNumberPanel />)
+    fireEvent.click(getByTestId('e2ee-indicator'))
+    const peers = getAllByTestId('safety-entry')
+    expect(peers).toHaveLength(1)
+    expect(peers[0].getAttribute('data-peer')).toBe('p1')
+    const apps = getAllByTestId('app-safety-entry')
+    expect(apps).toHaveLength(1)
+    expect(apps[0].getAttribute('data-app')).toBe('a1')
+    expect(apps[0].textContent).toContain('Recorder')
+    expect(apps[0].textContent).toContain('AB12 CD34')
+    expect(queryAllByTestId('btn-verify')).toHaveLength(1)
   })
 })

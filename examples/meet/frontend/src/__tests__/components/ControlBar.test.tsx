@@ -21,6 +21,9 @@ vi.mock('@/context/CallContext', () => ({
 vi.mock('@/components/VideoSettingsPopover', () => ({
   VideoSettingsPopover: () => <div data-testid="video-settings" />,
 }))
+vi.mock('@/components/ConnectedAppsPanel', () => ({
+  ConnectedAppsPanel: () => null,
+}))
 vi.mock('@/components/SafetyNumberPanel', () => ({
   SafetyNumberPanel: () => <div data-testid="safety-panel" />,
 }))
