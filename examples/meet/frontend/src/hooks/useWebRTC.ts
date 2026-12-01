@@ -440,10 +440,14 @@ export function useWebRTC({
       stream.getTracks().forEach((track) => {
         pc.addTrack(track, stream)
       })
-      // Find local transceivers by track kind
+      // Find local transceivers by track kind. A kind with no track (no
+      // camera or no microphone) still gets a send transceiver, so a track
+      // acquired later can be attached with replaceTrack.
       const transceivers = pc.getTransceivers()
-      localAudioTransceiverRef.current = transceivers.find(t => t.sender.track?.kind === 'audio') ?? null
-      localVideoTransceiverRef.current = transceivers.find(t => t.sender.track?.kind === 'video') ?? null
+      localAudioTransceiverRef.current = transceivers.find(t => t.sender.track?.kind === 'audio')
+        ?? pc.addTransceiver('audio', { direction: 'sendrecv' })
+      localVideoTransceiverRef.current = transceivers.find(t => t.sender.track?.kind === 'video')
+        ?? pc.addTransceiver('video', { direction: 'sendrecv' })
       console.log(`[WebRTC] added ${stream.getTracks().length} local tracks`)
     } else {
       localAudioTransceiverRef.current = pc.addTransceiver('audio', { direction: 'sendrecv' })

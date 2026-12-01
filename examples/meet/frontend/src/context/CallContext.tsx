@@ -250,9 +250,8 @@ export function CallProvider({ participantId, displayName, roomId, authToken, in
   }, [media, signaling, participantId, roomId])
 
   const handleToggleVideo = useCallback(async () => {
-    const willBeMuted = media.videoEnabled
-    await media.toggleVideo()
-    if (willBeMuted) {
+    const videoOn = await media.toggleVideo()
+    if (!videoOn) {
       signaling.send({ type: 'mute_video', from: participantId, room_id: roomId })
     } else {
       signaling.send({ type: 'unmute_video', from: participantId, room_id: roomId })
