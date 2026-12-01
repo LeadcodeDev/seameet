@@ -592,6 +592,14 @@ pub fn broadcast_room_status(state: &SignalingState, room_id: &str) {
     }
 }
 
+/// Drops control characters and keeps at most `max_chars` characters.
+fn sanitize_display_name(name: &str, max_chars: usize) -> String {
+    name.chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect()
+}
+
 fn send_error(tx: &WsSink, code: u16, message: impl Into<String>) {
     let err = SdpMessage::Error {
         code,
@@ -862,6 +870,15 @@ mod tests {
     /// Note: we keep all sinks alive for the duration of the test so that
     /// `prune_stale` (which checks `sink.is_closed()`) does not evict the
     /// existing members before the overflow join is attempted.
+    #[test]
+    fn display_name_is_cut_on_a_character_boundary() {
+        let name = format!("{}é", "a".repeat(63));
+        assert_eq!(sanitize_display_name(&name, 64), name);
+        let long = "é".repeat(100);
+        assert_eq!(sanitize_display_name(&long, 64).chars().count(), 64);
+        assert_eq!(sanitize_display_name("a\u{0}b\nc", 64), "abc");
+    }
+
     #[tokio::test]
     async fn test_dispatch_rejects_overfull_join() {
         let cap: usize = 2;
@@ -1030,14 +1047,9 @@ pub async fn run_connection<H: SignalingHooks>(
 
                 // ── Sanitize display name ──────────────────────────────
                 let max_name = hooks.max_display_name_len();
-                let sanitized_name = display_name.as_ref().map(|name| {
-                    let cleaned: String = name.chars().filter(|c| !c.is_control()).collect();
-                    if cleaned.len() > max_name {
-                        cleaned[..max_name].to_owned()
-                    } else {
-                        cleaned
-                    }
-                });
+                let sanitized_name = display_name
+                    .as_deref()
+                    .map(|name| sanitize_display_name(name, max_name));
 
                 // ── Authenticate ───────────────────────────────────────
                 if let Err(reason) = hooks
