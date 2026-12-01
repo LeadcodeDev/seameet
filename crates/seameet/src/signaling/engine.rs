@@ -460,6 +460,66 @@ impl Default for SignalingState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RateLimit {
+    pub burst: u32,
+    pub per_second: u32,
+}
+
+impl RateLimit {
+    pub const fn new(burst: u32, per_second: u32) -> Self {
+        Self { burst, per_second }
+    }
+}
+
+impl Default for RateLimit {
+    fn default() -> Self {
+        Self::new(100, 20)
+    }
+}
+
+struct TokenBucket {
+    limit: RateLimit,
+    tokens: f64,
+    refilled_at: Instant,
+}
+
+impl TokenBucket {
+    fn new(limit: RateLimit, now: Instant) -> Self {
+        Self {
+            limit,
+            tokens: f64::from(limit.burst),
+            refilled_at: now,
+        }
+    }
+
+    fn take(&mut self, now: Instant) -> bool {
+        let elapsed = now
+            .saturating_duration_since(self.refilled_at)
+            .as_secs_f64();
+        self.refilled_at = now;
+        self.tokens = (self.tokens + elapsed * f64::from(self.limit.per_second))
+            .min(f64::from(self.limit.burst));
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+const RATE_LIMIT_REPLY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+fn reply_rate_limited(tx: &WsSink, last_reply: &mut Option<Instant>, now: Instant) {
+    if last_reply.is_some_and(|at| now.duration_since(at) < RATE_LIMIT_REPLY_INTERVAL) {
+        return;
+    }
+    *last_reply = Some(now);
+    send_error(tx, 429, "rate limited");
+}
+
 // ── Hooks ───────────────────────────────────────────────────────────────
 
 /// Extension hooks for the signaling engine.
@@ -533,6 +593,10 @@ pub trait SignalingHooks: Send + Sync + 'static {
         async { true }
     }
 
+    fn rate_limit(&self) -> Option<RateLimit> {
+        Some(RateLimit::default())
+    }
+
     /// Maximum number of members allowed per room.
     /// Default: 25.
     fn max_room_members(&self) -> usize {
@@ -579,6 +643,7 @@ pub trait SignalingHooks: Send + Sync + 'static {
 
 /// No-op hooks for a plain signaling relay server.
 #[cfg(test)]
+#[derive(Clone)]
 pub struct NoopHooks;
 
 #[cfg(test)]
@@ -1099,6 +1164,10 @@ pub async fn run_connection<H: SignalingHooks>(
     let join_deadline = tokio::time::sleep(JOIN_TIMEOUT);
     tokio::pin!(join_deadline);
     let mut messages_before_join: u32 = 0;
+    let mut bucket = hooks
+        .rate_limit()
+        .map(|limit| TokenBucket::new(limit, Instant::now()));
+    let mut last_limit_reply: Option<Instant> = None;
 
     loop {
         let msg = tokio::select! {
@@ -1144,6 +1213,15 @@ pub async fn run_connection<H: SignalingHooks>(
             msg = reader.recv() => msg,
         };
         let Some(msg) = msg else { break };
+
+        if let Some(bucket) = bucket.as_mut() {
+            let now = Instant::now();
+            if !bucket.take(now) {
+                warn!(participant = ?participant_id, "rate limited");
+                reply_rate_limited(&tx, &mut last_limit_reply, now);
+                continue;
+            }
+        }
 
         if participant_id.is_none() {
             messages_before_join += 1;
@@ -1319,6 +1397,12 @@ pub async fn run_connection<H: SignalingHooks>(
 
         let pid = participant_id.expect("set above");
 
+        if !hooks.on_rate_check(pid).await {
+            warn!(participant = %pid, kind = sdp.kind(), "rate limited");
+            reply_rate_limited(&tx, &mut last_limit_reply, Instant::now());
+            continue;
+        }
+
         if matches!(&sdp, SdpMessage::Join { .. }) {
             warn!(participant = %pid, "second join on the same connection rejected");
             send_error(&tx, 409, "already joined: one room per connection");
@@ -1354,12 +1438,6 @@ pub async fn run_connection<H: SignalingHooks>(
                 continue;
             }
             e2ee_deadline = None;
-        }
-
-        // ── Rate limit check ───────────────────────────────────────────
-        if !hooks.on_rate_check(pid).await {
-            warn!(participant = %pid, kind = sdp.kind(), "rate limited");
-            continue;
         }
 
         // Let hooks intercept the message first.
@@ -1852,5 +1930,105 @@ pub(crate) mod tests {
         assert!(check_bound_to_connection(&msg, a, "room", 1, &state)
             .await
             .is_err());
+    }
+
+    async fn drain(client: &mut Client, window: std::time::Duration) -> Vec<SdpMessage> {
+        let mut out = Vec::new();
+        let deadline = tokio::time::Instant::now() + window;
+        while let Ok(Some(raw)) = tokio::time::timeout_at(deadline, client.output.recv()).await {
+            out.push(serde_json::from_str(&raw).unwrap());
+        }
+        out
+    }
+
+    async fn flood_room(hooks: impl SignalingHooks + Clone) -> (usize, usize) {
+        let state = Arc::new(RwLock::new(SignalingState::new()));
+        let a = ParticipantId::random();
+        let b = ParticipantId::random();
+        let mut sender = Client::connect(&state, hooks.clone());
+        sender.join(a, None);
+        sender.room_status().await;
+        let mut watcher = Client::connect(&state, hooks);
+        watcher.join(b, None);
+        watcher.room_status().await;
+        drain(&mut sender, std::time::Duration::from_millis(50)).await;
+        drain(&mut watcher, std::time::Duration::from_millis(50)).await;
+
+        for _ in 0..100 {
+            sender.input.send("not json".to_owned()).unwrap();
+        }
+        let mute = serde_json::to_string(&SdpMessage::MuteVideo {
+            from: a,
+            room_id: "room".to_owned(),
+        })
+        .unwrap();
+        for _ in 0..400 {
+            sender.input.send(mute.clone()).unwrap();
+        }
+
+        let window = std::time::Duration::from_millis(300);
+        let (sent, seen) = tokio::join!(drain(&mut sender, window), drain(&mut watcher, window));
+        let limited = sent
+            .iter()
+            .filter(|m| matches!(m, SdpMessage::Error { code: 429, .. }))
+            .count();
+        let statuses = seen
+            .iter()
+            .filter(|m| matches!(m, SdpMessage::RoomStatus { .. }))
+            .count();
+        (limited, statuses)
+    }
+
+    #[derive(Clone)]
+    struct Unlimited;
+
+    impl SignalingHooks for Unlimited {
+        async fn on_message(
+            &self,
+            _sdp: &SdpMessage,
+            _raw: &str,
+            _pid: ParticipantId,
+            _self_tx: &WsSink,
+            _state: &Arc<RwLock<SignalingState>>,
+        ) -> bool {
+            false
+        }
+
+        async fn on_disconnect(
+            &self,
+            _pid: ParticipantId,
+            _affected_rooms: &[(String, bool)],
+            _state: &Arc<RwLock<SignalingState>>,
+        ) {
+        }
+
+        fn rate_limit(&self) -> Option<RateLimit> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn default_rate_limit_bounds_a_flood() {
+        let (limited, statuses) = flood_room(NoopHooks).await;
+        assert_eq!(limited, 1);
+        assert!(statuses <= 110, "{statuses}");
+    }
+
+    #[tokio::test]
+    async fn rate_limit_can_be_turned_off() {
+        let (limited, statuses) = flood_room(Unlimited).await;
+        assert_eq!(limited, 0);
+        assert!(statuses >= 400, "{statuses}");
+    }
+
+    #[test]
+    fn token_bucket_refills_over_time() {
+        let start = Instant::now();
+        let mut bucket = TokenBucket::new(RateLimit::new(2, 10), start);
+        assert!(bucket.take(start));
+        assert!(bucket.take(start));
+        assert!(!bucket.take(start));
+        assert!(bucket.take(start + std::time::Duration::from_millis(100)));
+        assert!(!bucket.take(start + std::time::Duration::from_millis(100)));
     }
 }
