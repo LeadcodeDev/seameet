@@ -1,3 +1,5 @@
+#![cfg(feature = "room")]
+
 use std::any::Any;
 use std::time::Duration;
 
