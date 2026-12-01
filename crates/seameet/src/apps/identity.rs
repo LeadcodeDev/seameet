@@ -49,7 +49,6 @@ impl SystemIdentityKey {
         self.0.verifying_key().to_sec1_point(false)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn announce(
         &self,
         from: ParticipantId,
@@ -100,13 +99,11 @@ impl fmt::Display for Fingerprint {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct VerifiedAnnouncement {
     pub identity_key: Box<str>,
     pub ecdh_public: PublicKey,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn verify_announcement(
     from: ParticipantId,
     a: &KeyAnnouncement,

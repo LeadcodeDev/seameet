@@ -24,7 +24,7 @@ use crate::domain::{AppSpec, ParticipantId};
 use crate::signaling::apps::{AppMember, APP_INBOX_CAP};
 use crate::signaling::engine::SignalingState;
 use key_exchange::AppEcdhKey;
-use runtime::Runtime;
+use runtime::{Runtime, KEY_EVENT_CAP};
 
 /// Attaches system apps to rooms. Cheap to clone.
 #[derive(Clone)]
@@ -47,6 +47,7 @@ impl SystemApps {
     }
 
     /// Attaches an app to a room that has at least one participant.
+    /// The app is dropped when the room closes; its decryptor then receives no further keys.
     pub async fn attach(&self, room_id: &str, spec: AppSpec) -> Result<AttachedApp, AttachError> {
         let (inbox_tx, inbox) = mpsc::channel(APP_INBOX_CAP);
         let id = {
@@ -61,7 +62,7 @@ impl SystemApps {
                 attached => attached.map(|()| id)?,
             }
         };
-        let (key_tx, key_rx) = mpsc::unbounded_channel();
+        let (key_tx, key_rx) = mpsc::channel(KEY_EVENT_CAP);
         let (stop, stopped) = oneshot::channel();
         let task = tokio::spawn(runtime::run(Runtime {
             state: Arc::clone(&self.state),

@@ -88,7 +88,9 @@ impl KeyAgent {
         let peer = self.peers.entry(from).or_default();
         let mut actions = Vec::new();
         if peer.identity_key.as_deref() == Some(&*verified.identity_key) {
-            peer.previous = peer.current.replace(verified.ecdh_public);
+            if peer.current != Some(verified.ecdh_public) {
+                peer.previous = peer.current.replace(verified.ecdh_public);
+            }
         } else {
             actions.push(AgentAction::Announce { to: from });
             peer.identity_key = Some(verified.identity_key);
@@ -224,6 +226,21 @@ mod tests {
             installed(&agent.on_signal(sender_key(&client, &app, 1))),
             vec![(client.id, 1, [1; 32])]
         );
+        assert_eq!(
+            installed(&agent.on_signal(late)),
+            vec![(client.id, 0, [0; 32])]
+        );
+    }
+
+    #[test]
+    fn re_announcing_the_same_key_keeps_the_previous_one() {
+        let (mut agent, app) = agent();
+        let mut client = TestClient::new(ParticipantId::random());
+        agent.on_signal(public_key(&client));
+        let late = sender_key(&client, &app, 0);
+        client.rotate_ecdh();
+        agent.on_signal(public_key(&client));
+        assert!(agent.on_signal(public_key(&client)).is_empty());
         assert_eq!(
             installed(&agent.on_signal(late)),
             vec![(client.id, 0, [0; 32])]

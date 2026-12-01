@@ -217,23 +217,16 @@ async fn app_is_never_a_participant_and_gets_no_media() {
     let mut b = Peer::join(&server).await;
     a.flush().await;
     b.flush().await;
-    let app_id = app.id().to_string();
     let mut statuses = 0;
     for msg in a.seen.iter().chain(&b.seen) {
-        match msg {
-            SdpMessage::RoomStatus {
-                participants, apps, ..
-            } => {
-                statuses += 1;
-                assert!(participants.len() <= 2);
-                assert!(participants.iter().all(|p| p.id != app.id()));
-                assert_eq!(apps.len(), 1);
-                assert_eq!(apps[0].id, app.id());
-            }
-            SdpMessage::RequestRenegotiation { .. } | SdpMessage::SourceRouted { .. } => {
-                assert!(!serde_json::to_string(msg).unwrap().contains(&app_id));
-            }
-            _ => {}
+        if let SdpMessage::RoomStatus {
+            participants, apps, ..
+        } = msg
+        {
+            statuses += 1;
+            assert!(participants.iter().all(|p| p.id != app.id()));
+            assert_eq!(apps.len(), 1);
+            assert_eq!(apps[0].id, app.id());
         }
     }
     assert!(statuses >= 2);

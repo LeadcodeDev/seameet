@@ -5,7 +5,7 @@ use base64::Engine;
 use p256::ecdh::diffie_hellman;
 use p256::elliptic_curve::sec1::ToSec1Point;
 use p256::elliptic_curve::Generate;
-use p256::{FieldBytes, PublicKey, SecretKey};
+use p256::{PublicKey, SecretKey};
 use zeroize::Zeroizing;
 
 const NONCE_LEN: usize = 12;
@@ -29,17 +29,16 @@ pub enum KeyError {
     BadSenderKeyLength(usize),
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct AppEcdhKey(SecretKey);
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl AppEcdhKey {
     pub(crate) fn generate() -> Self {
         Self(SecretKey::generate())
     }
 
+    #[cfg(test)]
     pub(crate) fn from_secret_bytes(bytes: &[u8]) -> Result<Self, KeyError> {
-        let bytes = <&FieldBytes>::try_from(bytes).map_err(|_| KeyError::MalformedKey)?;
+        let bytes = <&p256::FieldBytes>::try_from(bytes).map_err(|_| KeyError::MalformedKey)?;
         SecretKey::from_bytes(bytes)
             .map(Self)
             .map_err(|_| KeyError::MalformedKey)
@@ -81,10 +80,8 @@ impl AppEcdhKey {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct SenderKey(Zeroizing<[u8; 32]>);
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl SenderKey {
     pub(crate) fn as_bytes(&self) -> &[u8; 32] {
         &self.0

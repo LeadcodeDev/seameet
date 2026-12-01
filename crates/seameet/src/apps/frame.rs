@@ -22,7 +22,6 @@ const REPLAY_WINDOW: u32 = 128;
 
 type Secret = Zeroizing<[u8; 32]>;
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum KeyEvent {
     Install {
         from: ParticipantId,
@@ -37,7 +36,7 @@ pub(crate) enum KeyEvent {
 /// Per-sender E2EE frame decryptor fed with sender keys by the room.
 pub struct FrameDecryptor {
     senders: HashMap<ParticipantId, Vec<Chain>>,
-    updates: mpsc::UnboundedReceiver<KeyEvent>,
+    updates: mpsc::Receiver<KeyEvent>,
 }
 
 /// Reason an E2EE frame could not be decrypted.
@@ -61,8 +60,7 @@ pub enum FrameError {
 }
 
 impl FrameDecryptor {
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn new(updates: mpsc::UnboundedReceiver<KeyEvent>) -> Self {
+    pub(crate) fn new(updates: mpsc::Receiver<KeyEvent>) -> Self {
         Self {
             senders: HashMap::new(),
             updates,
@@ -341,7 +339,7 @@ mod tests {
     use crate::apps::key_exchange::AppEcdhKey;
     use p256::PublicKey;
     use serde::Deserialize;
-    use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+    use tokio::sync::mpsc::{channel, Sender};
     use uuid::Uuid;
 
     const A: usize = 0;
@@ -408,13 +406,13 @@ mod tests {
         hex(&find(client, key_id, ctr).plaintext_hex)
     }
 
-    fn decryptor() -> (UnboundedSender<KeyEvent>, FrameDecryptor) {
-        let (tx, rx) = unbounded_channel();
+    fn decryptor() -> (Sender<KeyEvent>, FrameDecryptor) {
+        let (tx, rx) = channel(64);
         (tx, FrameDecryptor::new(rx))
     }
 
-    fn install_as(tx: &UnboundedSender<KeyEvent>, client: usize, source: u32, key_id: u32) {
-        tx.send(KeyEvent::Install {
+    fn install_as(tx: &Sender<KeyEvent>, client: usize, source: u32, key_id: u32) {
+        tx.try_send(KeyEvent::Install {
             from: id(client),
             key_id,
             key: sender_key(client, source),
@@ -422,7 +420,7 @@ mod tests {
         .unwrap();
     }
 
-    fn install(tx: &UnboundedSender<KeyEvent>, client: usize, key_id: u32) {
+    fn install(tx: &Sender<KeyEvent>, client: usize, key_id: u32) {
         install_as(tx, client, key_id, key_id);
     }
 
@@ -583,7 +581,7 @@ mod tests {
 
         install(&tx, A, 0);
         assert!(dec.has_key(id(A)));
-        tx.send(KeyEvent::Forget { from: id(A) }).unwrap();
+        tx.try_send(KeyEvent::Forget { from: id(A) }).unwrap();
         assert_eq!(decrypt_a(&mut dec, 0, 1), Err(FrameError::NoKey));
         assert!(!dec.has_key(id(A)));
     }
