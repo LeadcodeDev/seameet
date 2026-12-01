@@ -878,6 +878,55 @@ describe('useWebRTC screen share across a rebuild (#43)', () => {
   })
 })
 
+describe('useWebRTC E2EE worker replacement (#44)', () => {
+  it('re-binds sender and receiver transforms to a replaced worker', async () => {
+    class FakeTransform {
+      constructor(public worker: Worker, public options: Record<string, string>) {}
+    }
+    vi.stubGlobal('RTCRtpScriptTransform', FakeTransform)
+    try {
+      const sig = createMockSignaling()
+      const localStream = createMockStream(['audio', 'video']) as unknown as MediaStream
+      const first = {} as Worker
+      const second = {} as Worker
+      const { result, rerender } = renderHook(({ worker }) =>
+        useWebRTC({
+          participantId: 'p1',
+          roomId: 'room-1',
+          localStream,
+          signaling: sig,
+          videoSettings: { width: 640, height: 480, frameRate: 24 },
+          e2eeWorker: worker,
+          e2eeEnabled: true,
+        }), { initialProps: { worker: first } })
+
+      await act(async () => {
+        result.current.handleMessage({ type: 'ready', room_id: 'room-1', initiator: true, peers: [] })
+        await new Promise(r => setTimeout(r, 20))
+      })
+      const pc = MockRTCPeerConnection.instances.at(-1)!
+      const [a, v] = pc.getTransceivers().slice(2, 4).map(t => t.mid!)
+      await act(async () => {
+        result.current.handleMessage({ type: 'source_routed', from: 'peer-b', room_id: 'room-1', audio_mid: a, video_mid: v })
+        result.current.handleMessage({ type: 'room_status', room_id: 'room-1', participants: [part('p1'), part('peer-b')] })
+        await new Promise(r => setTimeout(r, 20))
+      })
+
+      rerender({ worker: second })
+
+      const workerOf = (t: RTCRtpSender | RTCRtpReceiver) => (t.transform as unknown as FakeTransform | undefined)?.worker
+      const local = pc.getTransceivers().slice(0, 2)
+      expect(local.every(t => workerOf(t.sender) === second)).toBe(true)
+      const remote = pc.getTransceivers().filter(t => t.mid === a || t.mid === v)
+      expect(remote).toHaveLength(2)
+      expect(remote.every(t => workerOf(t.receiver) === second)).toBe(true)
+      expect((remote[0].receiver.transform as unknown as FakeTransform).options.senderId).toBe('peer-b')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+})
+
 describe('clampToBwe', () => {
   it('returns base when no BWE cap', () => {
     expect(clampToBwe(800_000, null)).toBe(800_000)
