@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use hkdf::Hkdf;
+use p256::elliptic_curve::subtle::ConstantTimeEq;
 use sha2::Sha256;
 use tokio::sync::mpsc;
 use uuid::fmt::Hyphenated;
@@ -104,10 +105,13 @@ impl FrameDecryptor {
     }
 
     fn install(&mut self, from: ParticipantId, key_id: u32, key: &SenderKey) {
+        let chains = self.senders.entry(from).or_default();
+        if chains.iter().any(|chain| chain.holds(key_id, key)) {
+            return;
+        }
         let Some(chain) = Chain::new(key_id, key) else {
             return;
         };
-        let chains = self.senders.entry(from).or_default();
         chains.retain(|existing| existing.key_id != key_id);
         chains.push(chain);
         if chains.len() > MAX_KEYS_PER_SENDER {
@@ -161,6 +165,7 @@ impl<'a> Parsed<'a> {
 
 struct Chain {
     key_id: u32,
+    key: Secret,
     chain_key: Secret,
     base_salt: Zeroizing<[u8; NONCE_LEN]>,
     next_ctr: u64,
@@ -179,12 +184,17 @@ impl Chain {
         let ikm = key.as_bytes();
         Some(Self {
             key_id,
+            key: Zeroizing::new(*ikm),
             chain_key: derive(ikm, format!("seameet-chain-{key_id}").as_bytes())?,
             base_salt: derive(ikm, format!("seameet-salt-{key_id}").as_bytes())?,
             next_ctr: 1,
             skipped: BTreeMap::new(),
             replay: ReplayWindow::default(),
         })
+    }
+
+    fn holds(&self, key_id: u32, key: &SenderKey) -> bool {
+        self.key_id == key_id && bool::from(self.key.ct_eq(key.as_bytes()))
     }
 
     fn kid(&self) -> u8 {
@@ -556,12 +566,23 @@ mod tests {
     }
 
     #[test]
-    fn reinstalling_a_key_id_resets_chain_and_replay() {
+    fn reinstalling_a_key_id_with_new_bytes_resets_chain_and_replay() {
+        let (tx, mut dec) = decryptor();
+        install(&tx, A, 0);
+        assert!(decrypt_a(&mut dec, 0, 1).is_ok());
+        install_as(&tx, A, 1, 0);
+        install(&tx, A, 0);
+        assert_eq!(decrypt_a(&mut dec, 0, 1), Ok(plaintext(A, 0, 1)));
+    }
+
+    #[test]
+    fn reinstalling_the_same_key_keeps_chain_and_replay() {
         let (tx, mut dec) = decryptor();
         install(&tx, A, 0);
         assert!(decrypt_a(&mut dec, 0, 1).is_ok());
         install(&tx, A, 0);
-        assert_eq!(decrypt_a(&mut dec, 0, 1), Ok(plaintext(A, 0, 1)));
+        assert_eq!(decrypt_a(&mut dec, 0, 1), Err(FrameError::Replayed));
+        assert_eq!(decrypt_a(&mut dec, 0, 2), Ok(plaintext(A, 0, 2)));
     }
 
     #[test]
