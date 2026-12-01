@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use tokio::sync::{mpsc, oneshot};
@@ -28,6 +28,9 @@ pub(crate) enum Command {
         key: ObjectKey,
         reply: Reply<Manifest>,
     },
+    Finalized {
+        key: ObjectKey,
+    },
     Released {
         room_id: String,
         id: RecordingId,
@@ -47,6 +50,7 @@ struct Controller<S: RecordingSink> {
     ctx: Arc<Context<S>>,
     active: HashMap<String, Active>,
     live: HashMap<RecordingId, String>,
+    finalizing: HashSet<ObjectKey>,
 }
 
 pub(crate) async fn run<S: RecordingSink>(
@@ -62,6 +66,7 @@ pub(crate) async fn run<S: RecordingSink>(
         ctx,
         active: HashMap::new(),
         live: HashMap::new(),
+        finalizing: HashSet::new(),
     };
     loop {
         tokio::select! {
@@ -88,6 +93,9 @@ impl<S: RecordingSink> Controller<S> {
                 }
             }
             Command::Finalize { key, reply } => self.finalize(key, reply),
+            Command::Finalized { key } => {
+                self.finalizing.remove(&key);
+            }
             Command::Released { room_id, id } => self.release(&room_id, id),
             Command::Ended { room_id, id } => {
                 self.live.remove(&id);
@@ -179,7 +187,7 @@ impl<S: RecordingSink> Controller<S> {
             .map_err(|request| (not_recording(), request.reply))
     }
 
-    fn finalize(&self, key: ObjectKey, reply: Reply<Manifest>) {
+    fn finalize(&mut self, key: ObjectKey, reply: Reply<Manifest>) {
         if let Some(room_id) = self
             .live
             .iter()
@@ -188,11 +196,20 @@ impl<S: RecordingSink> Controller<S> {
             let _ = reply.send(Err(RecordingError::AlreadyRecording(room_id.clone())));
             return;
         }
-        let ctx = Arc::clone(&self.ctx);
+        if !self.finalizing.insert(key.clone()) {
+            let _ = reply.send(Err(RecordingError::Busy(key)));
+            return;
+        }
+        let sink = Arc::clone(&self.ctx.sink);
+        let commands = self.ctx.commands.clone();
+        let target = key.clone();
         tokio::spawn(async move {
-            let result = finalize_from_key(&*ctx.sink, &key)
-                .await
-                .map_err(RecordingError::from);
+            let job = tokio::spawn(async move { finalize_from_key(&*sink, &target).await });
+            let result = match job.await {
+                Ok(result) => result.map_err(RecordingError::from),
+                Err(_) => Err(RecordingError::Stopped),
+            };
+            let _ = commands.send(Command::Finalized { key }).await;
             let _ = reply.send(result);
         });
     }

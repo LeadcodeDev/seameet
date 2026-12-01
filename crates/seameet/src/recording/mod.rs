@@ -65,6 +65,9 @@ pub enum RecordingError {
     /// The room is not being recorded.
     #[error("room {0} is not being recorded")]
     NotRecording(String),
+    /// Another finalisation of the recording at this manifest key is running.
+    #[error("recording {0} is already being finalised")]
+    Busy(ObjectKey),
     /// Storage failure.
     #[error(transparent)]
     Sink(#[from] SinkError),
@@ -113,7 +116,9 @@ impl Recordings {
     }
 
     /// Finalises the recording whose manifest is at `manifest_key`, for example
-    /// one interrupted by a crash. A finished recording is returned as is.
+    /// one interrupted by a crash. A finished recording is returned as is. A
+    /// call while another finalisation of the same key runs returns
+    /// [`RecordingError::Busy`].
     pub async fn finalize(&self, manifest_key: &str) -> Result<Manifest, RecordingError> {
         let key = ObjectKey::new(manifest_key)?;
         self.request(|reply| Command::Finalize { key, reply }).await

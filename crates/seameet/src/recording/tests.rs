@@ -8,10 +8,14 @@ use bytes::Bytes;
 use ogg::reading::PacketReader;
 use tempfile::TempDir;
 use tokio::sync::broadcast::{self, error::RecvError};
+use tokio::sync::{Notify, Semaphore};
 use tokio::time::{interval, timeout, Instant};
 
-use super::manifest::{Manifest, ManifestStatus, Track, TrackStatus};
-use super::opus::{read_audio_packets, SILENCE_FRAME};
+use super::key::{chunk_key, manifest_key, track_key};
+use super::manifest::{
+    Chunk, Manifest, ManifestStatus, Presence, RecorderInfo, Segment, Track, TrackStatus,
+};
+use super::opus::{read_audio_packets, stream_serial, OggOpusWriter, SILENCE_FRAME};
 use super::testing::{MemorySink, MemoryWriter};
 use super::{
     FsSink, ObjectKey, RecordingError, RecordingSink, SinkError, RECORDER_APP_NAME,
@@ -71,6 +75,37 @@ impl RecordingSink for PanicOnceSink {
     async fn create(&self, key: &ObjectKey) -> Result<MemoryWriter, SinkError> {
         if !self.panicked.swap(true, Ordering::SeqCst) {
             panic!("injected sink panic");
+        }
+        self.inner.create(key).await
+    }
+
+    async fn delete_prefix(&self, prefix: &ObjectKey) -> Result<(), SinkError> {
+        self.inner.delete_prefix(prefix).await
+    }
+}
+
+#[derive(Clone)]
+struct GatedSink {
+    inner: MemorySink,
+    entered: Arc<Notify>,
+    gate: Arc<Semaphore>,
+}
+
+impl RecordingSink for GatedSink {
+    type Writer = MemoryWriter;
+
+    async fn put(&self, key: &ObjectKey, body: Bytes) -> Result<(), SinkError> {
+        self.inner.put(key, body).await
+    }
+
+    async fn get(&self, key: &ObjectKey) -> Result<Bytes, SinkError> {
+        self.inner.get(key).await
+    }
+
+    async fn create(&self, key: &ObjectKey) -> Result<MemoryWriter, SinkError> {
+        self.entered.notify_one();
+        if let Ok(permit) = self.gate.acquire().await {
+            permit.forget();
         }
         self.inner.create(key).await
     }
@@ -673,4 +708,108 @@ async fn supervisor_panic_frees_the_recording() {
         server.start_recording(ROOM).await.map(|_| ()).ok(),
         Some(())
     );
+}
+
+async fn interrupted(sink: &MemorySink, who: ParticipantId, audio: &[Vec<u8>]) -> RecordingId {
+    let rid = RecordingId::random();
+    let mut ogg = OggOpusWriter::new(stream_serial(who));
+    for packet in audio {
+        ogg.push(packet, 960).unwrap();
+    }
+    let key = chunk_key(rid, who, 0, 0);
+    sink.put(&key, Bytes::from(ogg.finish().unwrap()))
+        .await
+        .unwrap();
+    let manifest = Manifest {
+        version: 1,
+        recording_id: rid,
+        room_id: ROOM.into(),
+        status: ManifestStatus::Recording,
+        started_at: "2025-12-01T12:00:00.000Z".into(),
+        ended_at: None,
+        duration_ms: 20 * audio.len() as u64,
+        stop_reason: None,
+        interrupted: false,
+        recorder: RecorderInfo {
+            app_id: ParticipantId::random(),
+            fingerprint: "12345".into(),
+        },
+        failure: None,
+        dropped_packets: 0,
+        tracks: vec![Track {
+            participant_id: who,
+            display_name: None,
+            role: Role::Member,
+            status: TrackStatus::Ok,
+            e2ee: false,
+            file: None,
+            duration_ms: 0,
+            first_decrypted_ms: Some(0),
+            presence: vec![Presence {
+                from_ms: 0,
+                to_ms: None,
+            }],
+            packets: audio.len() as u64,
+            discarded_packets: 0,
+            lost_ms: 0,
+            segments: vec![Segment {
+                index: 0,
+                start_ms: 0,
+                chunks: vec![Chunk {
+                    key,
+                    samples: 960 * audio.len() as u64,
+                }],
+            }],
+        }],
+        events: Vec::new(),
+    };
+    sink.put(
+        &manifest_key(rid),
+        Bytes::from(serde_json::to_vec(&manifest).unwrap()),
+    )
+    .await
+    .unwrap();
+    rid
+}
+
+#[tokio::test]
+async fn concurrent_finalisation_of_one_recording_is_refused() {
+    let sink = GatedSink {
+        inner: MemorySink::default(),
+        entered: Arc::new(Notify::new()),
+        gate: Arc::new(Semaphore::new(0)),
+    };
+    let handle = sink.clone();
+    let server = server(move |b| roles(b).recording_sink(sink)).await;
+    let who = ParticipantId::random();
+    let audio: Vec<Vec<u8>> = (0..50u8).map(|n| vec![0x78, n]).collect();
+    let rid = interrupted(&handle.inner, who, &audio).await;
+    let key = format!("{rid}/manifest.json");
+    let recordings = server.recordings();
+    let first_key = key.clone();
+    let first = tokio::spawn(async move { recordings.finalize(&first_key).await });
+    timeout(Duration::from_secs(5), handle.entered.notified())
+        .await
+        .expect("first finalisation never reached the sink");
+    let second = timeout(Duration::from_secs(5), server.finalize_recording(&key))
+        .await
+        .expect("second finalisation was not refused");
+    assert!(
+        matches!(&second, Err(RecordingError::Busy(k)) if k.as_str() == key),
+        "{second:?}"
+    );
+    handle.gate.add_permits(Semaphore::MAX_PERMITS);
+    let manifest = timeout(Duration::from_secs(5), first)
+        .await
+        .expect("first finalisation never finished")
+        .unwrap()
+        .unwrap();
+    assert_eq!(manifest.status, ManifestStatus::Complete);
+    let bytes = handle
+        .inner
+        .object(track_key(rid, who).as_str())
+        .expect("file");
+    assert_eq!(read_audio_packets(bytes).unwrap(), audio);
+    let again = server.finalize_recording(&key).await.unwrap();
+    assert_eq!(again, manifest);
 }
