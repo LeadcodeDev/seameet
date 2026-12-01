@@ -5,6 +5,7 @@ import { ErrorBoundary } from '@/components/ErrorBoundary'
 import { VideoGrid } from '@/components/VideoGrid'
 import { ControlBar } from '@/components/ControlBar'
 import { ChatPanel } from '@/components/ChatPanel'
+import { RecordingBanner } from '@/components/RecordingBanner'
 import { useRoomSession } from '@/hooks/useRoomSession'
 import { getAuthToken } from '@/lib/auth'
 
@@ -18,6 +19,8 @@ function RoomContent() {
     roomId,
     reconnecting,
     fatalError,
+    recordingNotice,
+    dismissRecordingNotice,
     leave,
   } = useCall()
   const [chatOpen, setChatOpen] = useState(false)
@@ -71,6 +74,26 @@ function RoomContent() {
           className="bg-amber-500/10 border-b border-amber-500/30 px-4 py-2 text-sm text-amber-700 dark:text-amber-400 text-center"
         >
           Connexion perdue, tentative de reconnexion…
+        </div>
+      )}
+
+      <RecordingBanner />
+
+      {recordingNotice && (
+        <div
+          data-testid="recording-notice"
+          className="flex items-center justify-center gap-3 bg-amber-500/10 border-b border-amber-500/30 px-4 py-2 text-sm text-amber-700 dark:text-amber-400"
+        >
+          <span>{recordingNotice}</span>
+          <button
+            data-testid="btn-dismiss-recording-notice"
+            type="button"
+            aria-label="Dismiss"
+            className="underline"
+            onClick={dismissRecordingNotice}
+          >
+            Dismiss
+          </button>
         </div>
       )}
 

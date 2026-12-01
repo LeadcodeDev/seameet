@@ -1,3 +1,5 @@
+export interface RoomRecording { recording_id: string; elapsed_ms: number }
+
 export interface AppStatus { id: string; name: string; purpose: string }
 
 export type SignalingMessage =
@@ -32,7 +34,12 @@ export type SignalingMessage =
       }>;
       e2ee_required?: boolean;
       apps?: AppStatus[];
+      recording?: RoomRecording;
     }
+  | { type: 'start_recording'; from: string; room_id: string }
+  | { type: 'stop_recording'; from: string; room_id: string }
+  | { type: 'recording_started'; room_id: string; recording: RoomRecording }
+  | { type: 'recording_stopped'; room_id: string; recording_id: string; reason: 'stopped' | 'room_closed' | 'failed' }
   | { type: 'app_attached'; room_id: string; app: AppStatus }
   | { type: 'app_detached'; room_id: string; app_id: string }
   | { type: 'e2ee_public_key'; from: string; room_id: string; public_key: string; identity_key?: string; signature?: string }
