@@ -208,7 +208,7 @@ let manifest = server.finalize_recording(&format!("{id}/manifest.json")).await?;
   use seameet::recording::{S3Sink, S3SinkConfig};
 
   let sink = S3Sink::new(S3SinkConfig {
-      bucket: "recordings".into(),
+      bucket: "seameet".into(),
       region: "us-east-1".into(),
       endpoint: Some("http://127.0.0.1:9000".into()),
       access_key_id: "seameet".into(),

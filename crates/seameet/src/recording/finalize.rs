@@ -972,13 +972,24 @@ mod tests {
 
     #[tokio::test]
     async fn failed_write_aborts_the_file_and_keeps_the_recording() {
-        let sink = Faulty::new(0, false);
+        let sink = Faulty::new(2, false);
         let rid = RecordingId::random();
-        let m = two_speakers(&sink.inner, rid).await;
+        let long = store_chunk(&sink.inner, rid, a(), 0, 0, &vec![vec![0x78; 200]; 1000]).await;
+        let short = store_chunk(&sink.inner, rid, b(), 0, 0, &voices(50)).await;
+        let m = manifest(
+            rid,
+            20_000,
+            vec![
+                track(a(), vec![segment(0, 0, vec![long])]),
+                track(b(), vec![segment(0, 0, vec![short])]),
+            ],
+        );
         let key = stored_manifest(&sink.inner, &m).await;
         let result = finalize_from_key(&sink, &key).await;
         assert!(matches!(result, Err(FinalizeError::Sink(_))));
         assert!(sink.aborted.load(Ordering::Relaxed));
+        assert_eq!(sink.writes_left.load(Ordering::Relaxed), 0);
+        assert_eq!(sink.inner.write_count(), 2);
         for who in [a(), b()] {
             assert!(sink.inner.object(track_key(rid, who).as_str()).is_none());
         }

@@ -176,7 +176,7 @@ impl SegmentLimit {
             warn!(
                 %participant,
                 refused = self.refused,
-                "too many new recording segments, packets discarded"
+                "too many new recording segments, audio appended to the current one"
             );
             self.warned_at = Some(at);
         }
@@ -358,6 +358,25 @@ impl TrackState {
         });
     }
 
+    fn reanchor(&mut self, packet: &TappedPacket, at: Instant) -> bool {
+        let Some(seg) = self.segment.as_mut() else {
+            return false;
+        };
+        let d = i64::from(packet.rtp_ts.wrapping_sub(seg.last_rtp) as i32);
+        let wall = signed_ms(seg.anchor_at, at).max(0).unsigned_abs() * SAMPLES_PER_MS;
+        let rtp = if seg.ssrc == packet.ssrc && d > 0 {
+            seg.elapsed + d.unsigned_abs()
+        } else {
+            seg.cursor
+        };
+        seg.elapsed = rtp.min(wall).max(seg.cursor);
+        if let Some(anchor) = at.checked_sub(Duration::from_millis(seg.elapsed / SAMPLES_PER_MS)) {
+            seg.anchor_at = seg.anchor_at.max(anchor);
+        }
+        seg.ssrc = packet.ssrc;
+        true
+    }
+
     fn write(
         &mut self,
         id: RecordingId,
@@ -392,11 +411,12 @@ impl TrackState {
             _ => true,
         };
         if restart {
-            if !self.limit.admit(self.pid, at) {
+            if self.limit.admit(self.pid, at) {
+                self.start_segment(id, packet.ssrc, t, at, closed);
+            } else if !self.reanchor(packet, at) {
                 self.discarded += 1;
                 return;
             }
-            self.start_segment(id, packet.ssrc, t, at, closed);
         }
         let Some(seg) = self.segment.as_mut() else {
             return;
@@ -1203,8 +1223,20 @@ mod tests {
         let (m, out) = f.finish(62_000);
         let flooded = track(&m, a());
         assert_eq!(flooded.segments.len(), SEGMENT_CAP + 1);
-        assert_eq!(flooded.packets, SEGMENT_CAP as u64 + 1);
-        assert_eq!(flooded.discarded_packets, 200 - SEGMENT_CAP as u64);
+        assert_eq!(flooded.packets, 201);
+        assert_eq!(flooded.discarded_packets, 0);
+        let puts = chunks(&out)
+            .iter()
+            .filter(|(k, _)| k.contains(&a().to_string()))
+            .count();
+        assert!(puts <= SEGMENT_CAP + 1, "{puts} chunks");
+        let end = flooded
+            .segments
+            .iter()
+            .map(|s| s.start_ms + s.chunks.iter().map(|c| c.samples).sum::<u64>() / 48)
+            .max()
+            .expect("segments");
+        assert!(end <= 62_000, "recorded end {end} ms");
         let honest = track(&m, b());
         assert_eq!(honest.segments.len(), 1);
         assert_eq!(honest.packets, 200);
@@ -1215,6 +1247,42 @@ mod tests {
             .flat_map(|(_, packets)| packets)
             .collect();
         assert_eq!(audio, (0..200u8).map(opus).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn bursty_link_keeps_all_audio_past_the_segment_cap() {
+        let mut f = Fixture::new(false);
+        f.roster(0, vec![member(a(), false, false)]);
+        let mut wall = 0;
+        let mut rtp = 0u32;
+        let mut sent = Vec::new();
+        for _ in 0..15 {
+            for _ in 0..50 {
+                f.pkt(a(), 1, rtp, wall, opus(sent.len() as u8));
+                sent.push(opus(sent.len() as u8));
+                rtp = rtp.wrapping_add(960);
+                wall += 20;
+            }
+            wall += 1_500;
+            for _ in 0..75 {
+                f.pkt(a(), 1, rtp, wall, opus(sent.len() as u8));
+                sent.push(opus(sent.len() as u8));
+                rtp = rtp.wrapping_add(960);
+                wall += 1;
+            }
+        }
+        assert!(wall < 60_000, "{wall}");
+        let (m, out) = f.finish(wall + 100);
+        let t = track(&m, a());
+        assert_eq!(t.segments.len(), SEGMENT_CAP);
+        assert_eq!(t.packets, sent.len() as u64);
+        assert_eq!(t.discarded_packets, 0);
+        let audio: Vec<Vec<u8>> = chunks(&out)
+            .into_iter()
+            .flat_map(|(_, packets)| packets)
+            .filter(|p| p.as_slice() != SILENCE_FRAME)
+            .collect();
+        assert_eq!(audio, sent);
     }
 
     #[test]
