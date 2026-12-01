@@ -2782,7 +2782,6 @@ mod tests {
                 SdpMessage::VideoConfigChanged { .. } => "config",
                 SdpMessage::ScreenShareStarted { .. } => "screen_start",
                 SdpMessage::ScreenShareStopped { .. } => "screen_stop",
-                SdpMessage::PeerLeft { .. } => "left",
                 SdpMessage::RoomStatus { .. } => "room_status",
                 _ => "other",
             })

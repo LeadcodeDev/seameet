@@ -936,11 +936,12 @@ async fn drain_outputs(
                     info!(participant = %pid, bitrate_bps, "BWE estimate");
                     if last_bwe_notify.elapsed() >= Duration::from_secs(2) {
                         *last_bwe_notify = Instant::now();
-                        let msg = serde_json::json!({
-                            "type": "bwe_update",
-                            "max_bitrate_bps": bitrate_bps,
-                        });
-                        let _ = ws_tx.send(msg.to_string());
+                        let msg = SdpMessage::BweUpdate {
+                            max_bitrate_bps: bitrate_bps,
+                        };
+                        if let Ok(json) = serde_json::to_string(&msg) {
+                            let _ = ws_tx.send(json);
+                        }
                     }
                 }
                 Event::KeyframeRequest(_) => {
