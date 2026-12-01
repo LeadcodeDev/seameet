@@ -36,6 +36,9 @@ pub(crate) const RESYNC_MS: i64 = 1_000;
 const RESYNC: u64 = RESYNC_MS.unsigned_abs();
 pub(crate) const SEGMENT_CAP: usize = 10;
 pub(crate) const SEGMENT_WINDOW: Duration = Duration::from_secs(60);
+pub(crate) const EVENTS_PER_TRACK: usize = 256;
+pub(crate) const PRESENCE_PER_TRACK: usize = 64;
+pub(crate) const MANIFEST_EVERY: Duration = Duration::from_secs(10);
 
 const TOKEN_COST: u64 = 1_000;
 const TOKEN_CAP: u64 = 5_000;
@@ -55,8 +58,8 @@ pub(crate) enum IngestOutput {
     Chunk {
         key: ObjectKey,
         bytes: Bytes,
-        manifest: Bytes,
     },
+    Manifest(Bytes),
     Undecryptable {
         participant: ParticipantId,
         display_name: Option<String>,
@@ -252,6 +255,7 @@ struct TrackState {
     present: bool,
     audio_muted: bool,
     presence: Vec<Presence>,
+    events: usize,
     first_e2ee_at: Option<Instant>,
     first_decrypted_ms: Option<u64>,
     warned: bool,
@@ -275,6 +279,7 @@ impl TrackState {
             present: false,
             audio_muted: false,
             presence: Vec::new(),
+            events: 0,
             first_e2ee_at: None,
             first_decrypted_ms: None,
             warned: false,
@@ -305,6 +310,27 @@ impl TrackState {
             participant: self.pid,
             display_name: self.display_name.clone(),
         })
+    }
+
+    fn open_presence(&mut self, t: u64) {
+        self.present = true;
+        let full = self.presence.len() >= PRESENCE_PER_TRACK;
+        match self.presence.last_mut() {
+            Some(last) if full => last.to_ms = None,
+            _ => self.presence.push(Presence {
+                from_ms: t,
+                to_ms: None,
+            }),
+        }
+    }
+
+    fn record(&mut self, events: &mut Vec<Event>, t: u64, kind: EventKind) {
+        if self.events < EVENTS_PER_TRACK {
+            events.push(event(t, kind, self.pid));
+        } else if self.events == EVENTS_PER_TRACK {
+            warn!(participant = %self.pid, "recording events capped");
+        }
+        self.events = self.events.saturating_add(1);
     }
 
     fn close_presence(&mut self, t: u64) {
@@ -535,17 +561,21 @@ pub(crate) struct Ingest<D: Decrypt> {
     events: Vec<Event>,
     last_ms: u64,
     failures: Bucket,
+    dirty: bool,
+    manifest_at: Instant,
 }
 
 impl<D: Decrypt> Ingest<D> {
     pub(crate) fn new(decryptor: D, meta: RecordingMeta) -> Self {
         Self {
             decryptor,
+            manifest_at: meta.started,
             meta,
             tracks: BTreeMap::new(),
             events: Vec::new(),
             last_ms: 0,
             failures: Bucket::new(),
+            dirty: false,
         }
     }
 
@@ -610,14 +640,10 @@ impl<D: Decrypt> Ingest<D> {
             track.e2ee = status.e2ee;
             track.described = true;
             if !track.present {
-                track.present = true;
-                track.presence.push(Presence {
-                    from_ms: t,
-                    to_ms: None,
-                });
-                self.events.push(event(t, EventKind::Join, status.id));
+                track.open_presence(t);
+                track.record(&mut self.events, t, EventKind::Join);
                 if status.audio_muted {
-                    self.events.push(event(t, EventKind::Mute, status.id));
+                    track.record(&mut self.events, t, EventKind::Mute);
                 }
             } else if track.audio_muted != status.audio_muted {
                 let kind = if status.audio_muted {
@@ -625,7 +651,7 @@ impl<D: Decrypt> Ingest<D> {
                 } else {
                     EventKind::Unmute
                 };
-                self.events.push(event(t, kind, status.id));
+                track.record(&mut self.events, t, kind);
             }
             track.audio_muted = status.audio_muted;
         }
@@ -633,7 +659,7 @@ impl<D: Decrypt> Ingest<D> {
         for track in self.tracks.values_mut() {
             if track.present && !seen.contains(&track.pid) {
                 track.close_presence(t);
-                self.events.push(event(t, EventKind::Leave, track.pid));
+                track.record(&mut self.events, t, EventKind::Leave);
             }
             if track
                 .chunk_opened_at()
@@ -644,6 +670,7 @@ impl<D: Decrypt> Ingest<D> {
             out.extend(track.check_undecryptable(roster.at));
         }
         self.emit(closed, out);
+        self.flush(roster.at, out);
     }
 
     pub(crate) fn finish(mut self, at: Instant, out: &mut Vec<IngestOutput>) -> Manifest {
@@ -668,16 +695,21 @@ impl<D: Decrypt> Ingest<D> {
         t
     }
 
-    fn emit(&self, closed: Closed, out: &mut Vec<IngestOutput>) {
-        if closed.is_empty() {
-            return;
+    fn emit(&mut self, closed: Closed, out: &mut Vec<IngestOutput>) {
+        self.dirty |= !closed.is_empty();
+        out.extend(
+            closed
+                .into_iter()
+                .map(|(key, bytes)| IngestOutput::Chunk { key, bytes }),
+        );
+    }
+
+    fn flush(&mut self, at: Instant, out: &mut Vec<IngestOutput>) {
+        if self.dirty && at.saturating_duration_since(self.manifest_at) >= MANIFEST_EVERY {
+            self.dirty = false;
+            self.manifest_at = at;
+            out.push(IngestOutput::Manifest(self.manifest_json()));
         }
-        let manifest = self.manifest_json();
-        out.extend(closed.into_iter().map(|(key, bytes)| IngestOutput::Chunk {
-            key,
-            bytes,
-            manifest: manifest.clone(),
-        }));
     }
 
     fn snapshot(&self) -> Manifest {
@@ -867,7 +899,7 @@ mod tests {
                     key.as_str().to_owned(),
                     read_audio_packets(bytes.clone()).expect("ogg"),
                 )),
-                IngestOutput::Undecryptable { .. } => None,
+                IngestOutput::Manifest(_) | IngestOutput::Undecryptable { .. } => None,
             })
             .collect()
     }
@@ -876,7 +908,7 @@ mod tests {
         out.iter()
             .filter_map(|o| match o {
                 IngestOutput::Undecryptable { participant, .. } => Some(*participant),
-                IngestOutput::Chunk { .. } => None,
+                IngestOutput::Chunk { .. } | IngestOutput::Manifest(_) => None,
             })
             .collect()
     }
@@ -1024,13 +1056,14 @@ mod tests {
             let expected = usize::from(i >= 2999);
             assert_eq!(f.out.len(), expected, "after packet {}", i + 1);
         }
-        let IngestOutput::Chunk { key, manifest, .. } = &f.out[0] else {
+        let IngestOutput::Chunk { key, .. } = &f.out[0] else {
             panic!("expected a chunk");
         };
         assert!(key.as_str().ends_with("-0/00000.opus"));
-        let text = std::str::from_utf8(manifest).expect("utf8");
+        let manifest = f.ingest.manifest_json();
+        let text = std::str::from_utf8(&manifest).expect("utf8");
         assert!(text.contains("\"status\":\"recording\""));
-        let parsed: Manifest = serde_json::from_slice(manifest).expect("manifest");
+        let parsed: Manifest = serde_json::from_slice(&manifest).expect("manifest");
         assert_eq!(
             track(&parsed, a()).segments[0].chunks,
             vec![Chunk {
@@ -1564,5 +1597,76 @@ mod tests {
         assert_eq!(track(&m, a()).presence[0].to_ms, Some(2_500));
         assert_eq!(m.duration_ms, 2_500);
         assert_eq!(m.ended_at.as_deref(), Some("1970-01-01T00:00:02.500Z"));
+    }
+
+    fn manifests(out: &[IngestOutput]) -> Vec<Manifest> {
+        out.iter()
+            .filter_map(|o| match o {
+                IngestOutput::Manifest(manifest) => {
+                    Some(serde_json::from_slice(manifest).expect("manifest"))
+                }
+                IngestOutput::Chunk { .. } | IngestOutput::Undecryptable { .. } => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mute_churn_keeps_the_manifest_bounded() {
+        let mut f = Fixture::new(false);
+        let hours = 3 * 3_600_000;
+        for t in (0..hours).step_by(500) {
+            let muted = (t / 500) % 2 == 1;
+            f.roster(t, vec![member(a(), false, muted)]);
+        }
+        let m = f.manifest();
+        let of_a = m.events.iter().filter(|e| e.participant_id == a()).count();
+        assert!(of_a <= EVENTS_PER_TRACK, "{of_a}");
+        assert!(f.ingest.manifest_json().len() < 64 * 1024);
+    }
+
+    #[test]
+    fn rejoin_churn_keeps_presence_bounded() {
+        let mut f = Fixture::new(false);
+        for i in 0..10_000u64 {
+            f.roster(i * 1_000, vec![member(a(), false, false)]);
+            f.roster(i * 1_000 + 500, vec![]);
+        }
+        f.roster(10_000_000, vec![member(a(), false, false)]);
+        let m = f.manifest();
+        let presence = &track(&m, a()).presence;
+        assert!(presence.len() <= PRESENCE_PER_TRACK);
+        assert_eq!(presence[0].from_ms, 0);
+        assert_eq!(presence.last().map(|p| p.to_ms), Some(None));
+    }
+
+    #[test]
+    fn manifest_is_uploaded_at_most_once_per_interval() {
+        let mut f = Fixture::new(false);
+        let everyone: Vec<_> = (1..=20).map(|n| member(pid(n), false, false)).collect();
+        f.roster(0, everyone.clone());
+        let mut sent = 0;
+        for t in (0..150_000u64).step_by(250) {
+            if sent < 20 && t == sent * 3_000 {
+                sent += 1;
+                f.pkt(pid(u128::from(sent)), 1, 0, t, opus(0));
+            }
+            f.roster(t, everyone.clone());
+        }
+        assert_eq!(chunks(&f.out).len(), 20);
+        let uploads = manifests(&f.out);
+        let interval = millis(MANIFEST_EVERY);
+        assert!(
+            uploads.len() as u64 <= 150_000 / interval + 1,
+            "{}",
+            uploads.len()
+        );
+        let last = uploads.last().expect("manifest");
+        let listed: usize = last
+            .tracks
+            .iter()
+            .flat_map(|t| &t.segments)
+            .map(|s| s.chunks.len())
+            .sum();
+        assert_eq!(listed, 20);
     }
 }
