@@ -93,6 +93,8 @@ impl ConnectionHandler {
     }
 }
 
+const DEFAULT_AUTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 // ── ClosureHooks<H> ─────────────────────────────────────────────────
 
 pub(crate) struct ClosureHooks<H: SignalingHooks> {
@@ -107,6 +109,7 @@ pub(crate) struct ClosureHooks<H: SignalingHooks> {
     max_display_name_len: Option<usize>,
     require_e2ee: bool,
     e2ee_join_timeout: Option<std::time::Duration>,
+    auth_timeout: std::time::Duration,
 }
 
 impl<H: SignalingHooks> SignalingHooks for ClosureHooks<H> {
@@ -116,14 +119,19 @@ impl<H: SignalingHooks> SignalingHooks for ClosureHooks<H> {
         room_id: &str,
         token: Option<&str>,
     ) -> Result<Admission, String> {
-        let result = match &self.auth_fn {
-            Some(f) => f(room_id.to_owned(), token.map(str::to_owned)).await,
-            None => {
-                self.inner
-                    .on_authenticate(participant, room_id, token)
-                    .await
+        let hook = async {
+            match &self.auth_fn {
+                Some(f) => f(room_id.to_owned(), token.map(str::to_owned)).await,
+                None => {
+                    self.inner
+                        .on_authenticate(participant, room_id, token)
+                        .await
+                }
             }
         };
+        let result = tokio::time::timeout(self.auth_timeout, hook)
+            .await
+            .unwrap_or_else(|_| Err("authentication timed out".to_owned()));
         let result = match result {
             Ok(Admission {
                 identity: Some(identity),
@@ -276,6 +284,7 @@ pub struct SeaMeetServerBuilder {
     connection_fn: Option<ConnectionFn>,
     require_e2ee: bool,
     e2ee_join_timeout: Option<std::time::Duration>,
+    auth_timeout: std::time::Duration,
     listener: bool,
     max_connections: usize,
     #[cfg(feature = "system-apps")]
@@ -305,6 +314,7 @@ impl SeaMeetServerBuilder {
             connection_fn: None,
             require_e2ee: false,
             e2ee_join_timeout: None,
+            auth_timeout: DEFAULT_AUTH_TIMEOUT,
             listener: true,
             max_connections: crate::signaling::ws_listener::DEFAULT_MAX_CONNECTIONS,
             #[cfg(feature = "system-apps")]
@@ -409,6 +419,11 @@ impl SeaMeetServerBuilder {
         Fut: Future<Output = Result<Admission, String>> + Send + 'static,
     {
         self.auth_fn = Some(Box::new(move |room, token| Box::pin(f(room, token))));
+        self
+    }
+
+    pub fn auth_timeout(mut self, dur: std::time::Duration) -> Self {
+        self.auth_timeout = dur;
         self
     }
 
@@ -543,6 +558,7 @@ impl SeaMeetServerBuilder {
             max_display_name_len: self.max_display_name_len,
             require_e2ee: self.require_e2ee,
             e2ee_join_timeout: self.e2ee_join_timeout,
+            auth_timeout: self.auth_timeout,
         });
 
         let listener = if self.listener {
@@ -913,6 +929,30 @@ pub(crate) mod tests {
             first_join_reply(&server, 8).await,
             SdpMessage::Error { code: 401, .. }
         ));
+        server.shutdown_handle().shutdown();
+    }
+
+    #[tokio::test]
+    async fn test_auth_hook_is_bounded_and_reported() {
+        let server = SeaMeetServer::builder()
+            .without_listener()
+            .udp_port(0)
+            .auth_timeout(Duration::from_millis(100))
+            .on_authenticate(|_room, _token| std::future::pending())
+            .build()
+            .await
+            .unwrap();
+        let mut events = server.events();
+
+        assert!(matches!(
+            first_join_reply(&server, 7).await,
+            SdpMessage::Error { code: 401, ref message } if message == "unauthorized"
+        ));
+        let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .expect("no event")
+            .unwrap();
+        assert!(matches!(event, ServerEvent::AuthRejected { .. }));
         server.shutdown_handle().shutdown();
     }
 

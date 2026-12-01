@@ -16,7 +16,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use crate::domain::ParticipantId;
-use crate::signaling::engine::{broadcast_room_status, SignalingHooks, SignalingState, WsSink};
+use crate::signaling::engine::{
+    broadcast_room_status, clip, SignalingHooks, SignalingState, WsSink,
+};
 use crate::signaling::SdpMessage;
 use dashmap::DashMap;
 use media::*;
@@ -319,7 +321,7 @@ impl SignalingHooks for SfuServer {
                 let offer = match SdpOffer::from_sdp_string(&sdp) {
                     Ok(o) => o,
                     Err(e) => {
-                        warn!("bad SDP offer: {e}");
+                        warn!(error = ?clip(&e.to_string()), "bad SDP offer");
                         send_offer_error(self_tx, 400, "invalid SDP offer");
                         return true;
                     }
@@ -328,7 +330,7 @@ impl SignalingHooks for SfuServer {
                 let answer = match rtc.sdp_api().accept_offer(offer) {
                     Ok(a) => a,
                     Err(e) => {
-                        warn!("accept_offer failed: {e}");
+                        warn!(error = ?clip(&e.to_string()), "accept_offer failed");
                         send_offer_error(self_tx, 400, "offer not accepted");
                         return true;
                     }
