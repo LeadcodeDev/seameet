@@ -696,11 +696,6 @@ impl SignalingHooks for SfuServer {
                 }
 
                 {
-                    let mut r = self.rooms.write().await;
-                    r.entry(room_id.clone()).or_insert_with(RoomState::new);
-                }
-
-                {
                     let mut sess = self.sessions.write().await;
                     sess.insert(
                         pid,
@@ -709,6 +704,11 @@ impl SignalingHooks for SfuServer {
                             current_room_id: Some(room_id.clone()),
                         },
                     );
+                }
+
+                {
+                    let mut r = self.rooms.write().await;
+                    r.entry(room_id.clone()).or_insert_with(RoomState::new);
                 }
 
                 {
@@ -737,10 +737,17 @@ impl SignalingHooks for SfuServer {
         affected_rooms: &[(String, bool)],
         state: &Arc<RwLock<SignalingState>>,
     ) {
+        let session = {
+            let mut sessions = self.sessions.write().await;
+            if state.read().await.connection_gen(&pid).is_some() {
+                return;
+            }
+            sessions.remove(&pid)
+        };
         self.routes.retain(|_, v| *v != pid);
         self.all_peers.write().await.remove(&pid);
 
-        for (room_id, room_empty) in affected_rooms {
+        for (room_id, _) in affected_rooms {
             let room_peers = {
                 let rooms = self.rooms.read().await;
                 rooms.get(room_id).map(|r| Arc::clone(&r.peers))
@@ -763,25 +770,30 @@ impl SignalingHooks for SfuServer {
                 }
                 room_peers.write().await.remove(&pid);
             }
-            if *room_empty {
-                let mut rooms = self.rooms.write().await;
-                rooms.remove(room_id);
-                self.taps.remove_if(room_id, |_, t| !t.is_active());
-            }
+            self.remove_room_if_unused(room_id, state).await;
         }
 
-        let session = self.sessions.write().await.remove(&pid);
         if let Some(room_id) = session.and_then(|s| s.current_room_id) {
-            let signaling_empty = state.read().await.room(&room_id).is_none();
-            let mut rooms = self.rooms.write().await;
-            let media_empty = match rooms.get(&room_id) {
-                Some(room) => room.peers.read().await.is_empty(),
-                None => false,
-            };
-            if signaling_empty && media_empty {
-                rooms.remove(&room_id);
-                self.taps.remove_if(&room_id, |_, t| !t.is_active());
-            }
+            self.remove_room_if_unused(&room_id, state).await;
+        }
+    }
+}
+
+impl SfuServer {
+    async fn remove_room_if_unused(&self, room_id: &str, state: &RwLock<SignalingState>) {
+        let mut rooms = self.rooms.write().await;
+        if !rooms.contains_key(room_id) || state.read().await.room(room_id).is_some() {
+            return;
+        }
+        let in_use = self
+            .sessions
+            .read()
+            .await
+            .values()
+            .any(|s| s.current_room_id.as_deref() == Some(room_id));
+        if !in_use {
+            rooms.remove(room_id);
+            self.taps.remove_if(room_id, |_, t| !t.is_active());
         }
     }
 }
@@ -1755,6 +1767,53 @@ mod tests {
 
         assert!(!ctx.hooks.rooms.read().await.contains_key("r"));
         assert!(ctx.state.read().await.room("r").is_none());
+    }
+
+    #[tokio::test]
+    async fn late_disconnect_of_a_refreshed_peer_keeps_its_new_session() {
+        let ctx = TestCtx::new().await;
+        let (mut old, _ho) = ctx.connect_peer();
+        join_and_register(&ctx, &mut old, pid(1), "r").await;
+        let affected = ctx.state.write().await.disconnect(&pid(1));
+        assert_eq!(affected, vec![("r".to_owned(), true)]);
+
+        let (mut new, _hn) = ctx.connect_peer();
+        new.send(&SdpMessage::Join {
+            participant: pid(1),
+            room_id: "r".into(),
+            display_name: None,
+            token: None,
+        });
+        assert!(matches!(
+            new.recv_skip_status().await,
+            SdpMessage::Ready { .. }
+        ));
+
+        ctx.hooks.on_disconnect(pid(1), &affected, &ctx.state).await;
+        assert!(ctx.hooks.room_media_for(&pid(1)).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn late_disconnect_keeps_a_room_rejoined_under_a_new_id() {
+        let ctx = TestCtx::new().await;
+        let (mut old, _ho) = ctx.connect_peer();
+        join_and_register(&ctx, &mut old, pid(1), "r").await;
+        let affected = ctx.state.write().await.disconnect(&pid(1));
+
+        let (mut new, _hn) = ctx.connect_peer();
+        new.send(&SdpMessage::Join {
+            participant: pid(2),
+            room_id: "r".into(),
+            display_name: None,
+            token: None,
+        });
+        assert!(matches!(
+            new.recv_skip_status().await,
+            SdpMessage::Ready { .. }
+        ));
+
+        ctx.hooks.on_disconnect(pid(1), &affected, &ctx.state).await;
+        assert!(ctx.hooks.room_media_for(&pid(2)).await.is_some());
     }
 
     async fn next_error_code(peer: &mut TestPeer) -> u16 {
