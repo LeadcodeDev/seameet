@@ -16,6 +16,10 @@ const RECOVERY_INTERVAL_MS = 3000
 /** Maximum number of re-broadcast attempts per stuck peer before giving up. */
 const MAX_RECOVERY_ATTEMPTS = 5
 
+/** How long after distributing a rotated sender key we start encrypting
+ *  media with it, so peers have installed it before the first frame. */
+export const KEY_SWITCH_DELAY_MS = 1500
+
 // ── Types ──────────────────────────────────────────────────────────────
 
 export interface E2EEPeerState {
@@ -447,36 +451,23 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
     const interval = setInterval(async () => {
       if (!senderKeyRawRef.current) return
 
-      // 1. Generate new ECDH keypair (fresh entropy for PCS)
-      ecdhKeyPairRef.current = await generateECDHKeyPair()
-
-      // 2. Generate fresh random sender key (not derived from old key)
+      // 1. Fresh ECDH keypair and fresh random sender key (PCS).
+      const newKeyPair = await generateECDHKeyPair()
+      const newSenderKey = await generateSenderKey()
       const newKeyId = localKeyIdRef.current + 1
-      senderKeyRawRef.current = await generateSenderKey()
+
+      // 2. Re-derive the shared secrets from the peer public keys we already
+      //    hold, so the new sender key can be sent without waiting for peers.
+      const newSecrets = new Map<string, CryptoKey>()
+      for (const [peerId, peerPubKey] of peerPublicKeysRef.current) {
+        newSecrets.set(peerId, await deriveSharedSecret(newKeyPair.privateKey, peerPubKey))
+      }
+      ecdhKeyPairRef.current = newKeyPair
+      sharedSecretsRef.current = newSecrets
+      senderKeyRawRef.current = newSenderKey
       localKeyIdRef.current = newKeyId
       setLocalKeyId(newKeyId)
 
-      // 3. Set new key in worker
-      workerRef.current?.postMessage({
-        type: 'setKey',
-        participantId,
-        keyId: newKeyId,
-        rawKey: senderKeyRawRef.current,
-      })
-
-      // 4. Purge old keys after a delay
-      setTimeout(() => {
-        workerRef.current?.postMessage({
-          type: 'purgeOldKeys',
-          participantId,
-          keepKeyId: newKeyId,
-        })
-      }, 5000)
-
-      // 5. Clear old shared secrets (they used the old ECDH keypair)
-      sharedSecretsRef.current.clear()
-
-      // 6. Notify peers that a rotation occurred so they can mark our key stale.
       signalingRef.current.send({
         type: 'e2ee_key_rotation',
         from: participantId,
@@ -484,17 +475,37 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
         key_id: newKeyId,
       } as SignalingMessage)
 
-      // 7. Broadcast new public key — peers will:
-      //    a) Derive new shared secret (their private + our new public)
-      //    b) Respond with their public key
-      //    c) We re-derive shared secret and send new sender key
+      // 3. Peers derive the same secrets from our new public key, then
+      //    install the new sender key next to the one we still encrypt with.
       await broadcastPublicKey()
+      for (const peerId of roomMembersRef.current) {
+        await sendSenderKeyTo(peerId)
+      }
+
+      // 4. Switch media encryption once peers had time to install the key,
+      //    then drop the previous key.
+      setTimeout(() => {
+        if (localKeyIdRef.current !== newKeyId) return
+        workerRef.current?.postMessage({
+          type: 'setKey',
+          participantId,
+          keyId: newKeyId,
+          rawKey: newSenderKey,
+        })
+        setTimeout(() => {
+          workerRef.current?.postMessage({
+            type: 'purgeOldKeys',
+            participantId,
+            keepKeyId: newKeyId,
+          })
+        }, 5000)
+      }, KEY_SWITCH_DELAY_MS)
 
       console.log(`[E2EE] DH ratchet completed, new keyId=${newKeyId}`)
     }, 2 * 60 * 1000)
 
     return () => clearInterval(interval)
-  }, [enabled, participantId, roomId, broadcastPublicKey])
+  }, [enabled, participantId, roomId, broadcastPublicKey, sendSenderKeyTo])
 
   // ── Not-ready recovery watchdog ───────────────────────────────────
   //
@@ -536,6 +547,7 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
 
   // ── Handle E2EE signaling messages ─────────────────────────────────
 
+  const processSenderKeyRef = useRef<(senderId: string, encryptedKey: string, keyId: number) => Promise<void>>(async () => {})
   const processSenderKey = useCallback(async (
     senderId: string,
     encryptedKey: string,
@@ -584,9 +596,24 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
         room_id: roomId,
       } as SignalingMessage)
     } catch (e) {
-      console.error(`[E2EE] failed to decrypt sender key from ${senderId.slice(0, 8)}:`, e)
+      // The sender may have rotated its ECDH key: this key was sealed with a
+      // secret we derive only once its new public key is processed. Retry
+      // with a secret that changed meanwhile, otherwise hold it for the next
+      // public key.
+      const latest = sharedSecretsRef.current.get(senderId)
+      if (latest && latest !== sharedSecret) {
+        await processSenderKeyRef.current(senderId, encryptedKey, keyId)
+        return
+      }
+      const queue = pendingSenderKeysRef.current.get(senderId) ?? []
+      if (queue.length < PENDING_SENDER_KEY_CAP) {
+        queue.push({ encrypted_key: encryptedKey, key_id: keyId })
+        pendingSenderKeysRef.current.set(senderId, queue)
+      }
+      console.warn(`[E2EE] sender key from ${senderId.slice(0, 8)} not decryptable yet, held for the next public key:`, e)
     }
   }, [participantId, roomId, updatePeerStates])
+  processSenderKeyRef.current = processSenderKey
 
   const drainPendingSenderKeys = useCallback(async (senderId: string) => {
     const queue = pendingSenderKeysRef.current.get(senderId)
