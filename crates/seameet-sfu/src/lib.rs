@@ -1518,6 +1518,8 @@ mod tests {
             from: pid(1),
             room_id: "other".into(),
             public_key: "k".into(),
+            identity_key: None,
+            signature: None,
         });
         a.send(&SdpMessage::E2eeSenderKey {
             from: pid(1),

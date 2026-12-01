@@ -121,14 +121,56 @@ async function decryptSenderKey(sharedSecret: CryptoKey, encryptedBase64: string
   return crypto.subtle.decrypt({ name: 'AES-GCM', iv, tagLength: 128 }, sharedSecret, ciphertext)
 }
 
+const IDENTITY_KEY_PARAMS = { name: 'ECDSA', namedCurve: 'P-256' } as const
+const IDENTITY_SIGN_PARAMS = { name: 'ECDSA', hash: 'SHA-256' } as const
+
+function toBase64(bytes: ArrayBuffer | Uint8Array): string {
+  return btoa(String.fromCharCode(...new Uint8Array(bytes)))
+}
+
+function fromBase64(value: string): Uint8Array<ArrayBuffer> {
+  const binary = atob(value)
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+  return bytes
+}
+
+/** Bytes an identity key signs: the ephemeral ECDH public key, then the sender id. */
+export function publicKeySigningPayload(publicKeyBase64: string, from: string): Uint8Array<ArrayBuffer> {
+  const key = fromBase64(publicKeyBase64)
+  const id = new TextEncoder().encode(from)
+  const payload = new Uint8Array(key.length + id.length)
+  payload.set(key, 0)
+  payload.set(id, key.length)
+  return payload
+}
+
+async function verifySignedPublicKey(
+  identityKeyBase64: string,
+  signatureBase64: string,
+  publicKeyBase64: string,
+  from: string,
+): Promise<boolean> {
+  try {
+    const identityKey = await crypto.subtle.importKey(
+      'raw', fromBase64(identityKeyBase64), IDENTITY_KEY_PARAMS, false, ['verify'],
+    )
+    return await crypto.subtle.verify(
+      IDENTITY_SIGN_PARAMS, identityKey, fromBase64(signatureBase64),
+      publicKeySigningPayload(publicKeyBase64, from),
+    )
+  } catch {
+    return false
+  }
+}
+
 /**
- * Compute a safety number (fingerprint) from two public keys for identity verification.
- * The fingerprint is a SHA-256 hash of the sorted concatenation of both raw public keys,
- * displayed as groups of 5 digits (similar to Signal's Safety Numbers).
+ * Compute a safety number from two per-session identity keys.
+ * The fingerprint is a SHA-256 hash of the sorted concatenation of both raw keys,
+ * displayed as groups of 5 digits (similar to Signal's Safety Numbers). It does
+ * not change when the ephemeral ECDH keys rotate.
  */
-async function computeSafetyNumber(localPubKey: CryptoKey, remotePubKey: CryptoKey): Promise<string> {
-  const localRaw = new Uint8Array(await crypto.subtle.exportKey('raw', localPubKey))
-  const remoteRaw = new Uint8Array(await crypto.subtle.exportKey('raw', remotePubKey))
+async function computeSafetyNumber(localRaw: Uint8Array<ArrayBuffer>, remoteRaw: Uint8Array<ArrayBuffer>): Promise<string> {
 
   // Sort keys lexicographically so both sides compute the same fingerprint
   let first: Uint8Array, second: Uint8Array
@@ -193,6 +235,11 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
   const peerSenderKeysRef = useRef<Map<string, { raw: ArrayBuffer; keyId: number }>>(new Map())
   // Safety numbers per peer
   const safetyNumbersRef = useRef<Map<string, string>>(new Map())
+  // Per-session identity key: signs every ephemeral ECDH public key we send.
+  const identityKeyPairRef = useRef<CryptoKeyPair | null>(null)
+  const identityPublicRawRef = useRef<Uint8Array<ArrayBuffer> | null>(null)
+  // Identity key (base64) pinned per peer from its first valid public key.
+  const peerIdentitiesRef = useRef<Map<string, string>>(new Map())
   const [safetyNumbers, setSafetyNumbers] = useState<Map<string, string>>(new Map())
   // Sender-key messages received before our shared secret with the peer was
   // derived — either out-of-order arrival, or because handleMessage is async
@@ -293,6 +340,22 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
   // message silently (readyState gate), the server times out and kicks the
   // client with a 403 e2ee_required.
 
+  const signedPublicKeyMessage = useCallback(async (): Promise<SignalingMessage> => {
+    const publicKey = await exportPublicKey(ecdhKeyPairRef.current!.publicKey)
+    const signature = await crypto.subtle.sign(
+      IDENTITY_SIGN_PARAMS, identityKeyPairRef.current!.privateKey,
+      publicKeySigningPayload(publicKey, participantId),
+    )
+    return {
+      type: 'e2ee_public_key',
+      from: participantId,
+      room_id: roomId,
+      public_key: publicKey,
+      identity_key: toBase64(identityPublicRawRef.current!),
+      signature: toBase64(signature),
+    }
+  }, [participantId, roomId])
+
   const keysReadyRef = useRef(false)
   const [keysReady, setKeysReady] = useState(false)
   const broadcastedRef = useRef(false)
@@ -301,6 +364,12 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
     if (!enabled) return
 
     async function genKeys() {
+      if (!identityKeyPairRef.current) {
+        identityKeyPairRef.current = await crypto.subtle.generateKey(IDENTITY_KEY_PARAMS, true, ['sign', 'verify'])
+        identityPublicRawRef.current = new Uint8Array(
+          await crypto.subtle.exportKey('raw', identityKeyPairRef.current.publicKey),
+        )
+      }
       ecdhKeyPairRef.current = await generateECDHKeyPair()
       senderKeyRawRef.current = await generateSenderKey()
       localKeyIdRef.current = 0
@@ -349,20 +418,17 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
         if (sharedSecretsRef.current.has(peerId)) continue
         const shared = await deriveSharedSecret(ecdhKeyPairRef.current!.privateKey, peerPubKey)
         sharedSecretsRef.current.set(peerId, shared)
-        const sn = await computeSafetyNumber(ecdhKeyPairRef.current!.publicKey, peerPubKey)
-        safetyNumbersRef.current.set(peerId, sn)
+        const identity = peerIdentitiesRef.current.get(peerId)
+        if (identity && identityPublicRawRef.current) {
+          const sn = await computeSafetyNumber(identityPublicRawRef.current, fromBase64(identity))
+          safetyNumbersRef.current.set(peerId, sn)
+        }
         pendingPeers.push(peerId)
       }
       updateSafetyNumbers()
 
-      const pubKeyBase64 = await exportPublicKey(ecdhKeyPairRef.current!.publicKey)
       console.log(`[E2EE][diag] broadcasting pubkey, pendingPeers=${pendingPeers.length}`)
-      signalingRef.current.send({
-        type: 'e2ee_public_key',
-        from: participantId,
-        room_id: roomId,
-        public_key: pubKeyBase64,
-      } as SignalingMessage)
+      signalingRef.current.send(await signedPublicKeyMessage())
 
       // Replay any sender_keys queued before our keys were ready (the peer's
       // sender_key arrived before we had an ECDH keypair to derive a shared
@@ -395,16 +461,10 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
   // ── Send public key to room ────────────────────────────────────────
 
   const broadcastPublicKey = useCallback(async () => {
-    if (!enabled || !ecdhKeyPairRef.current) return
-    const pubKeyBase64 = await exportPublicKey(ecdhKeyPairRef.current.publicKey)
+    if (!enabled || !ecdhKeyPairRef.current || !identityKeyPairRef.current) return
     console.log(`[E2EE][diag] broadcastPublicKey from=${participantId.slice(0, 8)}`)
-    signalingRef.current.send({
-      type: 'e2ee_public_key',
-      from: participantId,
-      room_id: roomId,
-      public_key: pubKeyBase64,
-    } as SignalingMessage)
-  }, [enabled, participantId, roomId])
+    signalingRef.current.send(await signedPublicKeyMessage())
+  }, [enabled, participantId, signedPublicKeyMessage])
 
   // ── Exchange sender key with a specific peer ───────────────────────
 
@@ -632,6 +692,20 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
       const senderId = msg.from
       if (senderId === participantId) return
 
+      if (!msg.identity_key || !msg.signature
+        || !(await verifySignedPublicKey(msg.identity_key, msg.signature, msg.public_key, senderId))) {
+        console.warn(`[E2EE] ignoring unsigned or badly signed public key from ${senderId.slice(0, 8)}`)
+        return
+      }
+      if (peerIdentitiesRef.current.get(senderId) !== msg.identity_key) {
+        peerIdentitiesRef.current.set(senderId, msg.identity_key)
+        if (identityPublicRawRef.current) {
+          const safetyNumber = await computeSafetyNumber(identityPublicRawRef.current, fromBase64(msg.identity_key))
+          safetyNumbersRef.current.set(senderId, safetyNumber)
+          updateSafetyNumbers()
+        }
+      }
+
       // Import their public key
       const peerPubKey = await importPublicKey(msg.public_key)
       peerPublicKeysRef.current.set(senderId, peerPubKey)
@@ -640,11 +714,6 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
       if (ecdhKeyPairRef.current) {
         const sharedSecret = await deriveSharedSecret(ecdhKeyPairRef.current.privateKey, peerPubKey)
         sharedSecretsRef.current.set(senderId, sharedSecret)
-
-        // Compute safety number for this peer
-        const safetyNumber = await computeSafetyNumber(ecdhKeyPairRef.current.publicKey, peerPubKey)
-        safetyNumbersRef.current.set(senderId, safetyNumber)
-        updateSafetyNumbers()
 
         // Drain any sender_key messages that arrived before the shared secret
         // was ready (e.g. interleaved between the awaits above, or simply
@@ -732,6 +801,7 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
     sharedSecretsRef.current.delete(peerId)
     peerSenderKeysRef.current.delete(peerId)
     safetyNumbersRef.current.delete(peerId)
+    peerIdentitiesRef.current.delete(peerId)
     pendingSenderKeysRef.current.delete(peerId)
     updatePeerStates()
     updateSafetyNumbers()

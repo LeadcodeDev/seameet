@@ -763,6 +763,8 @@ mod tests {
             from: id,
             room_id: "e2ee-room".into(),
             public_key: "test-pubkey".into(),
+            identity_key: None,
+            signature: None,
         })
         .await
         .expect("e2ee public key");
