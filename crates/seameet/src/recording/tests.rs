@@ -687,10 +687,24 @@ async fn stop_then_start_never_fails_the_new_recording() {
 #[tokio::test]
 async fn supervisor_panic_frees_the_recording() {
     let server = server(|b| roles(b).recording_sink(PanicOnceSink::default())).await;
+    let mut events = server.events();
     let mut a = Peer::join(&server).await;
     let id = server.start_recording(ROOM).await.unwrap();
     started(&mut a).await;
     server.stop_recording(ROOM).await.unwrap();
+    let failed = event(&mut events, Duration::from_secs(5), |e| match e {
+        ServerEvent::RecordingFailed {
+            recording_id,
+            room_id,
+            manifest_key,
+            ..
+        } => Some((recording_id, room_id, manifest_key)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(failed.0, id);
+    assert_eq!(failed.1, ROOM);
+    assert_eq!(failed.2.as_str(), format!("{id}/manifest.json"));
     let key = format!("{id}/manifest.json");
     let manifest = timeout(Duration::from_secs(5), async {
         loop {

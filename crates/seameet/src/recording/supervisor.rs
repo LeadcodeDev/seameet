@@ -94,6 +94,7 @@ pub(crate) async fn run<S: RecordingSink>(ctx: Arc<Context<S>>, recording: Recor
             .write()
             .await
             .unmark_recording(&room_id, id, RecordingStopReason::Failed);
+        failed(&ctx, &room_id, id, error.to_string());
     }
     let _ = ctx.commands.send(Command::Ended { room_id, id }).await;
 }
