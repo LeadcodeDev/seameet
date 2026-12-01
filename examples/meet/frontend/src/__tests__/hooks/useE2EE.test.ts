@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { renderHook, act } from '@testing-library/react'
-import { useE2EE, type UseE2EEOptions } from '@/hooks/useE2EE'
+import { useE2EE, KEY_SWITCH_DELAY_MS, type UseE2EEOptions } from '@/hooks/useE2EE'
 
 // ── Mock Worker ─────────────────────────────────────────────────────────
 
@@ -432,6 +432,58 @@ describe('useE2EE', () => {
   //
   // Timer approach: capture the ratchet interval callback by spying on
   // setInterval, then invoke it directly and await it — no fake clock needed.
+  it('distributes the rotated key to members before encrypting with it (#36)', async () => {
+    const sig = createSignaling()
+    let ratchetCallback: (() => Promise<void>) | null = null
+    const origSetInterval = globalThis.setInterval.bind(globalThis)
+    const setIntervalSpy = vi.spyOn(globalThis, 'setInterval').mockImplementation(
+      (fn: TimerHandler, delay?: number, ...args: unknown[]) => {
+        if (delay === 2 * 60 * 1000) ratchetCallback = fn as () => Promise<void>
+        return origSetInterval(fn, delay, ...args)
+      },
+    )
+
+    try {
+      let hook: { current: ReturnType<typeof useE2EE> } | null = null
+      await act(async () => {
+        hook = renderHook(() => useE2EE(defaultOptions({ signaling: sig as unknown as UseE2EEOptions['signaling'] }))).result
+      })
+      await flushAsync()
+      const result = hook!
+
+      const peerKeyPair = await crypto.subtle.generateKey(
+        { name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveKey', 'deriveBits'],
+      )
+      const raw = new Uint8Array(await crypto.subtle.exportKey('raw', peerKeyPair.publicKey))
+      await act(async () => {
+        await result.current.onPeerJoined('peer-1')
+        await result.current.handleMessage({
+          type: 'e2ee_public_key', from: 'peer-1', room_id: 'room-1', public_key: btoa(String.fromCharCode(...raw)),
+        } as any)
+      })
+      await flushAsync()
+
+      const ownSetKeys = () => lastWorker!.messages.filter(m => m.type === 'setKey' && m.participantId === 'local-id')
+      const setKeysBefore = ownSetKeys().length
+
+      await act(async () => {
+        await ratchetCallback!()
+      })
+
+      const newKeyToPeer = sig.sent.filter((m: any) => m.type === 'e2ee_sender_key' && m.to === 'peer-1' && m.key_id === 1)
+      expect(newKeyToPeer).toHaveLength(1)
+      expect(ownSetKeys()).toHaveLength(setKeysBefore)
+
+      await act(async () => {
+        await new Promise(r => setTimeout(r, KEY_SWITCH_DELAY_MS + 100))
+      })
+      expect(ownSetKeys()).toHaveLength(setKeysBefore + 1)
+      expect(ownSetKeys().at(-1)!.keyId).toBe(1)
+    } finally {
+      setIntervalSpy.mockRestore()
+    }
+  })
+
   it('emits e2ee_key_rotation when the DH ratchet fires (D-INV-1)', async () => {
     const sig = createSignaling()
 
