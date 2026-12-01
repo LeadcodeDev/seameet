@@ -323,7 +323,7 @@ export function CallProvider({ participantId, displayName, roomId, authToken, in
     const currentIds = new Set(connectedApps.keys())
     const prevIds = prevAppIdsRef.current
     for (const id of currentIds) {
-      if (!prevIds.has(id)) e2ee.onAppAttached(id)
+      if (!prevIds.has(id)) e2ee.onAppAttached(id).catch(console.error)
     }
     for (const id of prevIds) {
       if (!currentIds.has(id)) e2ee.onAppDetached(id)

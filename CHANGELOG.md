@@ -19,6 +19,7 @@ adheres to [Semantic Versioning](https://semver.org/).
 - `Member::with_display_name` is replaced by `Member::new(.., role)`,
   `SignalingState::join` and `dispatch` take a `Role`, and
   `ParticipantStatus` gains a `role` field.
+- `SdpMessage::RoomStatus` gains an `apps` field.
 
 ### Changed
 

@@ -209,7 +209,7 @@ async fn late_joiner_receives_the_app_key_unicast() {
 }
 
 #[tokio::test]
-async fn app_is_never_a_participant_and_gets_no_media() {
+async fn app_is_never_a_participant() {
     let server = server(|b| b.max_room_members(2)).await;
     let mut a = Peer::join(&server).await;
     let app = attach(&server).await;

@@ -72,7 +72,7 @@ export interface UseE2EEReturn {
   /** Notify E2EE of a new peer arrival */
   onPeerJoined: (peerId: string) => void
   /** Start delivering our sender key to a connected app (never a WebRTC peer) */
-  onAppAttached: (appId: string) => void
+  onAppAttached: (appId: string) => Promise<void>
   /** Stop delivering our sender key to a departed app */
   onAppDetached: (appId: string) => void
   /** Current local key ID */

@@ -21,12 +21,13 @@ export function ConnectedAppsPanel() {
   if (connectedApps.size === 0) return null
 
   return (
-    <div className="relative">
+    <div ref={panelRef} className="relative">
       <button
         data-testid="connected-apps-button"
         onClick={() => setOpen(!open)}
         className="flex items-center justify-center gap-1 h-12 px-4 rounded-full bg-zinc-700/50 text-zinc-200 hover:bg-zinc-700 transition-colors"
         title="Connected applications"
+        aria-label="Connected applications"
       >
         <Plug className="h-5 w-5" />
         <span className="text-sm">{connectedApps.size}</span>
@@ -34,13 +35,16 @@ export function ConnectedAppsPanel() {
 
       {open && (
         <div
-          ref={panelRef}
           data-testid="connected-apps"
           className="absolute bottom-full mb-2 left-1/2 -translate-x-1/2 w-80 bg-zinc-900 border border-zinc-700 rounded-lg shadow-xl z-50"
         >
           <div className="flex items-center justify-between px-4 py-3 border-b border-zinc-700">
             <h3 className="text-sm font-medium text-zinc-100">Connected applications</h3>
-            <button onClick={() => setOpen(false)} className="text-zinc-400 hover:text-zinc-200">
+            <button
+              onClick={() => setOpen(false)}
+              aria-label="Close connected applications"
+              className="text-zinc-400 hover:text-zinc-200"
+            >
               <X className="h-4 w-4" />
             </button>
           </div>

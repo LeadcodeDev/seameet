@@ -64,6 +64,32 @@ describe('ConnectedAppsPanel', () => {
     expect(getAllByText('Waiting for the application key…')).toHaveLength(2)
   })
 
+  it('closes the open panel from the toggle', () => {
+    setup()
+    const { getByTestId, queryByTestId } = render(<ConnectedAppsPanel />)
+    const toggle = getByTestId('connected-apps-button')
+    fireEvent.click(toggle)
+    fireEvent.mouseDown(toggle)
+    fireEvent.click(toggle)
+    expect(queryByTestId('connected-apps')).toBeNull()
+  })
+
+  it('closes on an outside click', () => {
+    setup()
+    const { getByTestId, queryByTestId } = render(<ConnectedAppsPanel />)
+    fireEvent.click(getByTestId('connected-apps-button'))
+    fireEvent.mouseDown(document.body)
+    expect(queryByTestId('connected-apps')).toBeNull()
+  })
+
+  it('labels its icon buttons', () => {
+    setup()
+    const { getByLabelText, queryByTestId } = render(<ConnectedAppsPanel />)
+    fireEvent.click(getByLabelText('Connected applications'))
+    fireEvent.click(getByLabelText('Close connected applications'))
+    expect(queryByTestId('connected-apps')).toBeNull()
+  })
+
   it('stays visible when E2EE is off and hides the fingerprint', () => {
     setup({ e2eeEnabled: false, e2eeIdentityFingerprints: new Map([['a1', 'AB12 CD34']]) })
     const { getByTestId, queryByTestId, queryByText } = render(<ConnectedAppsPanel />)
