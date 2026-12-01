@@ -650,3 +650,91 @@ describe('sealFrame', () => {
     expect(out[out.length - 1]).toBe(0)
   })
 })
+
+describe('e2ee-worker decryptFrame forged frames', () => {
+  type Frame = { data: ArrayBuffer; getMetadata: () => { payloadType: number } }
+
+  function audioFrame(data: Uint8Array): Frame {
+    const buf = new ArrayBuffer(data.byteLength + TRAILER_LENGTH)
+    new Uint8Array(buf).set(data, 0)
+    return { data: buf, getMetadata: () => ({ payloadType: 111 }) }
+  }
+
+  function forged(ctr: number): Frame {
+    const body = new Uint8Array(E2EE_HEADER_LENGTH + 16)
+    new DataView(body.buffer).setUint32(HEADER_KID_LENGTH, ctr)
+    return audioFrame(body)
+  }
+
+  async function sealed(entry: ChainEntry, senderId: string, ctr: number, text: string): Promise<Frame> {
+    const out = await sealFrame(entry, senderId, ctr, new Uint8Array(0), new TextEncoder().encode(text))
+    return audioFrame(out.subarray(0, out.byteLength - TRAILER_LENGTH))
+  }
+
+  async function run(senderId: string, frames: Frame[]): Promise<string[]> {
+    await import('@/workers/e2ee-worker')
+    const out: string[] = []
+    let closed: () => void = () => {}
+    const done = new Promise<void>(resolve => {
+      closed = resolve
+    })
+    const readable = new ReadableStream({
+      start(controller) {
+        for (const f of frames) controller.enqueue(f)
+        controller.close()
+      },
+    })
+    const writable = new WritableStream<Frame>({
+      write(chunk) {
+        out.push(new TextDecoder().decode(chunk.data))
+      },
+      close() {
+        closed()
+      },
+    })
+    self.dispatchEvent(
+      Object.assign(new Event('rtctransform'), {
+        transformer: { readable, writable, options: { operation: 'decrypt', senderId } },
+      }),
+    )
+    await done
+    return out
+  }
+
+  async function install(senderId: string, rawKey: ArrayBuffer) {
+    await import('@/workers/e2ee-worker')
+    self.dispatchEvent(new MessageEvent('message', { data: { type: 'setKey', participantId: senderId, keyId: 0, rawKey } }))
+    await new Promise(r => setTimeout(r, 50))
+  }
+
+  let originalPostMessage: typeof self.postMessage
+
+  beforeEach(() => {
+    originalPostMessage = self.postMessage
+    ;(self as unknown as Worker).postMessage = () => {}
+  })
+
+  afterEach(() => {
+    ;(self as unknown as Worker).postMessage = originalPostMessage
+  })
+
+  it('keeps decrypting after a forged frame with a far-ahead counter', async () => {
+    const senderId = `forged-ahead-${Math.random().toString(36).slice(2)}`
+    const rawKey = await generateRawKey()
+    await install(senderId, rawKey)
+    const enc = await initChainEntry(rawKey, 0)
+    const frames = [forged(5000), await sealed(enc, senderId, 1, 'one'), await sealed(enc, senderId, 2, 'two')]
+    expect(await run(senderId, frames)).toEqual(['one', 'two'])
+  })
+
+  it('accepts the real frame after a forged frame with the same counter', async () => {
+    const senderId = `forged-same-${Math.random().toString(36).slice(2)}`
+    const rawKey = await generateRawKey()
+    await install(senderId, rawKey)
+    const enc = await initChainEntry(rawKey, 0)
+    const first = await sealed(enc, senderId, 1, 'one')
+    const second = await sealed(enc, senderId, 2, 'two')
+    const third = await sealed(enc, senderId, 3, 'three')
+    expect(await run(senderId, [first, forged(2), forged(200), second, third])).toEqual(['one', 'two', 'three'])
+  })
+})

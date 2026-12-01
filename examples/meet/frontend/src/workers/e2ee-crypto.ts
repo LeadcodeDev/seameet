@@ -105,12 +105,21 @@ export async function getEncryptionKey(entry: ChainEntry): Promise<CryptoKey> {
   return messageKey
 }
 
-export async function getDecryptionKey(entry: ChainEntry, targetCtr: number): Promise<CryptoKey | null> {
+export interface DecryptionStep {
+  messageKey: CryptoKey
+  commit: () => void
+}
+
+export async function prepareDecryptionKey(entry: ChainEntry, targetCtr: number): Promise<DecryptionStep | null> {
   const cached = entry.skippedKeys.get(targetCtr)
   if (cached) {
-    entry.skippedKeys.delete(targetCtr)
-    entry.caughtUp = true
-    return cached
+    return {
+      messageKey: cached,
+      commit: () => {
+        entry.skippedKeys.delete(targetCtr)
+        entry.caughtUp = true
+      },
+    }
   }
 
   if (targetCtr < entry.nextCtr) {
@@ -118,51 +127,41 @@ export async function getDecryptionKey(entry: ChainEntry, targetCtr: number): Pr
   }
 
   const skip = targetCtr - entry.nextCtr
-  // First decryption after setKey is a catch-up: the encryptor may have been
-  // running long before we installed the key, so the legitimate skip can far
-  // exceed MAX_SKIP. The chain key is held only by participants who possess
-  // the original sender key, so stepping the chain forward in bulk is not a
-  // privilege escalation. We discard intermediate keys (no caching) since
-  // those frames are already gone.
-  if (!entry.caughtUp) {
-    if (skip > MAX_INITIAL_SKIP) {
-      return null
-    }
-    while (entry.nextCtr < targetCtr) {
-      const { nextChainKeyRaw } = await stepChain(entry.chainKeyRaw)
-      entry.chainKeyRaw = nextChainKeyRaw
-      entry.nextCtr++
-    }
-    const { messageKey, nextChainKeyRaw } = await stepChain(entry.chainKeyRaw)
-    entry.chainKeyRaw = nextChainKeyRaw
-    entry.nextCtr++
-    entry.caughtUp = true
-    return messageKey
-  }
-
-  if (skip > MAX_SKIP) {
+  if (skip > (entry.caughtUp ? MAX_SKIP : MAX_INITIAL_SKIP)) {
     return null
   }
 
-  while (entry.nextCtr < targetCtr) {
-    const { messageKey, nextChainKeyRaw } = await stepChain(entry.chainKeyRaw)
-    entry.skippedKeys.set(entry.nextCtr, messageKey)
-    entry.chainKeyRaw = nextChainKeyRaw
-    entry.nextCtr++
+  const skipped: [number, CryptoKey][] = []
+  let chainKeyRaw = entry.chainKeyRaw
+  for (let ctr = entry.nextCtr; ctr < targetCtr; ctr++) {
+    const step = await stepChain(chainKeyRaw)
+    if (entry.caughtUp) skipped.push([ctr, step.messageKey])
+    chainKeyRaw = step.nextChainKeyRaw
   }
+  const { messageKey, nextChainKeyRaw } = await stepChain(chainKeyRaw)
 
-  const { messageKey, nextChainKeyRaw } = await stepChain(entry.chainKeyRaw)
-  entry.chainKeyRaw = nextChainKeyRaw
-  entry.nextCtr++
-
-  if (entry.skippedKeys.size > MAX_SKIP) {
-    const sorted = [...entry.skippedKeys.keys()].sort((a, b) => a - b)
-    for (const pos of sorted.slice(0, sorted.length - MAX_SKIP)) {
-      entry.skippedKeys.delete(pos)
-    }
+  return {
+    messageKey,
+    commit: () => {
+      entry.chainKeyRaw = nextChainKeyRaw
+      entry.nextCtr = targetCtr + 1
+      entry.caughtUp = true
+      for (const [ctr, key] of skipped) entry.skippedKeys.set(ctr, key)
+      if (entry.skippedKeys.size > MAX_SKIP) {
+        const sorted = [...entry.skippedKeys.keys()].sort((a, b) => a - b)
+        for (const pos of sorted.slice(0, sorted.length - MAX_SKIP)) {
+          entry.skippedKeys.delete(pos)
+        }
+      }
+    },
   }
+}
 
-  return messageKey
+export async function getDecryptionKey(entry: ChainEntry, targetCtr: number): Promise<CryptoKey | null> {
+  const step = await prepareDecryptionKey(entry, targetCtr)
+  if (!step) return null
+  step.commit()
+  return step.messageKey
 }
 
 // ── Deterministic Nonce ─────────────────────────────────────────────────
@@ -176,6 +175,19 @@ export function computeNonce(salt: Uint8Array, ctr: number): Uint8Array {
 }
 
 // ── Replay Protection ───────────────────────────────────────────────────
+
+export function isReplayed(
+  replayWindows: Map<string, ReplayWindow>,
+  senderId: string,
+  keyId: number,
+  ctr: number,
+): boolean {
+  const window = replayWindows.get(`${senderId}:${keyId}`)
+  if (!window || ctr > window.highestCtr) return false
+  const diff = window.highestCtr - ctr
+  if (diff >= REPLAY_WINDOW_SIZE) return true
+  return (window.bitmap & (1n << BigInt(diff))) !== 0n
+}
 
 export function checkReplay(
   replayWindows: Map<string, ReplayWindow>,
