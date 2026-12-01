@@ -669,6 +669,8 @@ describe('useE2EE', () => {
     expect(lastWorker).not.toBe(firstWorker)
     // ...and our sender key was re-installed into it.
     expect(lastWorker!.messages.some(m => m.type === 'setKey' && m.participantId === 'local-id')).toBe(true)
+    // ...and exposed, so useWebRTC can re-bind its transforms (#44).
+    expect(result.current.worker).toBe(lastWorker)
   })
 
   // D-INV-3: The per-peer pending sender-key queue must be bounded so a

@@ -219,6 +219,9 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
   // re-creation loop), but in practice a persistently crashing worker signals
   // a code bug that must be fixed rather than suppressed with backoff.
   const [workerGeneration, setWorkerGeneration] = useState(0)
+  // The live worker as state, so consumers re-render when a crashed worker
+  // is replaced and can re-bind their transforms to the new one.
+  const [currentWorker, setCurrentWorker] = useState<Worker | null>(null)
   const ecdhKeyPairRef = useRef<CryptoKeyPair | null>(null)
   const senderKeyRawRef = useRef<ArrayBuffer | null>(null)
   const localKeyIdRef = useRef(0)
@@ -283,6 +286,7 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
 
     const worker = new Worker(new URL('../workers/e2ee-worker.ts', import.meta.url), { type: 'module' })
     workerRef.current = worker
+    setCurrentWorker(worker)
 
     // Re-install current key state into the fresh worker. On first mount
     // senderKeyRawRef is still null (genKeys hasn't run yet), so these are
@@ -328,6 +332,7 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
       worker.removeEventListener('error', onWorkerError)
       worker.terminate()
       workerRef.current = null
+      setCurrentWorker(null)
     }
   }, [enabled, participantId, workerGeneration])
 
@@ -866,7 +871,7 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
   }, [enabled, participantId])
 
   return {
-    worker: workerRef.current,
+    worker: currentWorker,
     peerStates,
     enabled,
     handleMessage,

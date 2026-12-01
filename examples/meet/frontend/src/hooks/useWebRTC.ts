@@ -716,6 +716,33 @@ export function useWebRTC({
     }
   }, [createOfferToServer, bindPeerToMids, reconcile, renegotiate, finishRenegotiation, updateRemotePeersState])
 
+  // When the E2EE worker is replaced after a crash, every transform still
+  // points at the dead worker: bind all senders and receivers to the new one.
+  const boundWorkerRef = useRef<Worker | null>(null)
+  useEffect(() => {
+    const previous = boundWorkerRef.current
+    boundWorkerRef.current = e2eeWorker ?? null
+    const pc = pcRef.current
+    if (!previous || !e2eeWorker || previous === e2eeWorker || !pc || !e2eeEnabledRef.current) return
+
+    const encrypt = { operation: 'encrypt', participantId: participantIdRef.current }
+    for (const t of [localAudioTransceiverRef.current, localVideoTransceiverRef.current, screenTransceiverRef.current]) {
+      if (t) t.sender.transform = new RTCRtpScriptTransform(e2eeWorker, encrypt)
+    }
+    const transceivers = pc.getTransceivers()
+    for (const [peerId, info] of remotePeersRef.current) {
+      const decrypt = { operation: 'decrypt', senderId: peerId }
+      for (const mid of [info.audioMid, info.videoMid]) {
+        const t = mid ? transceivers.find(tr => tr.mid === mid) : undefined
+        if (t) t.receiver.transform = new RTCRtpScriptTransform(e2eeWorker, decrypt)
+      }
+      if (info.screenTransceiver) {
+        info.screenTransceiver.receiver.transform = new RTCRtpScriptTransform(e2eeWorker, decrypt)
+      }
+    }
+    console.log('[WebRTC] E2EE transforms re-bound to the new worker')
+  }, [e2eeWorker])
+
   const replaceLocalTracks = useCallback(async (stream: MediaStream) => {
     const audioTrack = stream.getAudioTracks()[0] ?? null
     const videoTrack = stream.getVideoTracks()[0] ?? null
