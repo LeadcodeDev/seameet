@@ -457,6 +457,27 @@ describe('useWebRTC', () => {
     expect(signaling.sendOffer.mock.calls.length).toBeGreaterThan(offersBefore)
   })
 
+  it('an error from the SFU releases the renegotiation lock and drains a queued offer', async () => {
+    const { result, signaling } = renderWebRTC()
+
+    await act(async () => {
+      result.current.handleMessage({ type: 'ready', room_id: 'room-1', initiator: true, peers: [] })
+      await new Promise(r => setTimeout(r, 20))
+    })
+    await act(async () => {
+      result.current.handleMessage({ type: 'request_renegotiation', room_id: 'room-1', needed_slots: 1 })
+      await new Promise(r => setTimeout(r, 10))
+    })
+
+    const offersBefore = signaling.sendOffer.mock.calls.length
+    await act(async () => {
+      result.current.handleMessage({ type: 'error', code: 400, message: 'offer not accepted' })
+      await new Promise(r => setTimeout(r, 20))
+    })
+
+    expect(signaling.sendOffer.mock.calls.length).toBeGreaterThan(offersBefore)
+  })
+
   it('request_renegotiation adds transceiver slots and renegotiates', async () => {
     const { result, signaling } = renderWebRTC()
 
