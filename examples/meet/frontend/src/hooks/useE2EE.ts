@@ -404,7 +404,17 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
 
   // ── Exchange sender key with a specific peer ───────────────────────
 
+  // Participants listed in the last room_status. A sender key only goes to
+  // them; a public key from anyone else waits until they appear there.
+  const roomMembersRef = useRef<Set<string>>(new Set())
+  const awaitingMembershipRef = useRef<Set<string>>(new Set())
+
   const sendSenderKeyTo = useCallback(async (peerId: string) => {
+    if (!roomMembersRef.current.has(peerId)) {
+      awaitingMembershipRef.current.add(peerId)
+      console.warn(`[E2EE] sender key for ${peerId.slice(0, 8)} held until it is listed in room_status`)
+      return
+    }
     const sharedSecret = sharedSecretsRef.current.get(peerId)
     const senderKeyRaw = senderKeyRawRef.current
     if (!sharedSecret || !senderKeyRaw) {
@@ -673,17 +683,23 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
 
   const onPeerJoined = useCallback(async (peerId: string) => {
     if (!enabled) return
+    roomMembersRef.current.add(peerId)
     peerStatesRef.current.set(peerId, { ready: false, keyId: -1 })
     updatePeerStates()
+    if (awaitingMembershipRef.current.delete(peerId)) {
+      await sendSenderKeyTo(peerId)
+    }
     // Broadcast public key so the new peer can derive shared secret.
     // Sender key rotation is deferred to when we receive their e2ee_public_key,
     // which confirms they actually use E2EE. Rotating here would cause a
     // temporary video freeze for existing peers when a non-E2EE peer joins.
     await broadcastPublicKey()
-  }, [enabled, broadcastPublicKey, updatePeerStates])
+  }, [enabled, broadcastPublicKey, updatePeerStates, sendSenderKeyTo])
 
   const onPeerLeft = useCallback(async (peerId: string) => {
     if (!enabled) return
+    roomMembersRef.current.delete(peerId)
+    awaitingMembershipRef.current.delete(peerId)
     peerStatesRef.current.delete(peerId)
     peerPublicKeysRef.current.delete(peerId)
     sharedSecretsRef.current.delete(peerId)

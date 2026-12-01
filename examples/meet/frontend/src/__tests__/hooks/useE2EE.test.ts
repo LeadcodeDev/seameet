@@ -131,6 +131,43 @@ describe('useE2EE', () => {
     expect(result.current.peerStates.get('peer-1')!.ready).toBe(false)
   })
 
+  it('sends the sender key only to participants listed in room_status (#35)', async () => {
+    const sig = createSignaling()
+    const { result } = renderHook(() => useE2EE(defaultOptions({ signaling: sig as unknown as UseE2EEOptions['signaling'] })))
+    await flushAsync()
+
+    const peerKeyPair = await crypto.subtle.generateKey(
+      { name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveKey', 'deriveBits'],
+    )
+    const raw = new Uint8Array(await crypto.subtle.exportKey('raw', peerKeyPair.publicKey))
+    const publicKey = btoa(String.fromCharCode(...raw))
+    const senderKeysTo = (to: string) =>
+      sig.sent.filter((m: any) => m.type === 'e2ee_sender_key' && m.to === to)
+
+    await act(async () => {
+      await result.current.handleMessage({
+        type: 'e2ee_public_key', from: 'intruder', room_id: 'room-1', public_key: publicKey,
+      } as any)
+    })
+    await flushAsync()
+    expect(senderKeysTo('intruder')).toHaveLength(0)
+
+    await act(async () => {
+      await result.current.onPeerJoined('intruder')
+    })
+    await flushAsync()
+    expect(senderKeysTo('intruder')).toHaveLength(1)
+
+    await act(async () => {
+      await result.current.onPeerLeft('intruder')
+      await result.current.handleMessage({
+        type: 'e2ee_public_key', from: 'intruder', room_id: 'room-1', public_key: publicKey,
+      } as any)
+    })
+    await flushAsync()
+    expect(senderKeysTo('intruder')).toHaveLength(1)
+  })
+
   it('onPeerLeft removes peer state without rotating the sender key', async () => {
     const sig = createSignaling()
     const { result } = renderHook(() => useE2EE(defaultOptions({ signaling: sig as unknown as UseE2EEOptions['signaling'] })))
