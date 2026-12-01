@@ -102,7 +102,7 @@ pub mod server;
 pub mod server_event;
 
 #[cfg(feature = "sfu")]
-pub use server::SeaMeetServer;
+pub use server::{ConnectionHandler, SeaMeetServer, ShutdownHandle};
 #[cfg(feature = "sfu")]
 pub use server_event::ServerEvent;
 

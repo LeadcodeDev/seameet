@@ -9,7 +9,8 @@ use crate::signaling::engine::{run_connection, SignalingHooks, SignalingState};
 use crate::signaling::transport::{IncomingConnection, TransportListener};
 use crate::signaling::ws_listener::WsListener;
 use crate::signaling::SdpMessage;
-use tokio::sync::{broadcast, RwLock};
+use tokio::sync::{broadcast, watch, RwLock};
+use tokio::task::JoinSet;
 
 use crate::server_event::ServerEvent;
 
@@ -29,13 +30,66 @@ type RateCheckFn =
     Box<dyn Fn(ParticipantId) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
 
 type ConnectionFn = Arc<
-    dyn Fn(
-            IncomingConnection,
-            Arc<RwLock<SignalingState>>,
-        ) -> Pin<Box<dyn Future<Output = ()> + Send>>
+    dyn Fn(IncomingConnection, ConnectionHandler) -> Pin<Box<dyn Future<Output = ()> + Send>>
         + Send
         + Sync,
 >;
+
+/// Stops a running [`SeaMeetServer`]. Cheap to clone; `shutdown` is idempotent.
+#[derive(Clone)]
+pub struct ShutdownHandle {
+    tx: Arc<watch::Sender<bool>>,
+}
+
+impl ShutdownHandle {
+    fn new() -> Self {
+        Self {
+            tx: Arc::new(watch::channel(false).0),
+        }
+    }
+
+    /// Requests shutdown. Calling it more than once has no further effect.
+    pub fn shutdown(&self) {
+        self.tx.send_replace(true);
+    }
+
+    fn is_shutdown(&self) -> bool {
+        *self.tx.borrow()
+    }
+
+    async fn wait(&self) {
+        let mut rx = self.tx.subscribe();
+        let _ = rx.wait_for(|stopped| *stopped).await;
+    }
+}
+
+/// Runs the default SFU signaling flow for connections accepted by the host.
+#[derive(Clone)]
+pub struct ConnectionHandler {
+    hooks: Arc<ClosureHooks<SfuServer>>,
+    state: Arc<RwLock<SignalingState>>,
+    shutdown: ShutdownHandle,
+}
+
+impl ConnectionHandler {
+    /// Drives `conn` through the SFU flow. Returns when the connection ends,
+    /// or immediately once the server has been shut down.
+    pub async fn handle(&self, conn: IncomingConnection) {
+        if self.shutdown.is_shutdown() {
+            return;
+        }
+        let run = run_connection(conn, Arc::clone(&self.state), Arc::clone(&self.hooks));
+        tokio::select! {
+            _ = run => {}
+            _ = self.shutdown.wait() => {}
+        }
+    }
+
+    /// The signaling state shared by every connection of this server.
+    pub fn state(&self) -> Arc<RwLock<SignalingState>> {
+        Arc::clone(&self.state)
+    }
+}
 
 // ── ClosureHooks<H> ─────────────────────────────────────────────────
 
@@ -209,6 +263,7 @@ pub struct SeaMeetServerBuilder {
     connection_fn: Option<ConnectionFn>,
     require_e2ee: bool,
     e2ee_join_timeout: Option<std::time::Duration>,
+    listener: bool,
 }
 
 impl SeaMeetServerBuilder {
@@ -229,6 +284,7 @@ impl SeaMeetServerBuilder {
             connection_fn: None,
             require_e2ee: false,
             e2ee_join_timeout: None,
+            listener: true,
         }
     }
 
@@ -236,6 +292,14 @@ impl SeaMeetServerBuilder {
 
     pub fn ws_addr(mut self, addr: impl Into<String>) -> Self {
         self.ws_addr = addr.into();
+        self
+    }
+
+    /// Do not bind a TCP listener. The host accepts connections itself and
+    /// hands them to [`SeaMeetServer::connection_handler`]. The UDP media
+    /// socket is still bound.
+    pub fn without_listener(mut self) -> Self {
+        self.listener = false;
         self
     }
 
@@ -338,12 +402,16 @@ impl SeaMeetServerBuilder {
 
     // ── Connection handler ─────────────────────────────────────────────
 
+    /// Replace the per-connection logic. The closure receives the accepted
+    /// connection and a [`ConnectionHandler`]; call
+    /// [`ConnectionHandler::handle`] to run the default SFU flow, or skip it
+    /// to take over the connection entirely.
     pub fn on_connection<F, Fut>(mut self, f: F) -> Self
     where
-        F: Fn(IncomingConnection, Arc<RwLock<SignalingState>>) -> Fut + Send + Sync + 'static,
+        F: Fn(IncomingConnection, ConnectionHandler) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        self.connection_fn = Some(Arc::new(move |conn, state| Box::pin(f(conn, state))));
+        self.connection_fn = Some(Arc::new(move |conn, handler| Box::pin(f(conn, handler))));
         self
     }
 
@@ -396,23 +464,24 @@ impl SeaMeetServerBuilder {
             e2ee_join_timeout: self.e2ee_join_timeout,
         });
 
-        let connection_fn: ConnectionFn = match self.connection_fn {
-            Some(f) => f,
-            None => {
-                let hooks = Arc::clone(&hooks);
-                Arc::new(move |conn, state| {
-                    let hooks = Arc::clone(&hooks);
-                    Box::pin(async move { run_connection(conn, state, hooks).await })
-                })
-            }
+        let listener = if self.listener {
+            Some(WsListener::bind(&self.ws_addr).await?)
+        } else {
+            None
         };
 
-        let listener = WsListener::bind(&self.ws_addr).await?;
+        let shutdown = ShutdownHandle::new();
+        let handler = ConnectionHandler {
+            hooks,
+            state,
+            shutdown: shutdown.clone(),
+        };
 
         Ok(SeaMeetServer {
             listener,
-            state,
-            connection_fn,
+            handler,
+            connection_fn: self.connection_fn,
+            shutdown,
             event_tx,
             udp_port,
         })
@@ -420,9 +489,10 @@ impl SeaMeetServerBuilder {
 }
 
 pub struct SeaMeetServer {
-    listener: WsListener,
-    state: Arc<RwLock<SignalingState>>,
-    connection_fn: ConnectionFn,
+    listener: Option<WsListener>,
+    handler: ConnectionHandler,
+    connection_fn: Option<ConnectionFn>,
+    shutdown: ShutdownHandle,
     event_tx: broadcast::Sender<ServerEvent>,
     udp_port: u16,
 }
@@ -442,14 +512,267 @@ impl SeaMeetServer {
         self.udp_port
     }
 
-    /// Run the accept loop. This consumes the server and runs until the
-    /// listener is closed.
-    pub async fn run(mut self) {
-        while let Some(conn) = self.listener.accept().await {
-            let handler = Arc::clone(&self.connection_fn);
-            let state = Arc::clone(&self.state);
+    /// A handle for feeding connections accepted by the host into the SFU flow.
+    pub fn connection_handler(&self) -> ConnectionHandler {
+        self.handler.clone()
+    }
 
-            tokio::spawn(async move { handler(conn, state).await });
+    /// A handle that stops [`Self::run`] / [`Self::run_until`].
+    pub fn shutdown_handle(&self) -> ShutdownHandle {
+        self.shutdown.clone()
+    }
+
+    /// Run the accept loop until [`ShutdownHandle::shutdown`] is called.
+    pub async fn run(self) {
+        self.run_until(std::future::pending()).await
+    }
+
+    /// Run the accept loop until `signal` completes or shutdown is requested.
+    /// On exit the listener is dropped, every connection task and the SFU
+    /// media tasks are aborted, and the UDP reader is stopped.
+    pub async fn run_until<F: Future<Output = ()>>(mut self, signal: F) {
+        let mut tasks: JoinSet<()> = JoinSet::new();
+        tokio::pin!(signal);
+        loop {
+            while tasks.try_join_next().is_some() {}
+            let accepted = async {
+                match self.listener.as_mut() {
+                    Some(listener) => listener.accept().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                _ = &mut signal => break,
+                _ = self.shutdown.wait() => break,
+                conn = accepted => match conn {
+                    Some(conn) => {
+                        let handler = self.handler.clone();
+                        match &self.connection_fn {
+                            Some(f) => {
+                                tasks.spawn(f(conn, handler));
+                            }
+                            None => {
+                                tasks.spawn(async move { handler.handle(conn).await });
+                            }
+                        }
+                    }
+                    None => break,
+                },
+            }
         }
+        self.listener = None;
+        self.shutdown.shutdown();
+        tasks.abort_all();
+        self.handler.hooks.inner.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::signaling::transport::{ConnectionReader, WsSink};
+    use crate::signaling::SdpMessage;
+    use std::time::Duration;
+    use tokio::sync::mpsc;
+
+    struct MockReader {
+        rx: mpsc::UnboundedReceiver<String>,
+    }
+
+    impl ConnectionReader for MockReader {
+        fn recv(&mut self) -> Pin<Box<dyn Future<Output = Option<String>> + Send + '_>> {
+            Box::pin(async { self.rx.recv().await })
+        }
+    }
+
+    fn mock_connection() -> (
+        IncomingConnection,
+        mpsc::UnboundedSender<String>,
+        mpsc::Receiver<String>,
+    ) {
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (writer, out_rx) = WsSink::channel(64);
+        let conn = IncomingConnection {
+            reader: Box::new(MockReader { rx: in_rx }),
+            writer,
+            writer_handle: None,
+        };
+        (conn, in_tx, out_rx)
+    }
+
+    async fn join_and_expect_ready(
+        in_tx: &mpsc::UnboundedSender<String>,
+        out_rx: &mut mpsc::Receiver<String>,
+    ) {
+        let join = SdpMessage::Join {
+            participant: ParticipantId::new(uuid::Uuid::from_u128(1)),
+            room_id: "r".into(),
+            display_name: None,
+            token: None,
+        };
+        in_tx.send(serde_json::to_string(&join).unwrap()).unwrap();
+        loop {
+            let raw = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+                .await
+                .expect("timed out waiting for ready")
+                .expect("sink closed");
+            if let Ok(SdpMessage::Ready { .. }) = serde_json::from_str(&raw) {
+                return;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_releases_ports() {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let ws_addr = probe.local_addr().unwrap();
+        drop(probe);
+        let server = SeaMeetServer::builder()
+            .ws_addr(ws_addr.to_string())
+            .udp_port(0)
+            .allow_unauthenticated_joins()
+            .build()
+            .await
+            .unwrap();
+        let udp_port = server.udp_port();
+        let handle = server.shutdown_handle();
+        let run = tokio::spawn(server.run());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        handle.shutdown();
+        handle.shutdown();
+        tokio::time::timeout(Duration::from_secs(1), run)
+            .await
+            .expect("run_until did not return")
+            .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            let tcp = tokio::net::TcpListener::bind(ws_addr).await;
+            let udp = tokio::net::UdpSocket::bind(("0.0.0.0", udp_port)).await;
+            if tcp.is_ok() && udp.is_ok() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "ports not released: tcp={:?} udp={:?}",
+                tcp.err(),
+                udp.err()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_run_until_stops_on_signal() {
+        let server = SeaMeetServer::builder()
+            .ws_addr("127.0.0.1:0")
+            .udp_port(0)
+            .allow_unauthenticated_joins()
+            .build()
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            server.run_until(std::future::ready(())),
+        )
+        .await
+        .expect("run_until did not return");
+    }
+
+    #[tokio::test]
+    async fn test_host_accepted_connection_gets_ready() {
+        let server = SeaMeetServer::builder()
+            .without_listener()
+            .udp_port(0)
+            .allow_unauthenticated_joins()
+            .build()
+            .await
+            .unwrap();
+        let handler = server.connection_handler();
+        let (conn, in_tx, mut out_rx) = mock_connection();
+        let task = tokio::spawn(async move { handler.handle(conn).await });
+
+        join_and_expect_ready(&in_tx, &mut out_rx).await;
+
+        server.shutdown_handle().shutdown();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("handle did not return after shutdown")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_handle_after_shutdown_returns_immediately() {
+        let server = SeaMeetServer::builder()
+            .without_listener()
+            .udp_port(0)
+            .allow_unauthenticated_joins()
+            .build()
+            .await
+            .unwrap();
+        let handler = server.connection_handler();
+        server.shutdown_handle().shutdown();
+        let (conn, _in_tx, _out_rx) = mock_connection();
+        tokio::time::timeout(Duration::from_secs(1), handler.handle(conn))
+            .await
+            .expect("handle ran after shutdown");
+    }
+
+    #[tokio::test]
+    async fn test_on_connection_delegates_to_handler() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let ws_addr = probe.local_addr().unwrap();
+        drop(probe);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let server = SeaMeetServer::builder()
+            .ws_addr(ws_addr.to_string())
+            .udp_port(0)
+            .allow_unauthenticated_joins()
+            .on_connection(move |conn, handler| {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move { handler.handle(conn).await }
+            })
+            .build()
+            .await
+            .unwrap();
+        let shutdown = server.shutdown_handle();
+        let run = tokio::spawn(server.run());
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{ws_addr}"))
+            .await
+            .unwrap();
+        let join = SdpMessage::Join {
+            participant: ParticipantId::new(uuid::Uuid::from_u128(1)),
+            room_id: "r".into(),
+            display_name: None,
+            token: None,
+        };
+        ws.send(Message::Text(serde_json::to_string(&join).unwrap()))
+            .await
+            .unwrap();
+        loop {
+            let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                .await
+                .expect("timed out waiting for ready")
+                .expect("closed")
+                .unwrap();
+            if let Message::Text(t) = msg {
+                if let Ok(SdpMessage::Ready { .. }) = serde_json::from_str(&t) {
+                    break;
+                }
+            }
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        shutdown.shutdown();
+        tokio::time::timeout(Duration::from_secs(1), run)
+            .await
+            .expect("run did not return")
+            .unwrap();
     }
 }
