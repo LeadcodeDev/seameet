@@ -29,6 +29,7 @@ pub struct FsWriter {
     file: File,
     partial: PathBuf,
     dest: PathBuf,
+    stop: PathBuf,
 }
 
 fn backend(e: io::Error) -> SinkError {
@@ -41,38 +42,73 @@ fn partial_path(dest: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-async fn open_partial(dest: &Path) -> Result<(File, PathBuf), SinkError> {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).await.map_err(backend)?;
+async fn existing_ancestor(dir: &Path) -> Result<Option<PathBuf>, SinkError> {
+    for candidate in dir.ancestors() {
+        if fs::try_exists(candidate).await.map_err(backend)? {
+            return Ok(Some(candidate.to_path_buf()));
+        }
     }
-    let partial = partial_path(dest);
-    let file = File::create(&partial).await.map_err(backend)?;
-    Ok((file, partial))
+    Ok(None)
 }
 
-async fn commit(mut file: File, partial: &Path, dest: &Path) -> Result<(), SinkError> {
+fn sync_stop(root: &Path, existing: Option<PathBuf>) -> PathBuf {
+    match existing {
+        Some(base) if root.starts_with(&base) => base,
+        _ => root.to_path_buf(),
+    }
+}
+
+async fn open_partial(root: &Path, dest: &Path) -> Result<(File, PathBuf, PathBuf), SinkError> {
+    let stop = match dest.parent() {
+        Some(parent) => {
+            let existing = existing_ancestor(parent).await?;
+            fs::create_dir_all(parent).await.map_err(backend)?;
+            sync_stop(root, existing)
+        }
+        None => root.to_path_buf(),
+    };
+    let partial = partial_path(dest);
+    let file = File::create(&partial).await.map_err(backend)?;
+    Ok((file, partial, stop))
+}
+
+async fn commit(mut file: File, partial: &Path, dest: &Path, stop: &Path) -> Result<(), SinkError> {
     file.flush().await.map_err(backend)?;
     file.sync_all().await.map_err(backend)?;
     drop(file);
     fs::rename(partial, dest).await.map_err(backend)?;
-    sync_parent(dest).await
+    for dir in dirs_to_sync(dest, stop) {
+        sync_dir(dir).await?;
+    }
+    Ok(())
+}
+
+fn dirs_to_sync<'a>(dest: &'a Path, stop: &'a Path) -> impl Iterator<Item = &'a Path> {
+    let mut done = false;
+    dest.ancestors()
+        .skip(1)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .take_while(move |dir| {
+            if done {
+                return false;
+            }
+            done = *dir == stop || !dir.starts_with(stop);
+            true
+        })
 }
 
 #[cfg(unix)]
-async fn sync_parent(dest: &Path) -> Result<(), SinkError> {
-    match dest.parent() {
-        Some(parent) => File::open(parent)
-            .await
-            .map_err(backend)?
-            .sync_all()
-            .await
-            .map_err(backend),
-        None => Ok(()),
-    }
+async fn sync_dir(dir: &Path) -> Result<(), SinkError> {
+    File::open(dir)
+        .await
+        .map_err(backend)?
+        .sync_all()
+        .await
+        .map_err(backend)
 }
 
 #[cfg(not(unix))]
-async fn sync_parent(_: &Path) -> Result<(), SinkError> {
+async fn sync_dir(_: &Path) -> Result<(), SinkError> {
     Ok(())
 }
 
@@ -81,9 +117,9 @@ impl RecordingSink for FsSink {
 
     async fn put(&self, key: &ObjectKey, body: Bytes) -> Result<(), SinkError> {
         let dest = self.path(key);
-        let (mut file, partial) = open_partial(&dest).await?;
+        let (mut file, partial, stop) = open_partial(&self.root, &dest).await?;
         file.write_all(&body).await.map_err(backend)?;
-        commit(file, &partial, &dest).await
+        commit(file, &partial, &dest, &stop).await
     }
 
     async fn get(&self, key: &ObjectKey) -> Result<Bytes, SinkError> {
@@ -96,11 +132,12 @@ impl RecordingSink for FsSink {
 
     async fn create(&self, key: &ObjectKey) -> Result<FsWriter, SinkError> {
         let dest = self.path(key);
-        let (file, partial) = open_partial(&dest).await?;
+        let (file, partial, stop) = open_partial(&self.root, &dest).await?;
         Ok(FsWriter {
             file,
             partial,
             dest,
+            stop,
         })
     }
 
@@ -119,7 +156,7 @@ impl SinkWriter for FsWriter {
     }
 
     async fn finish(self) -> Result<(), SinkError> {
-        commit(self.file, &self.partial, &self.dest).await
+        commit(self.file, &self.partial, &self.dest, &self.stop).await
     }
 
     async fn abort(self) -> Result<(), SinkError> {
@@ -155,5 +192,40 @@ mod tests {
         );
         assert!(!partial_path(&sink.path(&put)).exists());
         assert!(!partial_path(&sink.path(&streamed)).exists());
+    }
+
+    #[test]
+    fn syncs_every_directory_up_to_the_root() {
+        let dest = Path::new("/data/rec/r/parts/p-0/00000.opus");
+        let synced: Vec<&Path> = dirs_to_sync(dest, Path::new("/data/rec")).collect();
+        assert_eq!(
+            synced,
+            [
+                Path::new("/data/rec/r/parts/p-0"),
+                Path::new("/data/rec/r/parts"),
+                Path::new("/data/rec/r"),
+                Path::new("/data/rec"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn syncs_up_to_the_first_existing_directory_when_the_root_is_new() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("a/b");
+        let parent = root.join("r");
+        let existing = existing_ancestor(&parent).await.unwrap();
+        assert_eq!(sync_stop(&root, existing), dir.path());
+        let existing = existing_ancestor(dir.path()).await.unwrap();
+        assert_eq!(sync_stop(dir.path(), existing), dir.path());
+    }
+
+    #[tokio::test]
+    async fn puts_under_a_missing_root() {
+        let dir = TempDir::new().unwrap();
+        let sink = FsSink::new(dir.path().join("a/b"));
+        let key = ObjectKey::new("r/parts/p-0/00000.opus").unwrap();
+        sink.put(&key, Bytes::from_static(b"x")).await.unwrap();
+        assert_eq!(sink.get(&key).await.unwrap(), Bytes::from_static(b"x"));
     }
 }
