@@ -87,8 +87,7 @@ export function useWebRTC({
   const localVideoTransceiverRef = useRef<RTCRtpTransceiver | null>(null)
   const [localScreenStream, setLocalScreenStream] = useState<MediaStream | null>(null)
 
-  // Pool of pre-allocated transceiver pairs from the initial offer.
-  const transceiverPoolRef = useRef<TransceiverSlot[]>([])
+  const routedMidsRef = useRef<Map<string, { audioMid: string; videoMid: string }>>(new Map())
 
   // Last participants list from room_status — used to re-reconcile after pool growth.
   const lastParticipantsRef = useRef<Array<{
@@ -132,91 +131,57 @@ export function useWebRTC({
     const info = remotePeersRef.current.get(peerId)
     if (!info) return
 
-    // Clear stream tracks but do NOT set transceivers to inactive —
-    // the mids must stay active in str0m for reuse.
     for (const track of info.stream.getTracks()) {
       info.stream.removeTrack(track)
     }
-    // Find the transceiver pair by mid and return to pool.
-    const pc = pcRef.current
-    if (pc && info.audioMid && info.videoMid) {
-      const transceivers = pc.getTransceivers()
-      const audioT = transceivers.find(t => t.mid === info.audioMid)
-      const videoT = transceivers.find(t => t.mid === info.videoMid)
-      if (audioT && videoT) {
-        transceiverPoolRef.current.unshift({ audioTransceiver: audioT, videoTransceiver: videoT })
-      }
-    }
 
-    // Clear any buffered tracks for this peer's mids so a future slot occupant
-    // does not inherit a stale track from a previous occupant.
     if (info.audioMid) pendingTracksByMid.current.delete(info.audioMid)
     if (info.videoMid) pendingTracksByMid.current.delete(info.videoMid)
 
     remotePeersRef.current.delete(peerId)
     updateRemotePeersState()
-    console.log(`[WebRTC] removeRemotePeer: ${peerId.slice(0, 8)}, pool: ${transceiverPoolRef.current.length}`)
+    console.log(`[WebRTC] removeRemotePeer: ${peerId.slice(0, 8)}`)
   }, [updateRemotePeersState])
 
-  const addRemotePeer = useCallback((peerId: string, displayName?: string) => {
-    if (remotePeersRef.current.has(peerId)) {
-      // Peer reconnected — recycle old entry so the new slot gets fresh media.
-      removeRemotePeer(peerId)
-    }
-
-    const slot = transceiverPoolRef.current.shift()
-    if (!slot) {
-      console.warn(`[WebRTC] no free transceiver slots for peer ${peerId.slice(0, 8)}`)
+  const bindPeerToMids = useCallback((peerId: string, audioMid: string, videoMid: string) => {
+    const pc = pcRef.current
+    const peer = remotePeersRef.current.get(peerId)
+    if (!pc || !peer) return
+    const transceivers = pc.getTransceivers()
+    const audioT = transceivers.find(t => t.mid === audioMid)
+    const videoT = transceivers.find(t => t.mid === videoMid)
+    if (!audioT || !videoT) {
+      console.warn(`[WebRTC] bind: no transceiver for mids audio=${audioMid} video=${videoMid}`)
       return
     }
 
-    const stream = new MediaStream()
-    const audioMid = slot.audioTransceiver.mid
-    const videoMid = slot.videoTransceiver.mid
+    const stream = peer.stream
+    const setTrack = (track: MediaStreamTrack | null | undefined, kind: string) => {
+      for (const old of stream.getTracks()) {
+        if (old.kind === kind && old.id !== track?.id) stream.removeTrack(old)
+      }
+      if (track && !stream.getTracks().some(t => t.id === track.id)) stream.addTrack(track)
+    }
+    setTrack(audioT.receiver.track, 'audio')
+    setTrack(videoT.receiver.track, 'video')
 
-    // Attach receiver tracks directly from the pre-allocated transceivers.
-    // ontrack may have already fired (during setRemoteDescription) before
-    // this peer was added, so we cannot rely on ontrack for initial routing.
-    const audioTrack = slot.audioTransceiver.receiver.track
-    const videoTrack = slot.videoTransceiver.receiver.track
-    if (audioTrack) stream.addTrack(audioTrack)
-    if (videoTrack) stream.addTrack(videoTrack)
-
-    // Drain tracks that arrived before this peer was (re)added.
     for (const mid of [audioMid, videoMid]) {
-      if (!mid) continue
       const pending = pendingTracksByMid.current.get(mid)
       if (pending) {
-        for (const old of stream.getTracks()) {
-          if (old.kind === pending.kind && old.id !== pending.id) stream.removeTrack(old)
-        }
-        stream.addTrack(pending)
+        setTrack(pending, pending.kind)
         pendingTracksByMid.current.delete(mid)
       }
     }
 
-    const peer: RemotePeer = {
-      id: peerId,
-      displayName: displayName ?? peerId.slice(0, 8),
-      stream,
-      audioMid,
-      videoMid,
-      audioMuted: false,
-      videoMuted: false,
-      screenTransceiver: null,
-      screenStream: null,
-      e2ee: false,
-    }
+    peer.audioMid = audioMid
+    peer.videoMid = videoMid
 
-    remotePeersRef.current.set(peerId, peer)
-
-    // Apply E2EE Encoded Transforms to receivers
     if (e2eeEnabledRef.current && e2eeWorkerRef.current) {
       const worker = e2eeWorkerRef.current
-      slot.audioTransceiver.receiver.transform = new RTCRtpScriptTransform(worker, {
+      audioT.receiver.transform = new RTCRtpScriptTransform(worker, {
         operation: 'decrypt', senderId: peerId,
       })
-      slot.videoTransceiver.receiver.transform = new RTCRtpScriptTransform(worker, {
+      videoT.receiver.transform = new RTCRtpScriptTransform(worker, {
         operation: 'decrypt', senderId: peerId,
       })
       console.log(`[WebRTC] E2EE decrypt transforms applied for peer ${peerId.slice(0, 8)}`)
@@ -229,8 +194,36 @@ export function useWebRTC({
       target: peerId,
       room_id: roomIdRef.current,
     })
-    console.log(`[WebRTC] addRemotePeer: ${peerId.slice(0, 8)}, mids: audio=${audioMid} video=${videoMid}, tracks: ${stream.getTracks().length}, pool remaining: ${transceiverPoolRef.current.length}`)
-  }, [removeRemotePeer, updateRemotePeersState])
+    console.log(`[WebRTC] bound ${peerId.slice(0, 8)}: audio=${audioMid} video=${videoMid}, tracks: ${stream.getTracks().length}`)
+  }, [updateRemotePeersState])
+
+  const addRemotePeer = useCallback((peerId: string, displayName?: string) => {
+    if (remotePeersRef.current.has(peerId)) {
+      removeRemotePeer(peerId)
+    }
+
+    const peer: RemotePeer = {
+      id: peerId,
+      displayName: displayName ?? peerId.slice(0, 8),
+      stream: new MediaStream(),
+      audioMid: null,
+      videoMid: null,
+      audioMuted: false,
+      videoMuted: false,
+      screenTransceiver: null,
+      screenStream: null,
+      e2ee: false,
+    }
+    remotePeersRef.current.set(peerId, peer)
+
+    const routed = routedMidsRef.current.get(peerId)
+    if (routed) {
+      bindPeerToMids(peerId, routed.audioMid, routed.videoMid)
+    } else {
+      updateRemotePeersState()
+    }
+    console.log(`[WebRTC] addRemotePeer: ${peerId.slice(0, 8)}, routed: ${!!routed}`)
+  }, [removeRemotePeer, bindPeerToMids, updateRemotePeersState])
 
   const reconcile = useCallback((participants: Array<{
     id: string; display_name?: string; audio_muted: boolean; video_muted: boolean; e2ee?: boolean
@@ -242,7 +235,10 @@ export function useWebRTC({
 
     // Remove peers no longer present.
     for (const peerId of [...remotePeersRef.current.keys()]) {
-      if (!desired.has(peerId)) removeRemotePeer(peerId)
+      if (!desired.has(peerId)) {
+        removeRemotePeer(peerId)
+        routedMidsRef.current.delete(peerId)
+      }
     }
     // Add peers not yet tracked.
     for (const p of remote) {
@@ -332,7 +328,7 @@ export function useWebRTC({
       pcRef.current = null
     }
     remotePeersRef.current.clear()
-    transceiverPoolRef.current = []
+    routedMidsRef.current.clear()
     updateRemotePeersState()
 
     const pc = new RTCPeerConnection({
@@ -461,8 +457,7 @@ export function useWebRTC({
     const offer = await pc.createOffer()
     await pc.setLocalDescription(offer)
 
-    // Now that mids are assigned, store pool and assign existing peers.
-    transceiverPoolRef.current = pool
+    // Now that mids are assigned, add existing peers.
     for (const peerId of existingPeers) {
       addRemotePeer(peerId, displayNames?.[peerId])
     }
@@ -565,15 +560,36 @@ export function useWebRTC({
       if (!pc) return
       const slots = data.needed_slots
       for (let i = 0; i < slots; i++) {
-        transceiverPoolRef.current.push({
-          audioTransceiver: pc.addTransceiver('audio', { direction: 'sendrecv' }),
-          videoTransceiver: pc.addTransceiver('video', { direction: 'sendrecv' }),
-        })
+        pc.addTransceiver('audio', { direction: 'sendrecv' })
+        pc.addTransceiver('video', { direction: 'sendrecv' })
       }
       await renegotiate()
-      // Pool grew — re-attempt any peers that were skipped while the pool was
-      // exhausted (they were never added to remotePeers, so reconcile adds them now).
       reconcile(lastParticipantsRef.current)
+      return
+    }
+
+    if (data.type === 'source_routed') {
+      const { from, audio_mid: audioMid, video_mid: videoMid } = data
+      routedMidsRef.current.set(from, { audioMid, videoMid })
+      const announced = new Set([audioMid, videoMid])
+      for (const [otherId, other] of routedMidsRef.current) {
+        if (otherId !== from && (announced.has(other.audioMid) || announced.has(other.videoMid))) {
+          routedMidsRef.current.delete(otherId)
+        }
+      }
+      for (const [otherId, other] of remotePeersRef.current) {
+        if (otherId === from) continue
+        if (other.audioMid && announced.has(other.audioMid)) {
+          other.audioMid = null
+          for (const t of other.stream.getAudioTracks()) other.stream.removeTrack(t)
+        }
+        if (other.videoMid && announced.has(other.videoMid)) {
+          other.videoMid = null
+          for (const t of other.stream.getVideoTracks()) other.stream.removeTrack(t)
+        }
+      }
+      updateRemotePeersState()
+      if (remotePeersRef.current.has(from)) bindPeerToMids(from, audioMid, videoMid)
       return
     }
 
@@ -647,7 +663,7 @@ export function useWebRTC({
       updateRemotePeersState()
       return
     }
-  }, [createOfferToServer, addRemotePeer, removeRemotePeer, reconcile, renegotiate, finishRenegotiation, updateRemotePeersState])
+  }, [createOfferToServer, bindPeerToMids, reconcile, renegotiate, finishRenegotiation, updateRemotePeersState])
 
   const replaceLocalTracks = useCallback(async (stream: MediaStream) => {
     const audioTrack = stream.getAudioTracks()[0] ?? null

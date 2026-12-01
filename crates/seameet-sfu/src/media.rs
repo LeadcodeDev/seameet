@@ -221,6 +221,7 @@ pub async fn run_media(
     let mut rtp_rx_count: u64 = 0;
     let mut rtp_tx_count: u64 = 0;
     let mut pending_media: HashMap<ParticipantId, Vec<ForwardedMedia>> = HashMap::new();
+    let mut announced_slots: HashMap<ParticipantId, (Mid, Mid)> = HashMap::new();
     let mut source_keyframe_pending: HashMap<ParticipantId, Instant> = HashMap::new();
     // Track the high-water-mark sequence per mid so that when a source leaves
     // and another reuses the same mid, sequences continue monotonically.
@@ -415,6 +416,9 @@ pub async fn run_media(
                         let created_new = !had_slot && source_slots.contains_key(&m.source_pid);
                         let gained_screen_mid = !had_screen_mid && source_slots.get(&m.source_pid)
                             .and_then(|s| s.screen_mid).is_some();
+                        if created_new {
+                            announce_slots(&source_slots, &mut announced_slots, &ws_tx, &room_id);
+                        }
                         if created_new || gained_screen_mid {
                             info!(
                                 participant = %pid,
@@ -530,6 +534,7 @@ pub async fn run_media(
                             if flushed_count > 0 {
                                 info!(participant = %pid, flushed_count, "flushed buffered media after renegotiation");
                             }
+                            announce_slots(&source_slots, &mut announced_slots, &ws_tx, &room_id);
                         }
 
                         // Request keyframes after renegotiation to avoid freeze.
@@ -590,6 +595,7 @@ pub async fn run_media(
                             );
                         }
                         pending_media.remove(&left_pid);
+                        announced_slots.remove(&left_pid);
                         muted_peers.remove(&left_pid);
                         source_keyframe_pending.remove(&left_pid);
                         audio_levels.remove(&left_pid);
@@ -1021,6 +1027,33 @@ pub fn needs_renegotiation(
     }
 }
 
+/// Sends `source_routed` for every slot whose mids the client has not been told yet.
+fn announce_slots(
+    source_slots: &HashMap<ParticipantId, SourceSlot>,
+    announced: &mut HashMap<ParticipantId, (Mid, Mid)>,
+    ws_tx: &WsSink,
+    room_id: &str,
+) {
+    announced.retain(|source, _| source_slots.contains_key(source));
+    for (source, slot) in source_slots {
+        let mids = (slot.audio_mid, slot.video_mid);
+        if announced.get(source) == Some(&mids) {
+            continue;
+        }
+        let msg = SdpMessage::SourceRouted {
+            from: *source,
+            room_id: room_id.to_owned(),
+            audio_mid: slot.audio_mid.to_string(),
+            video_mid: slot.video_mid.to_string(),
+        };
+        if let Ok(json) = serde_json::to_string(&msg) {
+            if ws_tx.send(json) {
+                announced.insert(*source, mids);
+            }
+        }
+    }
+}
+
 fn get_or_create_slot<'a>(
     source_pid: ParticipantId,
     source_slots: &'a mut HashMap<ParticipantId, SourceSlot>,
@@ -1303,6 +1336,39 @@ mod tests {
         msg.extend_from_slice(&STUN_MAGIC_COOKIE);
         msg.extend_from_slice(&[7u8; 12]);
         msg
+    }
+
+    #[test]
+    fn announce_slots_sends_each_mapping_once() {
+        let mut slots = HashMap::new();
+        let all_mids = vec![
+            (mid("0"), MediaKind::Audio),
+            (mid("1"), MediaKind::Video),
+            (mid("2"), MediaKind::Audio),
+            (mid("3"), MediaKind::Video),
+        ];
+        get_or_create_slot(pid(7), &mut slots, &all_mids, Some(mid("0")), Some(mid("1")), None, 111, 96, &no_watermarks(), false);
+        let (ws_tx, mut ws_rx) = WsSink::channel(8);
+        let mut announced = HashMap::new();
+
+        announce_slots(&slots, &mut announced, &ws_tx, "r");
+        announce_slots(&slots, &mut announced, &ws_tx, "r");
+
+        let sent: SdpMessage = serde_json::from_str(&ws_rx.try_recv().unwrap()).unwrap();
+        assert_eq!(
+            sent,
+            SdpMessage::SourceRouted {
+                from: pid(7),
+                room_id: "r".into(),
+                audio_mid: "2".into(),
+                video_mid: "3".into(),
+            }
+        );
+        assert!(ws_rx.try_recv().is_err());
+
+        slots.clear();
+        announce_slots(&slots, &mut announced, &ws_tx, "r");
+        assert!(announced.is_empty());
     }
 
     #[test]

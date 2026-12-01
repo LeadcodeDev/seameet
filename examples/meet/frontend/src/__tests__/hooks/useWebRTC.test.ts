@@ -39,6 +39,39 @@ function renderWebRTC(signaling?: ReturnType<typeof createMockSignaling>) {
   }
 }
 
+const part = (id: string) => ({ id, audio_muted: false, video_muted: false, screen_sharing: false })
+
+async function join(result: { current: ReturnType<typeof useWebRTC> }) {
+  await act(async () => {
+    result.current.handleMessage({ type: 'ready', room_id: 'room-1', initiator: true, peers: [] })
+    await new Promise(r => setTimeout(r, 20))
+  })
+}
+
+async function send(result: { current: ReturnType<typeof useWebRTC> }, msg: SignalingMessage) {
+  await act(async () => {
+    result.current.handleMessage(msg)
+    await new Promise(r => setTimeout(r, 10))
+  })
+}
+
+function routed(from: string, audio_mid: string, video_mid: string): SignalingMessage {
+  return { type: 'source_routed', from, room_id: 'room-1', audio_mid, video_mid }
+}
+
+function status(...ids: string[]): SignalingMessage {
+  return { type: 'room_status', room_id: 'room-1', participants: ['p1', ...ids].map(part) }
+}
+
+function receiverIds(mids: string[]): string[] {
+  const pc = MockRTCPeerConnection.instances.at(-1)!
+  return mids.map(m => pc.getTransceivers().find(t => t.mid === m)!.receiver.track.id).sort()
+}
+
+function streamIds(result: { current: ReturnType<typeof useWebRTC> }, id: string): string[] {
+  return result.current.remotePeers.get(id)!.stream.getTracks().map(t => t.id).sort()
+}
+
 async function flushAsync(): Promise<void> {
   await act(async () => {
     await new Promise(resolve => setTimeout(resolve, 20))
@@ -508,43 +541,19 @@ describe('useWebRTC', () => {
     expect(result.current.remotePeers.get('peer-b')?.audioMuted).toBe(false)
   })
 
-  it('routes an ontrack track to the peer owning that mid, even if it arrived before re-add (INV-2)', async () => {
+  it('routes an ontrack track to the peer owning that mid, even if it arrived before binding (INV-2)', async () => {
     const { result } = renderWebRTC()
-    await act(async () => {
-      result.current.handleMessage({ type: 'ready', room_id: 'room-1', initiator: true, peers: ['peer-a'] })
-      await new Promise(r => setTimeout(r, 20))
-    })
-
-    const videoMid = result.current.remotePeers.get('peer-a')!.videoMid!
+    await join(result)
     const pc = MockRTCPeerConnection.instances.at(-1)!
 
-    // Remove peer-a so its slot (and mid) returns to the pool.
-    await act(async () => {
-      result.current.handleMessage({
-        type: 'room_status', room_id: 'room-1',
-        participants: [{ id: 'p1', audio_muted: false, video_muted: false, screen_sharing: false }],
-      })
-      await new Promise(r => setTimeout(r, 10))
-    })
-
-    // A track arrives for that mid while no peer owns it → must be buffered, not dropped.
     const lateTrack = { kind: 'video', id: 'late-video-track' } as unknown as MediaStreamTrack
     await act(async () => {
-      pc.ontrack?.({ track: lateTrack, transceiver: { mid: videoMid } } as unknown as RTCTrackEvent)
+      pc.ontrack?.({ track: lateTrack, transceiver: { mid: '3' } } as unknown as RTCTrackEvent)
       await new Promise(r => setTimeout(r, 5))
     })
 
-    // peer-a rejoins, reusing the same front-of-pool slot/mid → buffered track is attached.
-    await act(async () => {
-      result.current.handleMessage({
-        type: 'room_status', room_id: 'room-1',
-        participants: [
-          { id: 'p1', audio_muted: false, video_muted: false, screen_sharing: false },
-          { id: 'peer-a', audio_muted: false, video_muted: false, screen_sharing: false },
-        ],
-      })
-      await new Promise(r => setTimeout(r, 10))
-    })
+    await send(result, status('peer-a'))
+    await send(result, routed('peer-a', '2', '3'))
 
     const stream = result.current.remotePeers.get('peer-a')!.stream
     expect(stream.getTracks().some(t => t.id === 'late-video-track')).toBe(true)
@@ -552,54 +561,77 @@ describe('useWebRTC', () => {
 
   it('requests a keyframe for each newly added peer', async () => {
     const { result, signaling } = renderWebRTC()
-    await act(async () => {
-      result.current.handleMessage({ type: 'ready', room_id: 'room-1', initiator: true, peers: ['peer-a'] })
-      await new Promise(r => setTimeout(r, 20))
-    })
+    await join(result)
+    await send(result, status('peer-a'))
+    await send(result, routed('peer-a', '2', '3'))
     const kf = signaling._sent.filter(m => m.type === 'request_keyframe' && (m as { target: string }).target === 'peer-a')
     expect(kf.length).toBeGreaterThan(0)
   })
 
-  it('adds peers skipped due to pool exhaustion after request_renegotiation grows the pool (B1)', async () => {
+  it('adds all peers beyond the pre-allocated slots', async () => {
     const { result } = renderWebRTC()
-
-    // Join with no existing peers → pool = MAX_PEER_SLOTS (7).
-    await act(async () => {
-      result.current.handleMessage({ type: 'ready', room_id: 'room-1', initiator: true, peers: [] })
-      await new Promise(r => setTimeout(r, 20))
-    })
-    // Apply the initial answer so the connection is established.
-    await act(async () => {
-      result.current.handleMessage({ type: 'answer', from: 'server', to: 'p1', room_id: 'room-1', sdp: 'a0' })
-      await new Promise(r => setTimeout(r, 10))
-    })
-
-    // room_status with 8 REMOTE peers (+ self) → only 7 fit; the 8th is skipped.
-    const participants = [
-      { id: 'p1', audio_muted: false, video_muted: false, screen_sharing: false },
-      ...Array.from({ length: 8 }, (_, i) => ({
-        id: `peer-${i}`, audio_muted: false, video_muted: false, screen_sharing: false,
-      })),
-    ]
-    await act(async () => {
-      result.current.handleMessage({ type: 'room_status', room_id: 'room-1', participants })
-      await new Promise(r => setTimeout(r, 20))
-    })
-    expect(result.current.remotePeers.size).toBe(7) // 8th skipped — pool exhausted
-
-    // Server asks for 1 more slot. The handler grows the pool, renegotiates,
-    // and (the fix) re-reconciles → the 8th peer is finally added.
-    await act(async () => {
-      result.current.handleMessage({ type: 'request_renegotiation', room_id: 'room-1', needed_slots: 1 })
-      await new Promise(r => setTimeout(r, 20))
-    })
-    // Apply the renegotiation answer.
-    await act(async () => {
-      result.current.handleMessage({ type: 'answer', from: 'server', to: 'p1', room_id: 'room-1', sdp: 'a1' })
-      await new Promise(r => setTimeout(r, 20))
-    })
-
+    await join(result)
+    await send(result, status(...Array.from({ length: 8 }, (_, i) => `peer-${i}`)))
     expect(result.current.remotePeers.size).toBe(8)
+  })
+
+  it('source_routed then room_status binds exactly the announced mids', async () => {
+    const { result } = renderWebRTC()
+    await join(result)
+    await send(result, routed('peer-a', '6', '7'))
+    expect(result.current.remotePeers.size).toBe(0)
+    await send(result, status('peer-a'))
+    const peer = result.current.remotePeers.get('peer-a')!
+    expect(peer.audioMid).toBe('6')
+    expect(peer.videoMid).toBe('7')
+    expect(streamIds(result, 'peer-a')).toEqual(receiverIds(['6', '7']))
+  })
+
+  it('room_status then source_routed binds exactly the announced mids', async () => {
+    const { result } = renderWebRTC()
+    await join(result)
+    await send(result, status('peer-a'))
+    expect(result.current.remotePeers.get('peer-a')!.audioMid).toBeNull()
+    expect(streamIds(result, 'peer-a')).toEqual([])
+    await send(result, routed('peer-a', '6', '7'))
+    const peer = result.current.remotePeers.get('peer-a')!
+    expect(peer.audioMid).toBe('6')
+    expect(peer.videoMid).toBe('7')
+    expect(streamIds(result, 'peer-a')).toEqual(receiverIds(['6', '7']))
+  })
+
+  it('rebinds a new peer to mids freed by departed peers (issue 32 case 1)', async () => {
+    const { result } = renderWebRTC()
+    await join(result)
+    await send(result, status('peer-b', 'peer-c'))
+    await send(result, routed('peer-b', '2', '3'))
+    await send(result, routed('peer-c', '4', '5'))
+    expect(streamIds(result, 'peer-b')).toEqual(receiverIds(['2', '3']))
+    expect(streamIds(result, 'peer-c')).toEqual(receiverIds(['4', '5']))
+
+    await send(result, status('peer-c'))
+    await send(result, status())
+    expect(result.current.remotePeers.size).toBe(0)
+
+    await send(result, status('peer-d'))
+    await send(result, routed('peer-d', '2', '3'))
+    const d = result.current.remotePeers.get('peer-d')!
+    expect(d.audioMid).toBe('2')
+    expect(d.videoMid).toBe('3')
+    expect(streamIds(result, 'peer-d')).toEqual(receiverIds(['2', '3']))
+  })
+
+  it('re-announcing a mid for another source strips it from the previous holder', async () => {
+    const { result } = renderWebRTC()
+    await join(result)
+    await send(result, status('peer-b', 'peer-d'))
+    await send(result, routed('peer-b', '2', '3'))
+    await send(result, routed('peer-d', '2', '3'))
+    const b = result.current.remotePeers.get('peer-b')!
+    expect(b.audioMid).toBeNull()
+    expect(b.videoMid).toBeNull()
+    expect(streamIds(result, 'peer-b')).toEqual([])
+    expect(streamIds(result, 'peer-d')).toEqual(receiverIds(['2', '3']))
   })
 
   it('releases the lock via watchdog if the initial answer never arrives (G1)', async () => {

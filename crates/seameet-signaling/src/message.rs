@@ -275,6 +275,18 @@ pub enum SdpMessage {
         room_id: String,
     },
     /// Error response from the server.
+    /// Server → client: the receiver mids that carry a source's audio and
+    /// video. Sent each time the SFU creates or changes that source's slot.
+    SourceRouted {
+        /// The participant whose media is carried.
+        from: ParticipantId,
+        /// Target room.
+        room_id: String,
+        /// Mid of the receiver's audio transceiver for this source.
+        audio_mid: String,
+        /// Mid of the receiver's video transceiver for this source.
+        video_mid: String,
+    },
     Error {
         /// Error code.
         code: u16,
@@ -310,7 +322,8 @@ impl SdpMessage {
             | Self::E2eeKeyRotation { room_id, .. }
             | Self::ChatMessage { room_id, .. }
             | Self::ActiveSpeaker { room_id, .. }
-            | Self::ScreenShareRouted { room_id, .. } => Some(room_id),
+            | Self::ScreenShareRouted { room_id, .. }
+            | Self::SourceRouted { room_id, .. } => Some(room_id),
             Self::Error { .. } => None,
         }
     }
@@ -343,6 +356,7 @@ impl SdpMessage {
             Self::ChatMessage { .. } => "chat_message",
             Self::ActiveSpeaker { .. } => "active_speaker",
             Self::ScreenShareRouted { .. } => "screen_share_routed",
+            Self::SourceRouted { .. } => "source_routed",
             Self::Error { .. } => "error",
         }
     }
@@ -375,6 +389,7 @@ impl SdpMessage {
             | Self::RoomStatus { .. }
             | Self::ActiveSpeaker { .. }
             | Self::ScreenShareRouted { .. }
+            | Self::SourceRouted { .. }
             | Self::Error { .. } => None,
         }
     }
