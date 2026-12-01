@@ -62,6 +62,14 @@ async function getUserMediaPerKind(video: MediaTrackConstraints): Promise<MediaS
   }
 }
 
+/** Stops the camera and removes its tracks from `stream`, which turns the camera light off. */
+function stopCameraTracks(stream: MediaStream): void {
+  for (const track of stream.getVideoTracks()) {
+    track.stop()
+    stream.removeTrack(track)
+  }
+}
+
 /** Requests a camera track and adds it to `stream`. Returns false when none is available. */
 async function addCameraTrack(stream: MediaStream, settings: VideoSettings): Promise<boolean> {
   try {
@@ -145,6 +153,8 @@ export function useMediaDevices(options?: UseMediaDevicesOptions): UseMediaDevic
       if (!stream || cancelled) return
       if (initialVideoRef.current) {
         stream.getVideoTracks().forEach((t) => { t.enabled = true })
+      } else {
+        stopCameraTracks(stream)
       }
       if (initialAudioRef.current) {
         stream.getAudioTracks().forEach((t) => { t.enabled = true })
@@ -156,14 +166,11 @@ export function useMediaDevices(options?: UseMediaDevicesOptions): UseMediaDevic
 
   const toggleVideo = useCallback(async (): Promise<boolean> => {
     if (videoEnabled) {
-      // Turning off
-      if (streamRef.current) {
-        streamRef.current.getVideoTracks().forEach((t) => { t.enabled = false })
-      }
+      if (streamRef.current) stopCameraTracks(streamRef.current)
       setVideoEnabled(false)
       return false
     }
-    // Turning on — acquire stream if needed, and a camera if it has none
+    // Turning on — acquire stream if needed, then a fresh camera track
     const stream = await acquireStream()
     if (!stream) return false
     if (stream.getVideoTracks().length === 0 && !(await addCameraTrack(stream, videoSettingsRef.current))) {
