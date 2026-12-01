@@ -152,6 +152,20 @@ fn periodic(period: Duration) -> tokio::time::Interval {
     interval
 }
 
+fn next_wake(
+    timeout: Option<Instant>,
+    burst_start: Option<Instant>,
+    burst_index: usize,
+    bursting: bool,
+) -> Option<Instant> {
+    let burst = burst_start.filter(|_| bursting).and_then(|t0| {
+        PLI_BURST_DELAYS_MS
+            .get(burst_index)
+            .map(|ms| t0 + Duration::from_millis(*ms))
+    });
+    timeout.into_iter().chain(burst).min()
+}
+
 async fn wake_at(deadline: Option<Instant>) {
     match deadline {
         Some(at) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
@@ -516,16 +530,15 @@ pub async fn run_media(
             break;
         }
 
-        let next_burst = connected_at.and_then(|t0| {
-            PLI_BURST_DELAYS_MS
-                .get(post_connect_pli_count as usize)
-                .map(|ms| t0 + Duration::from_millis(*ms))
-        });
-        let wake = timeout
-            .into_iter()
-            .chain(next_burst)
-            .chain(path.deadline())
-            .min();
+        let wake = next_wake(
+            timeout,
+            connected_at,
+            post_connect_pli_count as usize,
+            ice_connected && media_started,
+        )
+        .into_iter()
+        .chain(path.deadline())
+        .min();
 
         tokio::select! {
             cmd = cmd_rx.recv() => {
@@ -3869,6 +3882,35 @@ a=mid:3\r\n";
         }
         let requests = keyframe_requests(&mut media.source_rx);
         assert!(requests >= 4, "{requests}");
+    }
+
+    #[test]
+    fn idle_wake_follows_rtc_timeout_without_cap() {
+        let timeout = Instant::now() + Duration::from_secs(10);
+        assert_eq!(next_wake(Some(timeout), None, 0, false), Some(timeout));
+        assert_eq!(next_wake(None, None, 0, false), None);
+    }
+
+    #[test]
+    fn stalled_burst_does_not_wake_in_the_past() {
+        let t0 = Instant::now() - Duration::from_secs(1);
+        let timeout = t0 + Duration::from_secs(10);
+        assert_eq!(next_wake(Some(timeout), Some(t0), 2, false), Some(timeout));
+        assert_eq!(next_wake(None, Some(t0), 2, false), None);
+    }
+
+    #[test]
+    fn active_burst_wakes_at_next_step() {
+        let t0 = Instant::now();
+        let timeout = t0 + Duration::from_secs(10);
+        assert_eq!(
+            next_wake(Some(timeout), Some(t0), 2, true),
+            Some(t0 + Duration::from_millis(500))
+        );
+        assert_eq!(
+            next_wake(Some(timeout), Some(t0), PLI_BURST_DELAYS_MS.len(), true),
+            Some(timeout)
+        );
     }
 
     #[tokio::test]
