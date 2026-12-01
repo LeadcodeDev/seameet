@@ -43,7 +43,9 @@ impl AuthProvider for OpenAuth {
 fn build_jwks_auth() -> Option<JwksAuth> {
     let jwks_url = var("SEAMEET_JWKS_URL").ok().filter(|s| !s.is_empty())?;
     let issuer = var("SEAMEET_OIDC_ISSUER").ok().filter(|s| !s.is_empty())?;
-    let audience = var("SEAMEET_OIDC_AUDIENCE").ok().filter(|s| !s.is_empty())?;
+    let audience = var("SEAMEET_OIDC_AUDIENCE")
+        .ok()
+        .filter(|s| !s.is_empty())?;
     let pid_namespace = var("SEAMEET_PID_NAMESPACE")
         .ok()
         .and_then(|s| Uuid::from_str(s.trim()).ok())

@@ -93,11 +93,11 @@ pub use crate::codec::{
     Vp8EncoderConfig,
 };
 #[cfg(feature = "room")]
+pub use crate::domain::RoomEvent;
+#[cfg(feature = "room")]
 pub use crate::domain::{
     AudioSource, Decoder, EncodedAudio, EncodedVideo, Encoder, Passthrough, PcmFrame, Processor,
     ProcessorHint, TrackDirection, TrackHandle, TrackId, VideoFrame, VideoSource, VideoTrackKind,
 };
-#[cfg(feature = "room")]
-pub use crate::domain::RoomEvent;
 #[cfg(feature = "room")]
 pub use room::{Room, RoomConfig, RoomHandle};

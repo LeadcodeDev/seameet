@@ -1,9 +1,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use bytes::Bytes;
 use crate::domain::frame::EncodedVideo;
 use crate::domain::SeaMeetError;
+use bytes::Bytes;
 use tokio::sync::mpsc;
 
 use crate::rtp::packet::RtpPacket;
@@ -172,16 +172,26 @@ mod tests {
         }
 
         // 4000 / 1200 = 3.33 → 4 packets.
-        assert!(packets.len() >= 4, "expected >= 4 packets, got {}", packets.len());
+        assert!(
+            packets.len() >= 4,
+            "expected >= 4 packets, got {}",
+            packets.len()
+        );
 
         // Only the last packet should have the marker bit set.
         for pkt in &packets[..packets.len() - 1] {
             assert!(!pkt.marker, "non-last fragment should not have marker");
         }
-        assert!(packets.last().expect("last").marker, "last fragment must have marker");
+        assert!(
+            packets.last().expect("last").marker,
+            "last fragment must have marker"
+        );
 
         // Total payload should reconstruct the original frame.
-        let total_payload: Vec<u8> = packets.iter().flat_map(|p| p.payload.iter().copied()).collect();
+        let total_payload: Vec<u8> = packets
+            .iter()
+            .flat_map(|p| p.payload.iter().copied())
+            .collect();
         assert_eq!(total_payload.len(), 4000);
         assert!(total_payload.iter().all(|&b| b == 0xAB));
     }

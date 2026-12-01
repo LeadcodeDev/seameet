@@ -3,13 +3,13 @@
 use std::any::Any;
 use std::time::Duration;
 
-use seameet::{
-    AudioPassthrough, Encoder, Passthrough, PcmFrame, Processor, ProcessorHint,
-    ParticipantId, Room, RoomConfig, RoomEvent, SeaMeetError, VideoFrame,
-};
 use seameet::pipeline::outbound::rtp_channel;
 use seameet::pipeline::{OutboundPipeline, Peer};
 use seameet::rtp::RtpPacket;
+use seameet::{
+    AudioPassthrough, Encoder, ParticipantId, Passthrough, PcmFrame, Processor, ProcessorHint,
+    Room, RoomConfig, RoomEvent, SeaMeetError, VideoFrame,
+};
 use tokio_stream::StreamExt;
 
 #[tokio::test]
@@ -158,7 +158,10 @@ async fn test_custom_processor() {
     // Should receive the Custom event.
     let evt = event_rx.try_recv().expect("event");
     match evt {
-        RoomEvent::Custom { participant, payload } => {
+        RoomEvent::Custom {
+            participant,
+            payload,
+        } => {
             assert_eq!(participant, id);
             assert_eq!(*payload.downcast_ref::<u32>().expect("u32"), 123);
         }

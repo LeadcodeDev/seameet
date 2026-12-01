@@ -1,9 +1,9 @@
-use bytes::Bytes;
 use crate::domain::events::RoomEvent;
 use crate::domain::frame::{EncodedAudio, EncodedVideo, PcmFrame};
 use crate::domain::traits::{Encoder, ProcessorHint};
 use crate::domain::SeaMeetError;
 use crate::rtp::RtpSender;
+use bytes::Bytes;
 use tokio::sync::{broadcast, mpsc};
 use tracing::debug;
 
@@ -61,8 +61,8 @@ impl<E: Encoder<PcmFrame, EncodedAudio>> OutboundPipeline<E> {
 
     /// Sets the video frame rate for timestamp computation.
     pub fn set_video_fps(&mut self, fps: u32) {
-        if fps > 0 {
-            self.video_ts_step = VIDEO_CLOCK_RATE / fps;
+        if let Some(step) = VIDEO_CLOCK_RATE.checked_div(fps) {
+            self.video_ts_step = step;
         }
     }
 

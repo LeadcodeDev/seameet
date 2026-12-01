@@ -54,9 +54,7 @@ mod tests {
             let msg = ws.recv().await.expect("recv");
             if matches!(
                 msg,
-                SdpMessage::Ready { .. }
-                    | SdpMessage::Join { .. }
-                    | SdpMessage::RoomStatus { .. }
+                SdpMessage::Ready { .. } | SdpMessage::Join { .. } | SdpMessage::RoomStatus { .. }
             ) {
                 continue;
             }
@@ -671,9 +669,7 @@ mod tests {
                     ..
                 } = &msg
                 {
-                    if room_id == "reconnect-room"
-                        && participants.iter().any(|p| p.id == id_a)
-                    {
+                    if room_id == "reconnect-room" && participants.iter().any(|p| p.id == id_a) {
                         return true;
                     }
                 }
@@ -715,8 +711,7 @@ mod tests {
                         ..
                     } = &msg
                     {
-                        if room_id == "reconnect-room"
-                            && !participants.iter().any(|p| p.id == id_a)
+                        if room_id == "reconnect-room" && !participants.iter().any(|p| p.id == id_a)
                         {
                             return Err("A was removed from room after A1 closed");
                         }
@@ -810,7 +805,9 @@ mod tests {
         let killed = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 match ws.recv().await {
-                    Ok(SdpMessage::Error { message, .. }) if message == "e2ee_required" => return true,
+                    Ok(SdpMessage::Error { message, .. }) if message == "e2ee_required" => {
+                        return true
+                    }
                     Ok(_) => continue,
                     Err(_) => return false,
                 }

@@ -64,10 +64,10 @@ mod inner {
 
     impl Encoder<VideoFrame, EncodedVideo> for Vp8Encoder {
         fn encode(&mut self, input: VideoFrame) -> Result<EncodedVideo, SeaMeetError> {
-            tracing::warn!(
-                "using VP8 stub encoder: no native VP8 encoder is available"
-            );
-            let is_keyframe = self.frame_count % self.config.keyframe_interval == 0;
+            tracing::warn!("using VP8 stub encoder: no native VP8 encoder is available");
+            let is_keyframe = self
+                .frame_count
+                .is_multiple_of(self.config.keyframe_interval);
             self.frame_count += 1;
             // Stub: return a minimal payload.
             Ok(EncodedVideo {
@@ -95,9 +95,7 @@ mod inner {
 
     impl Decoder<EncodedVideo, VideoFrame> for Vp8Decoder {
         fn decode(&mut self, input: EncodedVideo) -> Result<VideoFrame, SeaMeetError> {
-            tracing::warn!(
-                "using VP8 stub decoder: no native VP8 decoder is available"
-            );
+            tracing::warn!("using VP8 stub decoder: no native VP8 decoder is available");
             let size = (self.config.width * self.config.height * 3) as usize;
             Ok(VideoFrame {
                 data: Arc::new(vec![0u8; size]),
@@ -148,12 +146,7 @@ mod tests {
         let mut encoder = Vp8Encoder::new(config).expect("encoder");
 
         let results: Vec<bool> = (0..6)
-            .map(|_| {
-                encoder
-                    .encode(test_frame())
-                    .expect("encode")
-                    .is_keyframe
-            })
+            .map(|_| encoder.encode(test_frame()).expect("encode").is_keyframe)
             .collect();
 
         // Keyframes at indices 0, 3.

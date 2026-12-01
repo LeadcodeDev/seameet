@@ -168,19 +168,16 @@ impl<H: SignalingHooks> SignalingHooks for ClosureHooks<H> {
         let suppressed = self.inner.on_message(sdp, raw, pid, self_tx, state).await;
 
         // Emit events after inner processing.
-        match sdp {
-            SdpMessage::Join { room_id, .. } => {
-                if !pre_room_exists {
-                    let _ = self.event_tx.send(ServerEvent::RoomCreated {
-                        room_id: room_id.clone(),
-                    });
-                }
-                let _ = self.event_tx.send(ServerEvent::PeerConnected {
-                    participant: pid,
+        if let SdpMessage::Join { room_id, .. } = sdp {
+            if !pre_room_exists {
+                let _ = self.event_tx.send(ServerEvent::RoomCreated {
                     room_id: room_id.clone(),
                 });
             }
-            _ => {}
+            let _ = self.event_tx.send(ServerEvent::PeerConnected {
+                participant: pid,
+                room_id: room_id.clone(),
+            });
         }
 
         let _ = self.event_tx.send(ServerEvent::MessageReceived {
@@ -496,7 +493,11 @@ impl SeaMeetServerBuilder {
         });
 
         let listener = if self.listener {
-            Some(WsListener::bind(&self.ws_addr).await?.with_max_connections(self.max_connections))
+            Some(
+                WsListener::bind(&self.ws_addr)
+                    .await?
+                    .with_max_connections(self.max_connections),
+            )
         } else {
             None
         };
@@ -752,7 +753,10 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(matches!(first_join_reply(&server, 7).await, SdpMessage::Ready { .. }));
+        assert!(matches!(
+            first_join_reply(&server, 7).await,
+            SdpMessage::Ready { .. }
+        ));
         assert!(matches!(
             first_join_reply(&server, 8).await,
             SdpMessage::Error { code: 401, .. }

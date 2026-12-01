@@ -111,7 +111,10 @@ mod tests {
             sample_rate: 48000,
             channels: 1,
         };
-        assert!(matches!(chain.process_audio(&mut frame), ProcessorHint::Forward));
+        assert!(matches!(
+            chain.process_audio(&mut frame),
+            ProcessorHint::Forward
+        ));
     }
 
     #[test]
@@ -126,7 +129,10 @@ mod tests {
             sample_rate: 48000,
             channels: 1,
         };
-        assert!(matches!(chain.process_audio(&mut frame), ProcessorHint::Drop));
+        assert!(matches!(
+            chain.process_audio(&mut frame),
+            ProcessorHint::Drop
+        ));
     }
 
     #[test]
@@ -141,7 +147,10 @@ mod tests {
             channels: 1,
         };
         match chain.process_audio(&mut frame) {
-            ProcessorHint::Emit(RoomEvent::Custom { participant, payload }) => {
+            ProcessorHint::Emit(RoomEvent::Custom {
+                participant,
+                payload,
+            }) => {
                 assert_eq!(participant, pid);
                 assert!(payload.downcast_ref::<u32>().is_some());
             }

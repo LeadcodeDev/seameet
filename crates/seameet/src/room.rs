@@ -4,8 +4,8 @@ use std::time::Instant;
 
 use crate::domain::events::RoomEvent;
 use crate::domain::frame::{PcmFrame, VideoFrame};
-use crate::domain::traits::Processor;
 use crate::domain::track::TrackId;
+use crate::domain::traits::Processor;
 use crate::domain::{ParticipantId, SeaMeetError};
 use crate::pipeline::peer_connection::{PeerCmd, PeerConnection, PeerEvent};
 use crate::pipeline::{MediaKind, Mid};
@@ -75,14 +75,10 @@ fn get_or_create_slot<'a>(
         .collect();
 
     let free_audio = all_mids.iter().find(|(mid, kind)| {
-        matches!(kind, MediaKind::Audio)
-            && Some(*mid) != own_audio_mid
-            && !used_mids.contains(mid)
+        matches!(kind, MediaKind::Audio) && Some(*mid) != own_audio_mid && !used_mids.contains(mid)
     });
     let free_video = all_mids.iter().find(|(mid, kind)| {
-        matches!(kind, MediaKind::Video)
-            && Some(*mid) != own_video_mid
-            && !used_mids.contains(mid)
+        matches!(kind, MediaKind::Video) && Some(*mid) != own_video_mid && !used_mids.contains(mid)
     });
 
     let (Some((a_mid, _)), Some((v_mid, _))) = (free_audio, free_video) else {
@@ -256,17 +252,13 @@ impl Room {
     fn read_participants(
         &self,
     ) -> std::sync::RwLockReadGuard<'_, HashMap<ParticipantId, ParticipantEntry>> {
-        self.participants
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
+        self.participants.read().unwrap_or_else(|p| p.into_inner())
     }
 
     fn write_participants(
         &self,
     ) -> std::sync::RwLockWriteGuard<'_, HashMap<ParticipantId, ParticipantEntry>> {
-        self.participants
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
+        self.participants.write().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Creates a new empty room with the given configuration.
@@ -396,9 +388,7 @@ impl Room {
             // Emit the leave events only if `remove_participant` did not
             // already remove this participant (and emit them).
             let (removed, now_empty) = {
-                let mut parts = participants_ref
-                    .write()
-                    .unwrap_or_else(|p| p.into_inner());
+                let mut parts = participants_ref.write().unwrap_or_else(|p| p.into_inner());
                 (parts.remove(&id).is_some(), parts.is_empty())
             };
             if removed {
@@ -541,18 +531,12 @@ impl Room {
         let participants = self.read_participants();
         participants
             .iter()
-            .flat_map(|(pid, entry)| {
-                entry.screen_tracks.iter().map(move |tid| (*pid, *tid))
-            })
+            .flat_map(|(pid, entry)| entry.screen_tracks.iter().map(move |tid| (*pid, *tid)))
             .collect()
     }
 
     /// Registers a screen share for a participant (called from signaling handler).
-    pub fn notify_screen_share_started(
-        &self,
-        participant: &ParticipantId,
-        track_id: TrackId,
-    ) {
+    pub fn notify_screen_share_started(&self, participant: &ParticipantId, track_id: TrackId) {
         {
             let mut participants = self.write_participants();
             if let Some(entry) = participants.get_mut(participant) {
@@ -566,11 +550,7 @@ impl Room {
     }
 
     /// Unregisters a screen share for a participant.
-    pub fn notify_screen_share_stopped(
-        &self,
-        participant: &ParticipantId,
-        track_id: TrackId,
-    ) {
+    pub fn notify_screen_share_stopped(&self, participant: &ParticipantId, track_id: TrackId) {
         {
             let mut participants = self.write_participants();
             if let Some(entry) = participants.get_mut(participant) {
@@ -908,7 +888,9 @@ mod tests {
         room.remove_participant(&id).await.expect("remove");
 
         let mut left = 0;
-        while let Ok(Some(evt)) = tokio::time::timeout(Duration::from_millis(500), events.next()).await {
+        while let Ok(Some(evt)) =
+            tokio::time::timeout(Duration::from_millis(500), events.next()).await
+        {
             if matches!(evt, RoomEvent::ParticipantLeft(_)) {
                 left += 1;
             }
@@ -943,7 +925,10 @@ mod tests {
                 _ => break,
             }
         }
-        assert!(saw_empty, "expected RoomEmpty after removing last participant");
+        assert!(
+            saw_empty,
+            "expected RoomEmpty after removing last participant"
+        );
     }
 
     #[tokio::test]
@@ -991,8 +976,14 @@ mod tests {
         let room = Room::new(RoomConfig::default());
         let id1 = ParticipantId::random();
         let id2 = ParticipantId::random();
-        let _ = room.add_participant(id1, DummySignaling, Passthrough).await.expect("add1");
-        let _ = room.add_participant(id2, DummySignaling, Passthrough).await.expect("add2");
+        let _ = room
+            .add_participant(id1, DummySignaling, Passthrough)
+            .await
+            .expect("add1");
+        let _ = room
+            .add_participant(id2, DummySignaling, Passthrough)
+            .await
+            .expect("add2");
 
         room.notify_screen_share_started(&id1, TrackId(10));
         room.notify_screen_share_started(&id2, TrackId(20));
@@ -1006,7 +997,10 @@ mod tests {
         let room = Room::new(RoomConfig::default());
         let mut events = room.events();
         let id = ParticipantId::random();
-        let _ = room.add_participant(id, DummySignaling, Passthrough).await.expect("add");
+        let _ = room
+            .add_participant(id, DummySignaling, Passthrough)
+            .await
+            .expect("add");
 
         // Consume ParticipantJoined.
         let _ = tokio::time::timeout(Duration::from_secs(1), events.next()).await;
@@ -1015,11 +1009,19 @@ mod tests {
         room.notify_screen_share_stopped(&id, TrackId(42));
 
         let evt1 = tokio::time::timeout(Duration::from_secs(1), events.next())
-            .await.expect("t1").expect("e1");
-        assert!(matches!(evt1, RoomEvent::ScreenShareStarted { track_id, .. } if track_id == TrackId(42)));
+            .await
+            .expect("t1")
+            .expect("e1");
+        assert!(
+            matches!(evt1, RoomEvent::ScreenShareStarted { track_id, .. } if track_id == TrackId(42))
+        );
 
         let evt2 = tokio::time::timeout(Duration::from_secs(1), events.next())
-            .await.expect("t2").expect("e2");
-        assert!(matches!(evt2, RoomEvent::ScreenShareStopped { track_id, .. } if track_id == TrackId(42)));
+            .await
+            .expect("t2")
+            .expect("e2");
+        assert!(
+            matches!(evt2, RoomEvent::ScreenShareStopped { track_id, .. } if track_id == TrackId(42))
+        );
     }
 }

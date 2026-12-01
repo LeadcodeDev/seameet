@@ -1,13 +1,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
 use crate::domain::SeaMeetError;
+use futures_util::{SinkExt, StreamExt};
 use std::net::SocketAddr;
 
 use tokio::net::{TcpListener, TcpStream};
-use tokio::task::JoinSet;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, warn};
@@ -308,7 +308,10 @@ mod tests {
         assert!(conn.is_some());
         let _first_ws = first.await.unwrap().unwrap();
 
-        let second = tokio::spawn(async move { tokio_tungstenite::connect_async(format!("ws://{addr}")).await });
+        let second =
+            tokio::spawn(
+                async move { tokio_tungstenite::connect_async(format!("ws://{addr}")).await },
+            );
         let result = tokio::time::timeout(Duration::from_millis(500), listener.accept()).await;
         assert!(result.is_err(), "second connection gets no handshake");
         second.abort();
@@ -342,6 +345,9 @@ mod tests {
         let _silent = tokio::net::TcpStream::connect(addr).await.unwrap();
         let result = tokio::time::timeout(Duration::from_millis(500), listener.accept()).await;
         assert!(result.is_err(), "no connection is produced");
-        assert!(listener.handshakes.is_empty(), "the stalled handshake was dropped");
+        assert!(
+            listener.handshakes.is_empty(),
+            "the stalled handshake was dropped"
+        );
     }
 }

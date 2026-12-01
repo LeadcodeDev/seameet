@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 
-use bytes::Bytes;
 use crate::domain::events::RoomEvent;
 use crate::domain::frame::{EncodedAudio, PcmFrame, VideoFrame};
 use crate::domain::track::{TrackHandle, TrackId, VideoTrackKind};
 use crate::domain::traits::{Decoder, Encoder, Processor};
 use crate::domain::{ParticipantId, SeaMeetError};
 use crate::rtp::RtpSender;
+use bytes::Bytes;
 use tokio::sync::{broadcast, mpsc};
 use tracing::debug;
 
@@ -15,10 +15,7 @@ use crate::pipeline::outbound::OutboundPipeline;
 use crate::pipeline::peer_connection::{PeerConnection, PeerEvent};
 
 /// Aggregates an inbound and outbound pipeline for a single participant.
-pub struct Peer<
-    D: Decoder<EncodedAudio, PcmFrame>,
-    E: Encoder<PcmFrame, EncodedAudio>,
-> {
+pub struct Peer<D: Decoder<EncodedAudio, PcmFrame>, E: Encoder<PcmFrame, EncodedAudio>> {
     /// The participant this peer represents.
     pub id: ParticipantId,
     /// Inbound pipeline (receives and decodes RTP).
@@ -41,11 +38,7 @@ where
     E: Encoder<PcmFrame, EncodedAudio> + Send + 'static,
 {
     /// Creates a new peer with the given pipelines.
-    pub fn new(
-        id: ParticipantId,
-        decoder: D,
-        outbound: OutboundPipeline<E>,
-    ) -> Self {
+    pub fn new(id: ParticipantId, decoder: D, outbound: OutboundPipeline<E>) -> Self {
         let (audio_tx, _) = broadcast::channel(64);
         let (video_tx, _) = broadcast::channel(16);
         let (event_tx, _event_rx) = mpsc::unbounded_channel();
@@ -220,13 +213,10 @@ where
         let inbound = self.inbound;
         let outbound = self.outbound;
 
-        let inbound_handle = tokio::spawn(async move {
-            inbound.run(inbound_stop).await
-        });
+        let inbound_handle = tokio::spawn(async move { inbound.run(inbound_stop).await });
 
-        let outbound_handle = tokio::spawn(async move {
-            outbound.run(audio_rx, outbound_stop).await
-        });
+        let outbound_handle =
+            tokio::spawn(async move { outbound.run(audio_rx, outbound_stop).await });
 
         let _ = stop.recv().await;
         let _ = stop_tx.send(());
@@ -242,9 +232,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::outbound::rtp_channel;
     use crate::codec::AudioPassthrough;
     use crate::domain::traits::Encoder;
+    use crate::pipeline::outbound::rtp_channel;
     use crate::rtp::RtpPacket;
 
     #[tokio::test]

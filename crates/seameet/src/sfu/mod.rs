@@ -14,11 +14,11 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use dashmap::DashMap;
-use media::*;
 use crate::domain::ParticipantId;
 use crate::signaling::engine::{broadcast_room_status, SignalingHooks, SignalingState, WsSink};
 use crate::signaling::SdpMessage;
+use dashmap::DashMap;
+use media::*;
 use str0m::bwe::Bitrate;
 use str0m::change::SdpOffer;
 use str0m::net::Protocol;
@@ -60,11 +60,12 @@ impl Default for SfuConfig {
 impl SfuConfig {
     /// The host candidate address resolved from the configuration.
     pub fn resolved_host_ip(&self) -> std::net::IpAddr {
-        self.host_ip.unwrap_or(if self.udp_bind_ip.is_unspecified() {
-            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
-        } else {
-            self.udp_bind_ip
-        })
+        self.host_ip
+            .unwrap_or(if self.udp_bind_ip.is_unspecified() {
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+            } else {
+                self.udp_bind_ip
+            })
     }
 }
 
@@ -115,8 +116,7 @@ pub struct SfuServer {
 
 impl SfuServer {
     pub async fn new(config: SfuConfig) -> Result<Arc<Self>, std::io::Error> {
-        let shared_socket =
-            Arc::new(UdpSocket::bind((config.udp_bind_ip, config.udp_port)).await?);
+        let shared_socket = Arc::new(UdpSocket::bind((config.udp_bind_ip, config.udp_port)).await?);
         let host_ip = config.resolved_host_ip();
         if config.host_ip.is_none() && config.udp_bind_ip.is_unspecified() {
             warn!(
@@ -256,7 +256,11 @@ impl SignalingHooks for SfuServer {
                             }
                             Err(_) => {
                                 warn!(participant = %pid, "renegotiation reply channel closed");
-                                send_offer_error(self_tx, 503, "media session ended, send a new offer");
+                                send_offer_error(
+                                    self_tx,
+                                    503,
+                                    "media session ended, send a new offer",
+                                );
                             }
                         }
                     }
@@ -354,12 +358,8 @@ impl SignalingHooks for SfuServer {
                     .next_peer_gen
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-                let audio_inflight = std::sync::Arc::new(
-                    std::sync::atomic::AtomicUsize::new(0),
-                );
-                let video_inflight = std::sync::Arc::new(
-                    std::sync::atomic::AtomicUsize::new(0),
-                );
+                let audio_inflight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let video_inflight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 let sfu_peer = SfuPeer {
                     cmd_tx,
                     ws_tx: self_tx.clone(),
@@ -504,7 +504,9 @@ impl SignalingHooks for SfuServer {
                         for (id, peer) in p.iter() {
                             if *id != pid {
                                 let _ = peer.ws_tx.send(json.clone());
-                                let _ = peer.cmd_tx.send(PeerCmd::SourceScreenStopped { pid: *from });
+                                let _ = peer
+                                    .cmd_tx
+                                    .send(PeerCmd::SourceScreenStopped { pid: *from });
                             }
                         }
                     }
@@ -692,7 +694,7 @@ impl SignalingHooks for SfuServer {
                     if let Some(room) = rooms.get(room_id) {
                         let p = room.peers.read().await;
                         let remote_count = p.len();
-                        for (_id, peer) in p.iter() {
+                        for peer in p.values() {
                             let _ = peer.cmd_tx.send(PeerCmd::PeerCountChanged {
                                 remote_peer_count: remote_count,
                             });
@@ -1647,7 +1649,10 @@ mod tests {
                 break participants;
             }
         };
-        assert_eq!(remaining.iter().map(|p| p.id).collect::<Vec<_>>(), vec![pid(2)]);
+        assert_eq!(
+            remaining.iter().map(|p| p.id).collect::<Vec<_>>(),
+            vec![pid(2)]
+        );
 
         let rooms = ctx.hooks.rooms.read().await;
         let peers = rooms.get("r").expect("room kept for B").peers.read().await;
@@ -1724,24 +1729,55 @@ mod tests {
         let ctx = TestCtx::new().await;
         let (mut a, _ha) = ctx.connect_peer();
         join_and_register(&ctx, &mut a, pid(1), "r").await;
-        ctx.hooks.all_peers.write().await.get_mut(&pid(1)).unwrap().gen = 2;
+        ctx.hooks
+            .all_peers
+            .write()
+            .await
+            .get_mut(&pid(1))
+            .unwrap()
+            .gen = 2;
 
         release_media_session(&ctx.hooks.sessions, &ctx.hooks.all_peers, pid(1), 1).await;
-        assert!(ctx.hooks.sessions.read().await.get(&pid(1)).unwrap().has_media_task);
+        assert!(
+            ctx.hooks
+                .sessions
+                .read()
+                .await
+                .get(&pid(1))
+                .unwrap()
+                .has_media_task
+        );
 
         release_media_session(&ctx.hooks.sessions, &ctx.hooks.all_peers, pid(1), 2).await;
-        assert!(!ctx.hooks.sessions.read().await.get(&pid(1)).unwrap().has_media_task);
+        assert!(
+            !ctx.hooks
+                .sessions
+                .read()
+                .await
+                .get(&pid(1))
+                .unwrap()
+                .has_media_task
+        );
         assert!(!ctx.hooks.all_peers.read().await.contains_key(&pid(1)));
     }
 
     #[test]
     fn test_host_ip_comes_from_config() {
         let mut config = SfuConfig::default();
-        assert_eq!(config.resolved_host_ip(), std::net::IpAddr::from([127, 0, 0, 1]));
+        assert_eq!(
+            config.resolved_host_ip(),
+            std::net::IpAddr::from([127, 0, 0, 1])
+        );
         config.udp_bind_ip = std::net::IpAddr::from([10, 0, 0, 5]);
-        assert_eq!(config.resolved_host_ip(), std::net::IpAddr::from([10, 0, 0, 5]));
+        assert_eq!(
+            config.resolved_host_ip(),
+            std::net::IpAddr::from([10, 0, 0, 5])
+        );
         config.host_ip = Some(std::net::IpAddr::from([192, 168, 1, 2]));
-        assert_eq!(config.resolved_host_ip(), std::net::IpAddr::from([192, 168, 1, 2]));
+        assert_eq!(
+            config.resolved_host_ip(),
+            std::net::IpAddr::from([192, 168, 1, 2])
+        );
     }
 
     #[tokio::test]
@@ -1753,8 +1789,14 @@ mod tests {
             ..Default::default()
         };
         let sfu = SfuServer::new(config).await.unwrap();
-        assert_eq!(sfu.public_ip(), Some(std::net::IpAddr::from([203, 0, 113, 7])));
-        assert_eq!(sfu.udp_local_addr().ip(), std::net::IpAddr::from([127, 0, 0, 1]));
+        assert_eq!(
+            sfu.public_ip(),
+            Some(std::net::IpAddr::from([203, 0, 113, 7]))
+        );
+        assert_eq!(
+            sfu.udp_local_addr().ip(),
+            std::net::IpAddr::from([127, 0, 0, 1])
+        );
         sfu.shutdown();
     }
 

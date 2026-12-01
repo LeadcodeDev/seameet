@@ -75,9 +75,7 @@ impl PeerConnection {
             .local_addr()
             .map_err(|e| SeaMeetError::PeerConnection(format!("local_addr: {e}")))?;
 
-        let mut rtc = RtcConfig::new()
-            .set_rtp_mode(true)
-            .build();
+        let mut rtc = RtcConfig::new().set_rtp_mode(true).build();
 
         let candidate = Candidate::host(local_addr, Protocol::Udp)
             .map_err(|e| SeaMeetError::PeerConnection(format!("candidate: {e}")))?;
@@ -107,7 +105,9 @@ impl PeerConnection {
 
     /// Creates a local SDP offer. Returns the offer string and a pending
     /// state that must be completed with [`set_answer`](Self::set_answer).
-    pub fn create_offer(&mut self) -> Result<Option<(String, str0m::change::SdpPendingOffer)>, SeaMeetError> {
+    pub fn create_offer(
+        &mut self,
+    ) -> Result<Option<(String, str0m::change::SdpPendingOffer)>, SeaMeetError> {
         let api = self.rtc.sdp_api();
         match api.apply() {
             Some((offer, pending)) => Ok(Some((offer.to_sdp_string(), pending))),
@@ -176,7 +176,11 @@ impl PeerConnection {
             let wait = timeout
                 .map(|t| {
                     let now = Instant::now();
-                    if t > now { t - now } else { Duration::ZERO }
+                    if t > now {
+                        t - now
+                    } else {
+                        Duration::ZERO
+                    }
                 })
                 .unwrap_or(Duration::from_millis(100));
 
@@ -251,7 +255,11 @@ impl PeerConnection {
             let wait = timeout
                 .map(|t| {
                     let now = Instant::now();
-                    if t > now { t - now } else { Duration::ZERO }
+                    if t > now {
+                        t - now
+                    } else {
+                        Duration::ZERO
+                    }
                 })
                 .unwrap_or(Duration::from_millis(100));
 
@@ -374,15 +382,12 @@ impl PeerConnection {
             }
             Event::IceConnectionStateChange(state) => {
                 debug!(?state, "ICE state changed");
-                match state {
-                    IceConnectionState::Disconnected => {
-                        let _ = self.event_tx.send(PeerEvent::Disconnected);
-                    }
-                    _ => {}
+                if state == IceConnectionState::Disconnected {
+                    let _ = self.event_tx.send(PeerEvent::Disconnected);
                 }
             }
             Event::RtpPacket(pkt) => {
-                let seq_no: u64 = (*pkt.seq_no).into();
+                let seq_no: u64 = *pkt.seq_no;
                 let our_pkt = RtpPacket {
                     version: pkt.header.version,
                     padding: pkt.header.has_padding,
@@ -455,12 +460,10 @@ mod tests {
         // Add each other's candidates.
         let addr_a = pc_a.local_addr;
         let addr_b = pc_b.local_addr;
-        pc_a.rtc.add_remote_candidate(
-            Candidate::host(addr_b, Protocol::Udp).expect("cand b"),
-        );
-        pc_b.rtc.add_remote_candidate(
-            Candidate::host(addr_a, Protocol::Udp).expect("cand a"),
-        );
+        pc_a.rtc
+            .add_remote_candidate(Candidate::host(addr_b, Protocol::Udp).expect("cand b"));
+        pc_b.rtc
+            .add_remote_candidate(Candidate::host(addr_a, Protocol::Udp).expect("cand a"));
     }
 
     /// Helper: wait for both sides to emit `PeerEvent::Connected`.

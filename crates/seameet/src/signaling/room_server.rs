@@ -43,7 +43,10 @@ impl RoomServer {
         self.require_e2ee = required;
         if required {
             // Pre-populate state so RoomStatus advertises the requirement.
-            self.state.try_write().expect("freshly built").set_e2ee_required(true);
+            self.state
+                .try_write()
+                .expect("freshly built")
+                .set_e2ee_required(true);
         }
         self
     }

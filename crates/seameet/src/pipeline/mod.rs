@@ -14,5 +14,5 @@ pub use inbound::{InboundEvent, InboundPipeline};
 pub use outbound::{rtp_channel, OutboundPipeline};
 pub use peer::Peer;
 pub use peer_connection::{PeerCmd, PeerConnection, PeerEvent};
-pub use str0m::media::{MediaKind, Mid};
 pub use processor::ProcessorChain;
+pub use str0m::media::{MediaKind, Mid};

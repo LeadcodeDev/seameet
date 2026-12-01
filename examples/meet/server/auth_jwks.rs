@@ -16,7 +16,8 @@ use crate::http::{AuthOutcome, AuthProvider};
 /// sessions, which is what makes reconnect identity coherent in front of a
 /// real IdP. Override with `SEAMEET_PID_NAMESPACE` if you want to scope pids
 /// per-deployment (e.g. so a user from staging cannot collide with prod).
-pub const DEFAULT_PID_NAMESPACE: Uuid = Uuid::from_u128(0x73656d65_6574_5f70_6964_5f6e7331_3030);
+#[allow(clippy::unusual_byte_groupings)]
+pub const DEFAULT_PID_NAMESPACE: Uuid = Uuid::from_u128(0x73656d65_6574_5f70_6964_5f6e73313030);
 
 #[derive(Debug, Clone)]
 pub struct JwksConfig {
@@ -146,9 +147,7 @@ impl JwksAuth {
             .keys
             .read()
             .map_err(|_| "key cache poisoned".to_owned())?;
-        let key = keys
-            .get(&kid)
-            .ok_or_else(|| format!("unknown kid {kid}"))?;
+        let key = keys.get(&kid).ok_or_else(|| format!("unknown kid {kid}"))?;
 
         let mut validation = Validation::new(Algorithm::RS256);
         validation.set_issuer(&[&self.config.issuer]);
@@ -198,7 +197,9 @@ fn parse_jwks(body: &str) -> Result<HashMap<String, DecodingKey>, String> {
             continue;
         }
         let Some(kid) = jwk.kid else { continue };
-        let (Some(n), Some(e)) = (jwk.n, jwk.e) else { continue };
+        let (Some(n), Some(e)) = (jwk.n, jwk.e) else {
+            continue;
+        };
         let key = DecodingKey::from_rsa_components(&n, &e)
             .map_err(|err| format!("jwk {kid} invalid rsa components: {err}"))?;
         out.insert(kid, key);

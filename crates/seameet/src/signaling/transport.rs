@@ -17,7 +17,13 @@ impl WsSink {
     /// Creates a sink and its receiving half with the given queue capacity.
     pub fn channel(capacity: usize) -> (WsSink, mpsc::Receiver<String>) {
         let (tx, rx) = mpsc::channel(capacity);
-        (WsSink { tx, on_overflow: None }, rx)
+        (
+            WsSink {
+                tx,
+                on_overflow: None,
+            },
+            rx,
+        )
     }
 
     /// Aborts the given task when the queue overflows.

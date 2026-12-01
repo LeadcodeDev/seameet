@@ -1,0 +1,142 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUSTFLAGS: -D warnings
+  RUST_TOOLCHAIN: "1.99.0"
+  MSRV: "1.89"
+
+jobs:
+  rust:
+    name: rust (${{ matrix.task }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [fmt, clippy, test, doc]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        if: matrix.task != 'fmt'
+        with:
+          shared-key: rust-${{ matrix.task }}
+          cache-on-failure: true
+      - name: fmt
+        if: matrix.task == 'fmt'
+        run: cargo fmt --all -- --check
+      - name: clippy
+        if: matrix.task == 'clippy'
+        run: cargo clippy --workspace --all-targets --locked --features seameet/room -- -D warnings
+      - name: test
+        if: matrix.task == 'test'
+        run: cargo test --workspace --locked --features seameet/room
+      - name: doc
+        if: matrix.task == 'doc'
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc -p seameet --no-deps --locked --features sfu,room
+
+  features:
+    name: features (${{ matrix.flags }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        flags:
+          - --no-default-features
+          - --no-default-features --features tungstenite
+          - --no-default-features --features sfu
+          - --no-default-features --features room
+          - --features sfu,room
+          - --features opus-ffi
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-features
+          cache-on-failure: true
+      - name: install libopus
+        if: contains(matrix.flags, 'opus-ffi')
+        run: sudo apt-get update && sudo apt-get install -y libopus-dev
+      - run: cargo check -p seameet --all-targets --locked ${{ matrix.flags }}
+
+  msrv:
+    name: msrv
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.MSRV }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-msrv
+          cache-on-failure: true
+      - run: cargo check -p seameet --locked --features sfu,room
+
+  package:
+    name: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-package
+          cache-on-failure: true
+      - run: cargo publish --dry-run -p seameet --locked
+
+  audit:
+    name: audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - run: cargo audit
+
+  frontend:
+    name: frontend
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: examples/meet/frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: examples/meet/frontend/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec tsc -b
+      - run: pnpm test
+      - run: pnpm exec vite build
+      - run: pnpm audit --prod
