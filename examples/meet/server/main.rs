@@ -14,7 +14,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::auth_jwks::{JwksAuth, JwksConfig, DEFAULT_PID_NAMESPACE};
-use crate::http::{router, AppState, AuthOutcome, AuthProvider};
+use crate::http::{authorize_join, router, AppState, AuthOutcome, AuthProvider};
 
 const JWKS_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 
@@ -136,22 +136,13 @@ async fn main() {
         builder = builder.public_ip(ip);
     }
 
-    // The WS auth hook receives the bearer token sent by the client in the
-    // `Join` payload. THIS IS WHERE INTEGRATORS PLUG THEIR IAM.
-    //
-    // In a real deployment, the body of this closure should decode and
-    // verify the JWT signature against your IdP's JWKS, check `iss`/`aud`/
-    // `exp`, and confirm the `sub` claim resolves to the `pid` parameter.
-    // The `JwksAuth` provider in `auth_jwks.rs` shows one such pattern.
-    //
-    // In this example we simply accept any non-empty token. The contract
-    // we still demonstrate: the client MUST send a token. If it doesn't,
-    // the join is rejected — that's the integration point you can't skip.
-    builder = builder.on_authenticate(|_pid, _room_id, token| async move {
-        match token {
-            Some(t) if !t.is_empty() => Ok(()),
-            _ => Err("missing token".to_owned()),
-        }
+    // The WebSocket `join` goes through the same `AuthProvider` as the HTTP
+    // route. With JWKS, the participant id must be the one derived from the
+    // token's `sub`.
+    let ws_auth = Arc::clone(&auth);
+    builder = builder.on_authenticate(move |pid, room_id, token| {
+        let result = authorize_join(ws_auth.as_ref(), pid, &room_id, token.as_deref());
+        async move { result }
     });
 
     let rate_state: Arc<RwLock<HashMap<ParticipantId, (Instant, u32)>>> =
