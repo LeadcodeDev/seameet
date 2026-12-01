@@ -101,7 +101,7 @@ type Sessions = Arc<RwLock<HashMap<ParticipantId, PeerSession>>>;
 
 pub struct SfuServer {
     rooms: Rooms,
-    /// Global peers map used by the UDP reader for STUN broadcast.
+    /// Global peers map used by the UDP reader for STUN routing.
     /// Kept in sync with per-room peers.
     all_peers: Peers,
     socket: Arc<UdpSocket>,
@@ -415,12 +415,16 @@ impl SignalingHooks for SfuServer {
                 let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
                 let audio_inflight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 let video_inflight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let udp_inflight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let ice_ufrag: Arc<str> = rtc.direct_api().local_ice_credentials().ufrag.into();
                 let sfu_peer = SfuPeer {
                     cmd_tx,
                     ws_tx: self_tx.clone(),
                     gen: peer_gen,
                     audio_inflight: std::sync::Arc::clone(&audio_inflight),
                     video_inflight: std::sync::Arc::clone(&video_inflight),
+                    udp_inflight: std::sync::Arc::clone(&udp_inflight),
+                    ice_ufrag,
                 };
                 {
                     let mut p = room_peers.write().await;
@@ -432,6 +436,8 @@ impl SignalingHooks for SfuServer {
                             gen: peer_gen,
                             audio_inflight: std::sync::Arc::clone(&audio_inflight),
                             video_inflight: std::sync::Arc::clone(&video_inflight),
+                            udp_inflight: std::sync::Arc::clone(&udp_inflight),
+                            ice_ufrag: Arc::clone(&sfu_peer.ice_ufrag),
                         },
                     );
                 }
@@ -461,6 +467,7 @@ impl SignalingHooks for SfuServer {
                         cmd_rx,
                         audio_inflight,
                         video_inflight,
+                        udp_inflight,
                         peers_clone,
                         routes_clone,
                         own_audio_pt.unwrap_or(111),
@@ -1067,6 +1074,8 @@ mod tests {
                 gen: 0,
                 audio_inflight: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 video_inflight: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                udp_inflight: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                ice_ufrag: "test".into(),
             };
 
             let rooms = self.hooks.rooms.read().await;
@@ -2185,6 +2194,21 @@ mod tests {
         assert!(answer.contains("VP8/90000"));
         assert!(!answer.contains("VP9"));
         assert!(!answer.contains("H264"));
+    }
+
+    #[test]
+    fn test_local_ufrag_is_the_one_in_the_answer() {
+        use str0m::media::{Direction, MediaKind};
+        let mut browser = RtcConfig::new().build();
+        let mut changes = browser.sdp_api();
+        changes.add_media(MediaKind::Audio, Direction::SendRecv, None, None);
+        let (offer, _pending) = changes.apply().unwrap();
+
+        let mut sfu = sfu_rtc_config(Bitrate::kbps(1_000)).build();
+        let answer = sfu.sdp_api().accept_offer(offer).unwrap().to_sdp_string();
+        let ufrag = sfu.direct_api().local_ice_credentials().ufrag;
+
+        assert!(answer.contains(&format!("a=ice-ufrag:{ufrag}\r\n")));
     }
 
     #[tokio::test]
