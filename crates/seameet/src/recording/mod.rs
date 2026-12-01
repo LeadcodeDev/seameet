@@ -127,17 +127,10 @@ impl Recordings {
         self.request(|reply| Command::Finalize { key, reply }).await
     }
 
-    /// Returns the manifest of every recording in the sink, live, finished
-    /// or interrupted, oldest first. Objects that are not a readable
-    /// manifest at `{recording_id}/manifest.json` are skipped.
     pub async fn list(&self) -> Result<Vec<Manifest>, RecordingError> {
         self.request(|reply| Command::List { reply }).await
     }
 
-    /// Deletes the recording `id` with its tracks and parts; a missing
-    /// recording is `Ok`. A live recording is refused with
-    /// [`RecordingError::AlreadyRecording`] and one being finalised with
-    /// [`RecordingError::Busy`].
     pub async fn delete(&self, id: RecordingId) -> Result<(), RecordingError> {
         self.request(|reply| Command::Delete { id, reply }).await
     }

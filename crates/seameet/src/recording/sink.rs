@@ -27,8 +27,6 @@ pub trait RecordingSink: Send + Sync + 'static {
         key: &ObjectKey,
     ) -> impl Future<Output = Result<Self::Writer, SinkError>> + Send;
 
-    /// Returns each first key segment that has objects under it, once, in
-    /// any order; an empty sink returns an empty list.
     fn list_prefixes(&self) -> impl Future<Output = Result<Vec<ObjectKey>, SinkError>> + Send;
 
     /// Removes every object under `{prefix}/`; a missing prefix is `Ok`.
