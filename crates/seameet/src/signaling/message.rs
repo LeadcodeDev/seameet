@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::domain::{ParticipantId, Role};
+use crate::domain::{ParticipantId, RecordingId, Role};
 use serde::{Deserialize, Serialize};
 
 /// Status of a single participant within a room, used in `RoomStatus` snapshots.
@@ -24,6 +24,25 @@ pub struct AppStatus {
     pub id: ParticipantId,
     pub name: String,
     pub purpose: String,
+}
+
+/// An active room recording, listed in `RoomStatus` snapshots.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RoomRecording {
+    pub recording_id: RecordingId,
+    pub elapsed_ms: u64,
+}
+
+/// Why a room recording stopped.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordingStopReason {
+    /// A host stopped it.
+    Stopped,
+    /// The room closed.
+    RoomClosed,
+    /// The recorder failed.
+    Failed,
 }
 
 /// Messages exchanged over the signaling channel.
@@ -199,6 +218,9 @@ pub enum SdpMessage {
         /// Apps attached to the room. Omitted when there are none.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         apps: Vec<AppStatus>,
+        /// The active recording. Omitted when the room is not recorded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recording: Option<RoomRecording>,
     },
     /// Server-driven: an app was attached to the room.
     AppAttached {
@@ -213,6 +235,36 @@ pub enum SdpMessage {
         room_id: String,
         /// The detached app.
         app_id: ParticipantId,
+    },
+    /// Client → server: a host asks to start recording the room.
+    StartRecording {
+        /// The requesting host.
+        from: ParticipantId,
+        /// The room to record.
+        room_id: String,
+    },
+    /// Client → server: a host asks to stop recording the room.
+    StopRecording {
+        /// The requesting host.
+        from: ParticipantId,
+        /// The recorded room.
+        room_id: String,
+    },
+    /// Server-driven: the room is being recorded.
+    RecordingStarted {
+        /// The recorded room.
+        room_id: String,
+        /// The active recording.
+        recording: RoomRecording,
+    },
+    /// Server-driven: the room recording stopped.
+    RecordingStopped {
+        /// The recorded room.
+        room_id: String,
+        /// The stopped recording.
+        recording_id: RecordingId,
+        /// Why it stopped.
+        reason: RecordingStopReason,
     },
     /// E2EE: broadcasts a participant's ECDH public key to the room.
     E2eePublicKey {
@@ -342,6 +394,10 @@ impl SdpMessage {
             | Self::RoomStatus { room_id, .. }
             | Self::AppAttached { room_id, .. }
             | Self::AppDetached { room_id, .. }
+            | Self::StartRecording { room_id, .. }
+            | Self::StopRecording { room_id, .. }
+            | Self::RecordingStarted { room_id, .. }
+            | Self::RecordingStopped { room_id, .. }
             | Self::E2eePublicKey { room_id, .. }
             | Self::E2eeSenderKey { room_id, .. }
             | Self::E2eeKeyRotation { room_id, .. }
@@ -375,6 +431,10 @@ impl SdpMessage {
             Self::RoomStatus { .. } => "room_status",
             Self::AppAttached { .. } => "app_attached",
             Self::AppDetached { .. } => "app_detached",
+            Self::StartRecording { .. } => "start_recording",
+            Self::StopRecording { .. } => "stop_recording",
+            Self::RecordingStarted { .. } => "recording_started",
+            Self::RecordingStopped { .. } => "recording_stopped",
             Self::E2eePublicKey { .. } => "e2ee_public_key",
             Self::E2eeSenderKey { .. } => "e2ee_sender_key",
             Self::E2eeKeyRotation { .. } => "e2ee_key_rotation",
@@ -404,6 +464,8 @@ impl SdpMessage {
             | Self::UnmuteVideo { from, .. }
             | Self::VideoConfigChanged { from, .. }
             | Self::RequestKeyframe { from, .. }
+            | Self::StartRecording { from, .. }
+            | Self::StopRecording { from, .. }
             | Self::E2eePublicKey { from, .. }
             | Self::E2eeSenderKey { from, .. }
             | Self::E2eeKeyRotation { from, .. }
@@ -413,6 +475,8 @@ impl SdpMessage {
             | Self::RoomStatus { .. }
             | Self::AppAttached { .. }
             | Self::AppDetached { .. }
+            | Self::RecordingStarted { .. }
+            | Self::RecordingStopped { .. }
             | Self::ActiveSpeaker { .. }
             | Self::ScreenShareRouted { .. }
             | Self::SourceRouted { .. }
@@ -665,6 +729,7 @@ mod tests {
             ],
             e2ee_required: false,
             apps: Vec::new(),
+            recording: None,
         };
         let json = serde_json::to_string(&msg).expect("ser");
         assert!(json.contains("\"type\":\"room_status\""));
@@ -742,9 +807,81 @@ mod tests {
             participants: Vec::new(),
             e2ee_required: false,
             apps,
+            recording: None,
         };
         let out = serde_json::to_string(&msg).expect("ser");
         assert!(!out.contains("apps"));
+    }
+
+    #[test]
+    fn start_recording_wire_shape() {
+        let json = r#"{"type":"start_recording","from":"00000000-0000-0000-0000-000000000000","room_id":"r"}"#;
+        let msg: SdpMessage = serde_json::from_str(json).expect("de");
+        assert_eq!(serde_json::to_string(&msg).expect("ser"), json);
+        assert_eq!(msg.sender(), Some(id_a()));
+        assert_eq!(msg.kind(), "start_recording");
+        assert_eq!(msg.room_id(), Some("r"));
+    }
+
+    #[test]
+    fn stop_recording_wire_shape() {
+        let json = r#"{"type":"stop_recording","from":"00000000-0000-0000-0000-000000000000","room_id":"r"}"#;
+        let msg: SdpMessage = serde_json::from_str(json).expect("de");
+        assert_eq!(serde_json::to_string(&msg).expect("ser"), json);
+        assert_eq!(msg.sender(), Some(id_a()));
+        assert_eq!(msg.kind(), "stop_recording");
+    }
+
+    #[test]
+    fn recording_started_wire_shape() {
+        let json = r#"{"type":"recording_started","room_id":"r","recording":{"recording_id":"00000000-0000-0000-0000-000000000001","elapsed_ms":42}}"#;
+        let msg: SdpMessage = serde_json::from_str(json).expect("de");
+        assert_eq!(serde_json::to_string(&msg).expect("ser"), json);
+        assert_eq!(msg.sender(), None);
+        assert_eq!(msg.kind(), "recording_started");
+        assert_eq!(msg.room_id(), Some("r"));
+    }
+
+    #[test]
+    fn recording_stopped_wire_shape() {
+        let json = r#"{"type":"recording_stopped","room_id":"r","recording_id":"00000000-0000-0000-0000-000000000001","reason":"room_closed"}"#;
+        let msg: SdpMessage = serde_json::from_str(json).expect("de");
+        assert_eq!(serde_json::to_string(&msg).expect("ser"), json);
+        let SdpMessage::RecordingStopped {
+            recording_id,
+            reason,
+            ..
+        } = &msg
+        else {
+            panic!("expected recording_stopped");
+        };
+        assert_eq!(
+            recording_id.to_string(),
+            "00000000-0000-0000-0000-000000000001"
+        );
+        assert_eq!(*reason, RecordingStopReason::RoomClosed);
+        assert_eq!(msg.sender(), None);
+        assert_eq!(msg.kind(), "recording_stopped");
+        assert_eq!(msg.room_id(), Some("r"));
+    }
+
+    #[test]
+    fn room_status_without_recording_omits_it() {
+        let msg = SdpMessage::RoomStatus {
+            room_id: "r".into(),
+            participants: Vec::new(),
+            e2ee_required: false,
+            apps: Vec::new(),
+            recording: None,
+        };
+        let out = serde_json::to_string(&msg).expect("ser");
+        assert!(!out.contains("recording"));
+        let json = r#"{"type":"room_status","room_id":"r","participants":[]}"#;
+        let SdpMessage::RoomStatus { recording, .. } = serde_json::from_str(json).expect("de")
+        else {
+            panic!("expected room_status");
+        };
+        assert_eq!(recording, None);
     }
 
     #[test]

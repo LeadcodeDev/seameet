@@ -62,14 +62,16 @@ mod sfu;
 
 // ── Ids, errors, events ─────────────────────────────────────────────────
 
-pub use crate::domain::{Admission, ParticipantId, Role, SeaMeetError};
+pub use crate::domain::{Admission, ParticipantId, RecordingId, Role, SeaMeetError};
 #[cfg(feature = "system-apps")]
 pub use crate::domain::{AppSpec, InvalidAppSpec};
 pub use uuid::Uuid;
 
 // ── Wire protocol ───────────────────────────────────────────────────────
 
-pub use crate::signaling::message::{AppStatus, ParticipantStatus};
+pub use crate::signaling::message::{
+    AppStatus, ParticipantStatus, RecordingStopReason, RoomRecording,
+};
 pub use crate::signaling::SdpMessage;
 
 // ── Transport, for connections accepted by the host ─────────────────────

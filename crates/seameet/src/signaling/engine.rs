@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use crate::domain::{Admission, ParticipantId, Role};
 use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio::sync::RwLock;
-use tokio::time::Sleep;
+use tokio::time::{Instant, Sleep};
 use tracing::{info, warn};
 
 #[cfg(feature = "system-apps")]
@@ -15,6 +16,7 @@ use crate::signaling::apps::{AppSignal, KeyAnnouncement};
 #[cfg(not(feature = "system-apps"))]
 use crate::signaling::message::AppStatus;
 use crate::signaling::message::{ParticipantStatus, SdpMessage};
+use crate::signaling::recording::{RecordingAction, RecordingRequest, RoomRecordingState};
 use crate::signaling::transport::IncomingConnection;
 #[cfg(test)]
 use crate::signaling::transport::OUTBOUND_QUEUE_CAP;
@@ -87,6 +89,7 @@ pub struct Room {
     chat_history: Vec<String>,
     #[cfg(feature = "system-apps")]
     pub(super) apps: HashMap<ParticipantId, AppMember>,
+    pub(super) recording: Option<RoomRecordingState>,
 }
 
 impl Room {
@@ -97,6 +100,7 @@ impl Room {
             chat_history: Vec::new(),
             #[cfg(feature = "system-apps")]
             apps: HashMap::new(),
+            recording: None,
         }
     }
 
@@ -277,7 +281,7 @@ pub struct SignalingState {
     /// Room name → room instance.
     rooms: HashMap<String, Room>,
     /// Participant → (sink, list of room names they belong to).
-    connections: HashMap<ParticipantId, (WsSink, Vec<String>)>,
+    pub(super) connections: HashMap<ParticipantId, (WsSink, Vec<String>)>,
     /// Per-participant connection generation set by `run_connection`.
     /// Each WebSocket connection gets a unique generation from a static
     /// atomic counter; a stale disconnect can detect that a newer
@@ -287,6 +291,8 @@ pub struct SignalingState {
     /// the SFU is going to kick non-E2EE peers. Set once at boot via
     /// `set_e2ee_required`.
     e2ee_required: bool,
+    /// Where host recording requests go. `None` when the server does not record.
+    pub(super) recording_requests: Option<mpsc::Sender<RecordingRequest>>,
 }
 
 impl SignalingState {
@@ -297,6 +303,7 @@ impl SignalingState {
             connections: HashMap::new(),
             connection_gens: HashMap::new(),
             e2ee_required: false,
+            recording_requests: None,
         }
     }
 
@@ -613,6 +620,7 @@ pub fn broadcast_room_status(state: &SignalingState, room_id: &str) {
             participants: room.participants_snapshot(),
             e2ee_required: state.e2ee_required(),
             apps: room.apps_snapshot(),
+            recording: room.recording_snapshot(Instant::now()),
         };
         if let Ok(json) = serde_json::to_string(&msg) {
             room.broadcast_all(&json);
@@ -649,6 +657,29 @@ fn send_error(tx: &WsSink, code: u16, message: impl Into<String>) {
     };
     if let Ok(json) = serde_json::to_string(&err) {
         let _ = tx.send(json);
+    }
+}
+
+fn request_recording(
+    state: &SignalingState,
+    self_tx: &WsSink,
+    sender_role: Role,
+    request: impl FnOnce() -> RecordingRequest,
+) {
+    if sender_role != Role::Host {
+        send_error(self_tx, 403, "recording: host role required");
+        return;
+    }
+    match state
+        .recording_requests
+        .as_ref()
+        .map(|tx| tx.try_send(request()))
+    {
+        Some(Ok(())) => {}
+        Some(Err(TrySendError::Full(_))) => send_error(self_tx, 503, "recording: busy, try again"),
+        None | Some(Err(TrySendError::Closed(_))) => {
+            send_error(self_tx, 501, "recording: not available on this server")
+        }
     }
 }
 
@@ -952,6 +983,22 @@ pub async fn dispatch(
             if let Some(peer_tx) = st.sink(to) {
                 let _ = peer_tx.send(raw.to_owned());
             }
+        }
+        SdpMessage::StartRecording { room_id, .. } => {
+            let st = state.read().await;
+            request_recording(&st, self_tx, sender_role, || RecordingRequest {
+                room_id: room_id.clone(),
+                by: pid,
+                action: RecordingAction::Start,
+            });
+        }
+        SdpMessage::StopRecording { room_id, .. } => {
+            let st = state.read().await;
+            request_recording(&st, self_tx, sender_role, || RecordingRequest {
+                room_id: room_id.clone(),
+                by: pid,
+                action: RecordingAction::Stop,
+            });
         }
         _ => {}
     }
@@ -1438,7 +1485,7 @@ pub(crate) mod tests {
         }
     }
 
-    struct FixedAdmission(Admission);
+    pub(crate) struct FixedAdmission(pub(crate) Admission);
 
     impl SignalingHooks for FixedAdmission {
         async fn on_message(
