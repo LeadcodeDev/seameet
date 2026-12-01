@@ -965,6 +965,10 @@ mod tests {
             })
         }
 
+        async fn list_prefixes(&self) -> Result<Vec<ObjectKey>, SinkError> {
+            self.inner.list_prefixes().await
+        }
+
         async fn delete_prefix(&self, prefix: &ObjectKey) -> Result<(), SinkError> {
             if self.fail_delete {
                 return Err(injected());

@@ -62,6 +62,10 @@ fn layout(path: String) -> ObjectKey {
     ObjectKey(path.into_boxed_str())
 }
 
+pub(crate) fn recording_prefix(id: RecordingId) -> ObjectKey {
+    layout(id.to_string())
+}
+
 pub(crate) fn manifest_key(id: RecordingId) -> ObjectKey {
     layout(format!("{id}/manifest.json"))
 }
@@ -92,6 +96,7 @@ mod tests {
         let id = RecordingId::random();
         let pid = ParticipantId::random();
         for key in [
+            recording_prefix(id),
             manifest_key(id),
             parts_prefix(id),
             chunk_key(id, pid, 3, 7),

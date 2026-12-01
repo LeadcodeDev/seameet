@@ -134,6 +134,18 @@ impl RecordingSink for MemorySink {
         })
     }
 
+    async fn list_prefixes(&self) -> Result<Vec<ObjectKey>, SinkError> {
+        let state = lock(&self.state);
+        let mut prefixes: Vec<ObjectKey> = state
+            .objects
+            .keys()
+            .filter_map(|k| k.as_str().split_once('/'))
+            .filter_map(|(first, _)| ObjectKey::new(first).ok())
+            .collect();
+        prefixes.dedup();
+        Ok(prefixes)
+    }
+
     async fn delete_prefix(&self, prefix: &ObjectKey) -> Result<(), SinkError> {
         let mut state = lock(&self.state);
         state.ops.push(format!("delete {prefix}"));

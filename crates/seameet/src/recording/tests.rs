@@ -50,6 +50,10 @@ impl RecordingSink for RejectingSink {
         Err(SinkError::InvalidKey(key.to_string()))
     }
 
+    async fn list_prefixes(&self) -> Result<Vec<ObjectKey>, SinkError> {
+        Ok(Vec::new())
+    }
+
     async fn delete_prefix(&self, _: &ObjectKey) -> Result<(), SinkError> {
         Ok(())
     }
@@ -77,6 +81,10 @@ impl RecordingSink for PanicOnceSink {
             panic!("injected sink panic");
         }
         self.inner.create(key).await
+    }
+
+    async fn list_prefixes(&self) -> Result<Vec<ObjectKey>, SinkError> {
+        self.inner.list_prefixes().await
     }
 
     async fn delete_prefix(&self, prefix: &ObjectKey) -> Result<(), SinkError> {
@@ -110,6 +118,10 @@ impl RecordingSink for GatedSink {
         self.inner.create(key).await
     }
 
+    async fn list_prefixes(&self) -> Result<Vec<ObjectKey>, SinkError> {
+        self.inner.list_prefixes().await
+    }
+
     async fn delete_prefix(&self, prefix: &ObjectKey) -> Result<(), SinkError> {
         self.inner.delete_prefix(prefix).await
     }
@@ -141,6 +153,10 @@ impl RecordingSink for FinalPutFails {
 
     async fn create(&self, key: &ObjectKey) -> Result<MemoryWriter, SinkError> {
         self.inner.create(key).await
+    }
+
+    async fn list_prefixes(&self) -> Result<Vec<ObjectKey>, SinkError> {
+        self.inner.list_prefixes().await
     }
 
     async fn delete_prefix(&self, prefix: &ObjectKey) -> Result<(), SinkError> {
@@ -942,4 +958,78 @@ async fn concurrent_finalisation_of_one_recording_is_refused() {
     assert_eq!(read_audio_packets(bytes).unwrap(), audio);
     let again = server.finalize_recording(&key).await.unwrap();
     assert_eq!(again, manifest);
+}
+
+#[tokio::test]
+async fn recordings_are_listed_and_only_ended_ones_deleted() {
+    let sink = MemorySink::default();
+    let handle = sink.clone();
+    let server = server(move |b| roles(b).recording_sink(sink)).await;
+    let recordings = server.recordings();
+    let who = ParticipantId::random();
+    let crashed = interrupted(&handle, who, &[vec![0x78, 1]]).await;
+    handle
+        .put(&ObjectKey::new("junk/x").unwrap(), Bytes::from_static(b"x"))
+        .await
+        .unwrap();
+    let _a = Peer::join(&server).await;
+    let live = server.start_recording(ROOM).await.unwrap();
+    let listed = timeout(Duration::from_secs(5), async {
+        loop {
+            let listed = recordings.list().await.unwrap();
+            if listed.len() == 2 {
+                return listed;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("live recording never listed");
+    let mut ids: Vec<RecordingId> = listed.iter().map(|m| m.recording_id).collect();
+    ids.sort_by_key(|id| *id.as_uuid());
+    let mut expected = vec![crashed, live];
+    expected.sort_by_key(|id| *id.as_uuid());
+    assert_eq!(ids, expected);
+    assert!(listed.iter().all(|m| m.status == ManifestStatus::Recording));
+
+    assert!(matches!(
+        recordings.delete(live).await,
+        Err(RecordingError::AlreadyRecording(room)) if room == ROOM
+    ));
+    recordings.delete(crashed).await.unwrap();
+    let prefix = format!("{crashed}/");
+    assert!(!handle.keys().iter().any(|k| k.starts_with(&prefix)));
+    assert!(handle.object("junk/x").is_some());
+    let left = recordings.list().await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].recording_id, live);
+}
+
+#[tokio::test]
+async fn delete_waits_for_a_running_finalisation() {
+    let sink = GatedSink {
+        inner: MemorySink::default(),
+        entered: Arc::new(Notify::new()),
+        gate: Arc::new(Semaphore::new(0)),
+    };
+    let handle = sink.clone();
+    let server = server(move |b| roles(b).recording_sink(sink)).await;
+    let who = ParticipantId::random();
+    let rid = interrupted(&handle.inner, who, &[vec![0x78, 1]]).await;
+    let key = format!("{rid}/manifest.json");
+    let recordings = server.recordings();
+    let finalizing = recordings.clone();
+    let first = tokio::spawn(async move { finalizing.finalize(&key).await });
+    timeout(Duration::from_secs(5), handle.entered.notified())
+        .await
+        .expect("finalisation never reached the sink");
+    assert!(matches!(
+        recordings.delete(rid).await,
+        Err(RecordingError::Busy(k)) if k == manifest_key(rid)
+    ));
+    handle.gate.add_permits(Semaphore::MAX_PERMITS);
+    first.await.unwrap().unwrap();
+    recordings.delete(rid).await.unwrap();
+    assert!(recordings.list().await.unwrap().is_empty());
+    assert!(handle.inner.keys().is_empty());
 }

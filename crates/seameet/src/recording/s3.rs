@@ -130,6 +130,19 @@ impl RecordingSink for S3Sink {
         })
     }
 
+    async fn list_prefixes(&self) -> Result<Vec<ObjectKey>, SinkError> {
+        let listing = self
+            .store
+            .list_with_delimiter(self.prefix.as_ref())
+            .await
+            .map_err(backend)?;
+        Ok(listing
+            .common_prefixes
+            .iter()
+            .filter_map(|path| path.filename().and_then(|name| ObjectKey::new(name).ok()))
+            .collect())
+    }
+
     async fn delete_prefix(&self, prefix: &ObjectKey) -> Result<(), SinkError> {
         let path = self.path(prefix);
         let mut listing = self.store.list(Some(&path));
