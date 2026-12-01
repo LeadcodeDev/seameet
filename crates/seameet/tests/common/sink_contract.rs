@@ -43,6 +43,15 @@ pub async fn contract<S: RecordingSink>(sink: &S, prefix: &str) {
         Err(SinkError::NotFound(_))
     ));
 
+    let big_aborted = key(prefix, "big-aborted");
+    let mut writer = sink.create(&big_aborted).await.unwrap();
+    writer.write(Bytes::from(vec![9u8; 6 * MIB])).await.unwrap();
+    writer.abort().await.unwrap();
+    assert!(matches!(
+        sink.get(&big_aborted).await,
+        Err(SinkError::NotFound(_))
+    ));
+
     for name in ["p/a", "p/b/c", "q/x"] {
         sink.put(&key(prefix, name), Bytes::from_static(b"x"))
             .await

@@ -1,3 +1,4 @@
+use std::fmt;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -14,7 +15,7 @@ use super::sink::{RecordingSink, SinkError, SinkWriter};
 const WRITER_CAPACITY: usize = 5 << 20;
 
 /// Connection settings of an [`S3Sink`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct S3SinkConfig {
     /// Bucket holding the recordings.
     pub bucket: String,
@@ -32,6 +33,20 @@ pub struct S3SinkConfig {
     pub prefix: Option<String>,
 }
 
+impl fmt::Debug for S3SinkConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("S3SinkConfig")
+            .field("bucket", &self.bucket)
+            .field("region", &self.region)
+            .field("endpoint", &self.endpoint)
+            .field("access_key_id", &"<redacted>")
+            .field("secret_access_key", &"<redacted>")
+            .field("allow_http", &self.allow_http)
+            .field("prefix", &self.prefix)
+            .finish()
+    }
+}
+
 /// Sink storing objects in an S3-compatible bucket.
 pub struct S3Sink {
     store: Arc<AmazonS3>,
@@ -41,7 +56,6 @@ pub struct S3Sink {
 /// Streamed upload: a single PUT when small, a multipart upload otherwise.
 pub struct S3Writer {
     inner: BufWriter,
-    key: ObjectKey,
 }
 
 fn backend(e: StoreError) -> SinkError {
@@ -113,7 +127,6 @@ impl RecordingSink for S3Sink {
         let store: Arc<dyn ObjectStore> = self.store.clone();
         Ok(S3Writer {
             inner: BufWriter::with_capacity(store, self.path(key), WRITER_CAPACITY),
-            key: key.clone(),
         })
     }
 
@@ -129,10 +142,7 @@ impl RecordingSink for S3Sink {
 
 impl SinkWriter for S3Writer {
     async fn write(&mut self, chunk: Bytes) -> Result<(), SinkError> {
-        self.inner
-            .put(chunk)
-            .await
-            .map_err(|e| lookup(&self.key, e))
+        self.inner.put(chunk).await.map_err(backend)
     }
 
     async fn finish(mut self) -> Result<(), SinkError> {
@@ -144,5 +154,26 @@ impl SinkWriter for S3Writer {
 
     async fn abort(mut self) -> Result<(), SinkError> {
         self.inner.abort().await.map_err(backend)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_redacts_credentials() {
+        let config = S3SinkConfig {
+            bucket: "b".into(),
+            region: "r".into(),
+            endpoint: None,
+            access_key_id: "AKIDVALUE".into(),
+            secret_access_key: "SECRETVALUE".into(),
+            allow_http: false,
+            prefix: None,
+        };
+        let shown = format!("{config:?}");
+        assert!(!shown.contains("AKIDVALUE"));
+        assert!(!shown.contains("SECRETVALUE"));
     }
 }

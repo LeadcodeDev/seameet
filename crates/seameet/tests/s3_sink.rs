@@ -32,6 +32,9 @@ fn config() -> S3SinkConfig {
 async fn s3_sink_honours_the_contract() {
     let sink = S3Sink::new(config()).unwrap();
     sink_contract::contract(&sink, "c").await;
+    sink.delete_prefix(&ObjectKey::new("c").unwrap())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

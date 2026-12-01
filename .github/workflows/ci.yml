@@ -101,6 +101,7 @@ jobs:
   s3:
     name: s3 (rustfs)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
       SEAMEET_TEST_S3_ENDPOINT: "http://127.0.0.1:9000"
       SEAMEET_TEST_S3_BUCKET: seameet
