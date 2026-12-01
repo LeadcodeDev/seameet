@@ -8,6 +8,7 @@ import { ChatPanel } from '@/components/ChatPanel'
 import { RecordingBanner } from '@/components/RecordingBanner'
 import { useRoomSession } from '@/hooks/useRoomSession'
 import { getAuthToken } from '@/lib/auth'
+import { lobbyPath } from '@/lib/roomCode'
 
 function RoomContent() {
   const navigate = useNavigate()
@@ -47,7 +48,7 @@ function RoomContent() {
               className="px-4 py-2 rounded-md bg-primary text-primary-foreground hover:bg-primary/90"
               onClick={() => {
                 leave()
-                navigate(`/${roomId}`)
+                navigate(lobbyPath(roomId))
               }}
             >
               Reconnexion
@@ -214,8 +215,12 @@ export default function RoomPage() {
     { authToken: authToken ?? undefined },
   )
 
-  if (!displayName || !code) {
+  if (!code) {
     return <Navigate to="/" replace />
+  }
+
+  if (!displayName) {
+    return <Navigate to={lobbyPath(code)} replace />
   }
 
   if (!authToken || status !== 'ready' || !session) {

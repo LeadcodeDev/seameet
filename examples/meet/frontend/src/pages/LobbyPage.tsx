@@ -1,14 +1,15 @@
 import { useState, useEffect, useRef } from 'react'
-import { useNavigate, useParams } from 'react-router-dom'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import { Card, CardHeader, CardTitle, CardDescription, CardContent, CardFooter } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Button } from '@/components/ui/button'
 import { Video, VideoOff, Mic, MicOff, ShieldCheck } from 'lucide-react'
 import { isE2EESupported } from '@/lib/e2ee-support'
-import { generateRoomCode } from '@/lib/roomCode'
+import { generateRoomCode, ROOM_CODE_PARAM } from '@/lib/roomCode'
 
 export default function LobbyPage() {
-  const { code } = useParams<{ code?: string }>()
+  const [searchParams] = useSearchParams()
+  const code = searchParams.get(ROOM_CODE_PARAM)
   const navigate = useNavigate()
 
   const [displayName, setDisplayName] = useState(() => sessionStorage.getItem('seameet-display-name') ?? '')
