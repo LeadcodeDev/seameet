@@ -18,8 +18,9 @@ pub struct ParticipantStatus {
 
 /// Messages exchanged over the signaling channel.
 ///
-/// Every variant except [`Error`](SdpMessage::Error) carries a `room_id`
-/// so that a single WebSocket connection can multiplex multiple rooms.
+/// Every variant except [`Error`](SdpMessage::Error) carries a `room_id`.
+/// A connection joins exactly one room: a second `join` on the same
+/// connection is answered with an `error` (code 409) and changes nothing.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SdpMessage {

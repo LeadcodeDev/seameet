@@ -29,7 +29,6 @@ pub use ws::{WsSignaling, WsSignalingConfig};
 mod tests {
     use super::*;
     use seameet_core::ParticipantId;
-    use std::collections::HashSet;
     use std::time::Duration;
 
     #[cfg(feature = "tungstenite")]
@@ -289,14 +288,13 @@ mod tests {
 
     #[cfg(feature = "tungstenite")]
     #[tokio::test]
-    async fn test_single_ws_two_rooms() {
+    async fn test_second_join_on_connection_is_rejected() {
         let url = start_server().await;
         let id_a = ParticipantId::random();
         let id_b = ParticipantId::random();
 
-        // A joins two rooms on the same WS connection.
         let mut a = WsSignaling::connect(&url).await.expect("connect A");
-        let b = WsSignaling::connect(&url).await.expect("connect B");
+        let mut b = WsSignaling::connect(&url).await.expect("connect B");
 
         a.send(SdpMessage::Join {
             participant: id_a,
@@ -307,7 +305,7 @@ mod tests {
         .await
         .expect("A join alpha");
         a.send(SdpMessage::Join {
-            participant: id_a,
+            participant: id_b,
             room_id: "beta".into(),
             display_name: None,
             token: None,
@@ -315,45 +313,38 @@ mod tests {
         .await
         .expect("A join beta");
 
-        // B joins only "alpha".
+        let rejected = loop {
+            match tokio::time::timeout(Duration::from_secs(2), a.recv()).await {
+                Ok(Ok(SdpMessage::Error { code, .. })) => break code,
+                Ok(Ok(_)) => continue,
+                other => panic!("expected Error, got {other:?}"),
+            }
+        };
+        assert_eq!(rejected, 409);
+
         b.send(SdpMessage::Join {
             participant: id_b,
-            room_id: "alpha".into(),
+            room_id: "beta".into(),
             display_name: None,
             token: None,
         })
         .await
-        .expect("B join alpha");
+        .expect("B join beta");
 
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        // B sends an offer in "alpha".
-        b.send(SdpMessage::Offer {
-            from: id_b,
-            to: Some(id_a),
-            room_id: "alpha".into(),
-            sdp: "offer-alpha".into(),
-        })
-        .await
-        .expect("B offer");
-
-        // A should receive the offer (skip Ready/Join control messages).
-        let msg = recv_skip_control(&mut a).await;
-        match msg {
-            SdpMessage::Offer {
-                from, room_id, sdp, ..
-            } => {
-                assert_eq!(from, id_b);
-                assert_eq!(room_id, "alpha");
-                assert_eq!(sdp, "offer-alpha");
+        let participants = loop {
+            match tokio::time::timeout(Duration::from_secs(2), b.recv()).await {
+                Ok(Ok(SdpMessage::RoomStatus { participants, .. })) => break participants,
+                Ok(Ok(_)) => continue,
+                other => panic!("expected RoomStatus, got {other:?}"),
             }
-            other => panic!("expected Offer, got {other:?}"),
-        }
+        };
+        let ids: Vec<_> = participants.iter().map(|p| p.id).collect();
+        assert_eq!(ids, vec![id_b]);
     }
 
     #[cfg(feature = "tungstenite")]
     #[tokio::test]
-    async fn test_disconnect_leaves_all_rooms() {
+    async fn test_disconnect_leaves_room() {
         let url = start_server().await;
         let id_a = ParticipantId::random();
         let id_b = ParticipantId::random();
@@ -361,69 +352,41 @@ mod tests {
         let a = WsSignaling::connect(&url).await.expect("connect A");
         let mut b = WsSignaling::connect(&url).await.expect("connect B");
 
-        // B joins 3 rooms.
-        for room in ["r1", "r2", "r3"] {
-            b.send(SdpMessage::Join {
-                participant: id_b,
-                room_id: room.into(),
+        for (ws, id) in [(&b, id_b), (&a, id_a)] {
+            ws.send(SdpMessage::Join {
+                participant: id,
+                room_id: "r1".into(),
                 display_name: None,
                 token: None,
             })
             .await
-            .expect("B join");
+            .expect("join");
         }
 
-        // A joins same 3 rooms.
-        for room in ["r1", "r2", "r3"] {
-            a.send(SdpMessage::Join {
-                participant: id_a,
-                room_id: room.into(),
-                display_name: None,
-                token: None,
-            })
-            .await
-            .expect("A join");
-        }
-
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        // Disconnect A.
-        a.close().await.expect("A close");
-        drop(a);
-
-        // B should receive RoomStatus (without A) for all 3 rooms.
-        let mut leave_rooms = HashSet::new();
-        for _ in 0..20 {
+        loop {
             match tokio::time::timeout(Duration::from_secs(2), b.recv()).await {
-                Ok(Ok(SdpMessage::RoomStatus {
-                    room_id,
-                    participants,
-                    ..
-                })) => {
-                    if !participants.iter().any(|p| p.id == id_a) {
-                        leave_rooms.insert(room_id);
-                        if leave_rooms.len() == 3 {
-                            break;
-                        }
-                    }
+                Ok(Ok(SdpMessage::RoomStatus { participants, .. }))
+                    if participants.iter().any(|p| p.id == id_a) =>
+                {
+                    break
                 }
                 Ok(Ok(_)) => continue,
-                _ => break,
+                other => panic!("expected RoomStatus with A, got {other:?}"),
             }
         }
 
-        assert!(
-            leave_rooms.contains("r1"),
-            "expected RoomStatus without A in r1, got: {leave_rooms:?}"
-        );
-        assert!(
-            leave_rooms.contains("r2"),
-            "expected RoomStatus without A in r2, got: {leave_rooms:?}"
-        );
-        assert!(
-            leave_rooms.contains("r3"),
-            "expected RoomStatus without A in r3, got: {leave_rooms:?}"
-        );
+        a.close().await.expect("A close");
+        drop(a);
+
+        let remaining = loop {
+            match tokio::time::timeout(Duration::from_secs(2), b.recv()).await {
+                Ok(Ok(SdpMessage::RoomStatus { participants, .. })) => break participants,
+                Ok(Ok(_)) => continue,
+                other => panic!("expected RoomStatus without A, got {other:?}"),
+            }
+        };
+        let ids: Vec<_> = remaining.iter().map(|p| p.id).collect();
+        assert_eq!(ids, vec![id_b]);
     }
 
     #[cfg(feature = "tungstenite")]

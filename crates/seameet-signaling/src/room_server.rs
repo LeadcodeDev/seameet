@@ -18,7 +18,7 @@ pub use crate::engine::{dispatch, Member, Room, WsSink};
 /// In-memory WebSocket signaling server.
 ///
 /// Routes [`SdpMessage`](crate::SdpMessage)s between participants across named rooms.
-/// A single WebSocket connection can join multiple rooms.
+/// Each WebSocket connection joins exactly one room.
 pub struct RoomServer {
     listener: WsListener,
     state: Arc<RwLock<SignalingState>>,

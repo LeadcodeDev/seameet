@@ -592,6 +592,16 @@ pub fn broadcast_room_status(state: &SignalingState, room_id: &str) {
     }
 }
 
+fn send_error(tx: &WsSink, code: u16, message: impl Into<String>) {
+    let err = SdpMessage::Error {
+        code,
+        message: message.into(),
+    };
+    if let Ok(json) = serde_json::to_string(&err) {
+        let _ = tx.send(json);
+    }
+}
+
 // ── Dispatch ────────────────────────────────────────────────────────────
 
 /// Dispatches a single signaling message through the engine's default logic.
@@ -1059,6 +1069,18 @@ pub async fn run_connection<H: SignalingHooks>(
                     dispatch(&sanitized_sdp, &sanitized_raw, pid, &tx, &state, hooks.max_chat_history(), hooks.max_room_members()).await;
                 }
 
+                let admitted = handled
+                    || state
+                        .read()
+                        .await
+                        .room(room_id)
+                        .is_some_and(|room| room.get(&pid).is_some());
+                if !admitted {
+                    warn!(participant = %pid, room = room_id, "join not admitted, closing connection");
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    break;
+                }
+
                 // ── Arm the E2EE handshake deadline ────────────────────
                 if hooks.require_e2ee() {
                     e2ee_deadline =
@@ -1072,6 +1094,12 @@ pub async fn run_connection<H: SignalingHooks>(
         }
 
         let pid = participant_id.expect("set above");
+
+        if matches!(&sdp, SdpMessage::Join { .. }) {
+            warn!(participant = %pid, "second join on the same connection rejected");
+            send_error(&tx, 409, "already joined: one room per connection");
+            continue;
+        }
 
         // Disarm the E2EE deadline as soon as we hear a public key from
         // this connection — the WS is bound to the participant, so any

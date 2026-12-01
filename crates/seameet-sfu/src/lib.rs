@@ -631,7 +631,7 @@ impl SignalingHooks for SfuServer {
         &self,
         pid: ParticipantId,
         affected_rooms: &[(String, bool)],
-        _state: &Arc<RwLock<SignalingState>>,
+        state: &Arc<RwLock<SignalingState>>,
     ) {
         self.routes.retain(|_, v| *v != pid);
         self.all_peers.write().await.remove(&pid);
@@ -664,7 +664,18 @@ impl SignalingHooks for SfuServer {
             }
         }
 
-        self.sessions.write().await.remove(&pid);
+        let session = self.sessions.write().await.remove(&pid);
+        if let Some(room_id) = session.and_then(|s| s.current_room_id) {
+            let signaling_empty = state.read().await.room(&room_id).is_none();
+            let mut rooms = self.rooms.write().await;
+            let media_empty = match rooms.get(&room_id) {
+                Some(room) => room.peers.read().await.is_empty(),
+                None => false,
+            };
+            if signaling_empty && media_empty {
+                rooms.remove(&room_id);
+            }
+        }
     }
 }
 
@@ -1346,6 +1357,43 @@ mod tests {
 
         let rooms = ctx.hooks.rooms.read().await;
         assert!(rooms.contains_key("r"), "room should still exist");
+    }
+
+    #[tokio::test]
+    async fn test_second_join_on_connection_changes_nothing() {
+        let ctx = TestCtx::new().await;
+        let (mut a, _ha) = ctx.connect_peer();
+
+        a.send(&SdpMessage::Join {
+            participant: pid(1),
+            room_id: "r1".into(),
+            display_name: None,
+            token: None,
+        });
+        a.recv().await;
+        a.send(&SdpMessage::Join {
+            participant: pid(9),
+            room_id: "r2".into(),
+            display_name: None,
+            token: None,
+        });
+
+        let code = loop {
+            if let SdpMessage::Error { code, .. } = a.recv_skip_status().await {
+                break code;
+            }
+        };
+        assert_eq!(code, 409);
+
+        let sess = ctx.hooks.sessions.read().await;
+        assert_eq!(
+            sess.get(&pid(1)).and_then(|s| s.current_room_id.as_deref()),
+            Some("r1")
+        );
+        assert!(!sess.contains_key(&pid(9)));
+        drop(sess);
+        assert!(!ctx.hooks.rooms.read().await.contains_key("r2"));
+        assert!(ctx.state.read().await.room("r2").is_none());
     }
 
     #[tokio::test]
