@@ -8,7 +8,7 @@ use crate::signaling::message::{AppStatus, SdpMessage};
 #[cfg(feature = "system-apps")]
 use tokio::sync::mpsc;
 #[cfg(feature = "system-apps")]
-use tracing::warn;
+use tracing::{debug, warn};
 
 #[cfg(feature = "system-apps")]
 #[cfg_attr(not(test), allow(dead_code))]
@@ -79,8 +79,14 @@ impl AppMember {
     }
 
     fn deliver(&self, signal: AppSignal) {
-        if let Err(mpsc::error::TrySendError::Full(signal)) = self.inbox.try_send(signal) {
-            warn!(app = %self.id, kind = signal.kind(), "app inbox full, signal dropped");
+        match self.inbox.try_send(signal) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(signal)) => {
+                warn!(app = %self.id, kind = signal.kind(), "app inbox full, signal dropped");
+            }
+            Err(mpsc::error::TrySendError::Closed(signal)) => {
+                debug!(app = %self.id, kind = signal.kind(), "app inbox closed, signal dropped");
+            }
         }
     }
 }
@@ -332,6 +338,31 @@ mod tests {
         }
     }
 
+    async fn impostor(state: &Arc<RwLock<SignalingState>>, id: ParticipantId) -> Client {
+        let mut client = Client::connect(state, NoopHooks);
+        send(
+            &client,
+            &SdpMessage::Join {
+                participant: id,
+                room_id: "other".into(),
+                display_name: None,
+                token: None,
+            },
+        );
+        client.ready().await;
+        client
+    }
+
+    fn sender_keys_received(client: &mut Client) -> usize {
+        let mut count = 0;
+        while let Ok(raw) = client.output.try_recv() {
+            if let Ok(SdpMessage::E2eeSenderKey { .. }) = serde_json::from_str(&raw) {
+                count += 1;
+            }
+        }
+        count
+    }
+
     async fn until_e2ee(client: &mut Client, pid: ParticipantId) {
         loop {
             if let SdpMessage::RoomStatus { participants, .. } = client.next().await {
@@ -370,6 +401,7 @@ mod tests {
             panic!("expected room_status");
         };
         assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].id, app_id);
         assert_eq!(participants.len(), 1);
         assert!(participants.iter().all(|p| p.id != app_id));
     }
@@ -394,6 +426,7 @@ mod tests {
         let (a, a_id) = joined(&state, NoopHooks).await;
         let (mut b, _b_id) = joined(&state, NoopHooks).await;
         let (app_id, mut inbox) = attach(&state, APP_INBOX_CAP).await;
+        let mut other = impostor(&state, app_id).await;
         sender_key(&a, a_id, app_id, 3);
         assert_eq!(
             signal(&mut inbox).await,
@@ -408,6 +441,7 @@ mod tests {
         assert!(seen
             .iter()
             .all(|m| !matches!(m, SdpMessage::E2eeSenderKey { .. })));
+        assert_eq!(sender_keys_received(&mut other), 0);
     }
 
     #[tokio::test]
@@ -535,6 +569,7 @@ mod tests {
         let state = Arc::new(RwLock::new(SignalingState::new()));
         let (mut a, a_id) = joined(&state, NoopHooks).await;
         let (app_id, mut inbox) = attach(&state, APP_INBOX_CAP).await;
+        let mut other = impostor(&state, app_id).await;
         assert!(state.write().await.detach_app(ROOM, &app_id));
         assert!(!state.write().await.detach_app(ROOM, &app_id));
         let detached = loop {
@@ -546,6 +581,7 @@ mod tests {
         sender_key(&a, a_id, app_id, 3);
         mute(&a, a_id);
         until_muted(&mut a, a_id).await;
+        assert_eq!(sender_keys_received(&mut other), 0);
         assert_eq!(signal(&mut inbox).await, None);
         let st = state.read().await;
         assert!(!st.room(ROOM).is_some_and(|r| r.has_app(&app_id)));
