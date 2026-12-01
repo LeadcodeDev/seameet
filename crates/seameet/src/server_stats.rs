@@ -7,4 +7,5 @@ pub struct ServerStats {
     pub packets_forwarded: u64,
     pub packets_dropped: u64,
     pub recording_packets_dropped: u64,
+    pub send_errors: u64,
 }

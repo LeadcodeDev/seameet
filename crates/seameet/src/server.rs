@@ -314,6 +314,8 @@ pub struct SeaMeetServerBuilder {
     public_ip: Option<IpAddr>,
     bwe_kbps: Option<u32>,
     allow_private_ice_candidates: bool,
+    udp_recv_buffer_size: Option<usize>,
+    udp_send_buffer_size: Option<usize>,
     auth_fn: Option<AuthFn>,
     rate_fn: Option<RateCheckFn>,
     rate_limit: Option<RateLimit>,
@@ -345,6 +347,8 @@ impl SeaMeetServerBuilder {
             public_ip: None,
             bwe_kbps: None,
             allow_private_ice_candidates: false,
+            udp_recv_buffer_size: None,
+            udp_send_buffer_size: None,
             auth_fn: None,
             rate_fn: None,
             rate_limit: Some(RateLimit::default()),
@@ -421,6 +425,16 @@ impl SeaMeetServerBuilder {
 
     pub fn allow_private_ice_candidates(mut self, allow: bool) -> Self {
         self.allow_private_ice_candidates = allow;
+        self
+    }
+
+    pub fn udp_recv_buffer_size(mut self, bytes: usize) -> Self {
+        self.udp_recv_buffer_size = Some(bytes);
+        self
+    }
+
+    pub fn udp_send_buffer_size(mut self, bytes: usize) -> Self {
+        self.udp_send_buffer_size = Some(bytes);
         self
     }
 
@@ -582,6 +596,8 @@ impl SeaMeetServerBuilder {
             public_ip: self.public_ip,
             bwe_kbps: self.bwe_kbps,
             allow_private_ice_candidates: self.allow_private_ice_candidates,
+            udp_recv_buffer_size: self.udp_recv_buffer_size,
+            udp_send_buffer_size: self.udp_send_buffer_size,
         };
 
         let listener = if self.listener {

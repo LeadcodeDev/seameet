@@ -321,6 +321,17 @@ impl StunLimiter {
     }
 }
 
+pub(crate) fn send_datagram(
+    socket: &UdpSocket,
+    counters: &Counters,
+    contents: &[u8],
+    destination: SocketAddr,
+) {
+    if socket.try_send_to(contents, destination).is_err() {
+        counters.send_error();
+    }
+}
+
 pub async fn udp_reader(socket: Arc<UdpSocket>, peers: Peers, routes: RouteTable) {
     let mut buf = vec![0u8; 65535];
     let mut limiter = StunLimiter::default();
@@ -727,7 +738,7 @@ pub async fn run_media(
                     Some(PeerCmd::RenegotiationOffer { sdp, reply_tx }) => {
                         let new_mids = handle_renegotiation(
                             &mut rtc, &socket, &pid, sdp,
-                            reply_tx, &mut all_mids,
+                            reply_tx, &mut all_mids, &counters,
                         );
                         sync_local_ufrag(&mut rtc, &ice_ufrag);
                         // Update own mids if needed.
@@ -970,6 +981,7 @@ pub fn handle_renegotiation(
     sdp: String,
     reply_tx: oneshot::Sender<String>,
     all_mids: &mut Vec<(Mid, MediaKind)>,
+    counters: &Counters,
 ) -> Vec<(Mid, MediaKind)> {
     let sdp = patch_sdp_directions(&sdp);
 
@@ -1020,7 +1032,7 @@ pub fn handle_renegotiation(
     loop {
         match rtc.poll_output() {
             Ok(Output::Transmit(t)) => {
-                let _ = socket.try_send_to(&t.contents, t.destination);
+                send_datagram(socket, counters, &t.contents, t.destination);
             }
             Ok(Output::Event(_)) => {}
             Ok(Output::Timeout(_)) => break,
@@ -1065,7 +1077,7 @@ async fn drain_outputs(
     loop {
         match rtc.poll_output() {
             Ok(Output::Transmit(t)) => {
-                let _ = socket.try_send_to(&t.contents, t.destination);
+                send_datagram(socket, counters, &t.contents, t.destination);
             }
             Ok(Output::Event(event)) => match event {
                 Event::Connected => {
@@ -1111,9 +1123,7 @@ async fn drain_outputs(
                     }
 
                     let now = Instant::now();
-                    // Zero-copy: wrap payload in Bytes (Arc-backed) so
-                    // cloning to N-1 peers is a refcount bump, not a memcpy.
-                    let payload: Bytes = Bytes::copy_from_slice(&pkt.payload);
+                    let payload = Bytes::from(pkt.payload);
                     if is_audio
                         && tap_audio(tap, *pid, ssrc_raw, pkt.header.timestamp, &payload, now)
                     {
@@ -1763,6 +1773,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_send_is_counted() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let counters = Counters::default();
+        socket.writable().await.unwrap();
+
+        send_datagram(&socket, &counters, &[0; 8], peer.local_addr().unwrap());
+        assert_eq!(counters.snapshot(0, 0).send_errors, 0);
+
+        send_datagram(&socket, &counters, &[0; 8], "[::1]:9".parse().unwrap());
+        assert_eq!(counters.snapshot(0, 0).send_errors, 1);
+    }
+
+    #[tokio::test]
     async fn run_media_ends_when_the_path_never_connects() {
         let (server, mids, audio_pt, video_pt) = setup_server_rtc(1, 1);
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
@@ -1901,6 +1925,7 @@ mod tests {
             offer.to_sdp_string(),
             reply_tx,
             &mut all_mids,
+            &Counters::default(),
         );
         sync_local_ufrag(&mut server, &shared);
         let after: Arc<str> = Arc::clone(&shared.read().unwrap());
@@ -3571,6 +3596,7 @@ a=mid:3\r\n";
             patched,
             reply_tx,
             &mut all_mids,
+            &Counters::default(),
         );
 
         assert!(
