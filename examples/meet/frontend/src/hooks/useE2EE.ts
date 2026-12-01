@@ -176,13 +176,6 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
     workerRef.current = worker
     setCurrentWorker(worker)
 
-    // Re-install current key state into the fresh worker. On first mount
-    // senderKeyRawRef is still null (genKeys hasn't run yet), so these are
-    // no-ops. On a post-crash recreate they restore all known keys so the
-    // worker is immediately usable without waiting for a new key exchange.
-    if (senderKeyRawRef.current) {
-      worker.postMessage({ type: 'setKey', participantId, keyId: localKeyIdRef.current, rawKey: senderKeyRawRef.current })
-    }
     for (const [peerId, { raw, keyId }] of peerSenderKeysRef.current) {
       worker.postMessage({ type: 'setKey', participantId: peerId, keyId, rawKey: raw })
     }
@@ -390,6 +383,34 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
       key_id: localKeyIdRef.current,
     } as SignalingMessage)
   }, [participantId, roomId])
+
+  useEffect(() => {
+    if (!enabled || workerGeneration === 0 || !senderKeyRawRef.current) return
+    let cancelled = false
+
+    async function rekey() {
+      const newSenderKey = await generateSenderKey()
+      if (cancelled) return
+      const newKeyId = localKeyIdRef.current + 1
+      senderKeyRawRef.current = newSenderKey
+      localKeyIdRef.current = newKeyId
+      setLocalKeyId(newKeyId)
+      workerRef.current?.postMessage({ type: 'setKey', participantId, keyId: newKeyId, rawKey: newSenderKey })
+      setE2eeNotReady(prev => (prev.local ? { ...prev, local: false } : prev))
+      signalingRef.current.send({
+        type: 'e2ee_key_rotation',
+        from: participantId,
+        room_id: roomId,
+        key_id: newKeyId,
+      } as SignalingMessage)
+      for (const peerId of roomMembersRef.current) {
+        await sendSenderKeyTo(peerId)
+      }
+    }
+
+    rekey()
+    return () => { cancelled = true }
+  }, [enabled, workerGeneration, participantId, roomId, sendSenderKeyTo])
 
   // ── DH Ratchet (every 2 minutes) ─────────────────────────────────
   //

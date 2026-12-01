@@ -674,6 +674,47 @@ describe('useE2EE', () => {
     expect(result.current.worker).toBe(lastWorker)
   })
 
+  it('rekeys with a new key id after a worker crash and sends it to members and apps (#101)', async () => {
+    const sig = createSignaling()
+    let hook: { current: ReturnType<typeof useE2EE> } | null = null
+    await act(async () => {
+      hook = renderHook(() => useE2EE(defaultOptions({ signaling: sig as unknown as UseE2EEOptions['signaling'] }))).result
+    })
+    await flushAsync()
+    const result = hook!
+    await act(async () => {
+      await result.current.onPeerJoined('peer-1')
+      await result.current.handleMessage({
+        type: 'e2ee_public_key', from: 'peer-1', room_id: 'room-1', ...(await signedPublicKey('peer-1', await freshEcdhPublicKey())),
+      } as any)
+      await result.current.onAppAttached('app-1')
+      await result.current.handleMessage({
+        type: 'e2ee_public_key', from: 'app-1', room_id: 'room-1', ...(await signedPublicKey('app-1', await freshEcdhPublicKey())),
+      } as any)
+    })
+    await flushAsync()
+
+    const firstWorker = lastWorker!
+    const oldKey = firstWorker.messages.find(m => m.type === 'setKey' && m.participantId === 'local-id')!
+    const oldRaw = new Uint8Array(oldKey.rawKey as ArrayBuffer)
+
+    await act(async () => { firstWorker.emitError() })
+    await flushAsync()
+
+    expect(lastWorker).not.toBe(firstWorker)
+    const ownKeys = lastWorker!.messages.filter(m => m.type === 'setKey' && m.participantId === 'local-id')
+    expect(ownKeys.length).toBeGreaterThan(0)
+    for (const k of ownKeys) {
+      expect(k.keyId).not.toBe(oldKey.keyId)
+      expect(new Uint8Array(k.rawKey as ArrayBuffer)).not.toEqual(oldRaw)
+    }
+    const newKeyId = ownKeys.at(-1)!.keyId
+    expect(result.current.localKeyId).toBe(newKeyId)
+    for (const to of ['peer-1', 'app-1']) {
+      expect(sig.sent.some((m: any) => m.type === 'e2ee_sender_key' && m.to === to && m.key_id === newKeyId)).toBe(true)
+    }
+  })
+
   // D-INV-3: The per-peer pending sender-key queue must be bounded so a
   // misbehaving or slow peer cannot cause unbounded memory growth.
   it('caps the pending e2ee_sender_key queue per peer (D-INV-3)', async () => {
