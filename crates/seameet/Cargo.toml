@@ -3,9 +3,12 @@ name        = "seameet"
 version     = "0.1.0"
 edition     = "2021"
 rust-version.workspace = true
-description = "Real-time audio/video peer for WebRTC — receive, process, re-emit"
+description = "WebRTC SFU and media pipeline on str0m and tokio: rooms, signaling, forwarding, end-to-end encryption"
 license     = "MIT OR Apache-2.0"
-repository  = "https://github.com/yourname/seameet"
+repository  = "https://github.com/LeadcodeDev/seameet"
+homepage    = "https://github.com/LeadcodeDev/seameet"
+documentation = "https://docs.rs/seameet"
+readme      = "README.md"
 keywords    = ["webrtc", "audio", "video", "real-time", "tokio"]
 categories  = ["multimedia", "network-programming", "asynchronous"]
 

@@ -5,8 +5,8 @@ A modular WebRTC SFU (Selective Forwarding Unit) written in Rust. seameet receiv
 Built on top of [str0m](https://crates.io/crates/str0m) for the WebRTC stack and [tokio](https://tokio.rs) for async I/O.
 
 [![Crates.io](https://img.shields.io/crates/v/seameet.svg)](https://crates.io/crates/seameet)
-[![docs.rs](https://docs.rs/rustmotion/badge.svg)](https://docs.rs/seameet)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![docs.rs](https://docs.rs/seameet/badge.svg)](https://docs.rs/seameet)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
 ## Why an SFU?
 
@@ -343,5 +343,11 @@ seameet = { version = "0.1", features = ["sfu"] }
 # With native codecs
 seameet = { version = "0.1", features = ["sfu", "opus-ffi", "vp8-ffi"] }
 ```
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in seameet by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
 
 claude --resume "seameet-security-audit"
