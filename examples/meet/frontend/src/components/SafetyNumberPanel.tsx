@@ -11,6 +11,8 @@ export function SafetyNumberPanel() {
     verificationStatus,
     markPeerVerified,
     clearPeerVerification,
+    connectedApps,
+    e2eeIdentityFingerprints,
   } = useCall()
   const [open, setOpen] = useState(false)
   const panelRef = useRef<HTMLDivElement>(null)
@@ -30,6 +32,7 @@ export function SafetyNumberPanel() {
 
   const allReady = e2eePeerStates.size > 0 && [...e2eePeerStates.values()].every(s => s.ready)
   const someNotReady = e2eePeerStates.size === 0 || [...e2eePeerStates.values()].some(s => !s.ready)
+  const participantNumbers = [...e2eeSafetyNumbers.entries()].filter(([id]) => !connectedApps.has(id))
   const hasChangedWarning = [...e2eeSafetyNumbers.keys()].some(id => verificationStatus(id) === 'changed')
 
   return (
@@ -88,12 +91,12 @@ export function SafetyNumberPanel() {
               )}
             </div>
 
-            {e2eeSafetyNumbers.size > 0 && (
+            {participantNumbers.length > 0 && (
               <div className="space-y-2">
                 <p className="text-xs text-zinc-500">
                   Verify safety numbers with each participant out-of-band to confirm identity.
                 </p>
-                {[...e2eeSafetyNumbers.entries()].map(([peerId, number]) => {
+                {participantNumbers.map(([peerId, number]) => {
                   const peer = remotePeers.get(peerId)
                   const displayName = peer?.displayName ?? peerId.slice(0, 8)
                   const isReady = e2eePeerStates.get(peerId)?.ready ?? false
@@ -165,7 +168,26 @@ export function SafetyNumberPanel() {
               </div>
             )}
 
-            {e2eeSafetyNumbers.size === 0 && (
+            {connectedApps.size > 0 && (
+              <div className="space-y-2">
+                <h4 className="text-xs font-medium text-zinc-300">Applications</h4>
+                {[...connectedApps.values()].map(app => (
+                  <div
+                    key={app.id}
+                    data-testid="app-safety-entry"
+                    data-app={app.id}
+                    className="bg-zinc-800 rounded-md p-2.5"
+                  >
+                    <span className="text-xs font-medium text-zinc-200">{app.name}</span>
+                    <p className="font-mono text-[11px] leading-relaxed text-zinc-400 select-all break-all">
+                      {e2eeIdentityFingerprints.get(app.id) ?? 'Waiting for the application key…'}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {participantNumbers.length === 0 && connectedApps.size === 0 && (
               <p className="text-xs text-zinc-500 italic">
                 Waiting for key exchange to complete...
               </p>

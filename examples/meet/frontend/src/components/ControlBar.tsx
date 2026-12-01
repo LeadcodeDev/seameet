@@ -5,6 +5,7 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { VideoSettingsPopover } from "@/components/VideoSettingsPopover";
+import { ConnectedAppsPanel } from "@/components/ConnectedAppsPanel";
 import { SafetyNumberPanel } from "@/components/SafetyNumberPanel";
 import { useCall } from "@/context/CallContext";
 import {
@@ -121,6 +122,8 @@ export function ControlBar({ onToggleChat, chatOpen }: ControlBarProps) {
           {localScreenStream ? "Stop sharing" : "Share screen"}
         </TooltipContent>
       </Tooltip>
+
+      <ConnectedAppsPanel />
 
       {/* E2EE indicator with safety numbers */}
       {e2eeEnabled && <SafetyNumberPanel />}

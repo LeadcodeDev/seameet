@@ -12,6 +12,8 @@ use crate::signaling::SdpMessage;
 use tokio::sync::{broadcast, watch, RwLock};
 use tokio::task::JoinSet;
 
+#[cfg(feature = "system-apps")]
+use crate::apps::{Fingerprint, SystemApps, SystemIdentityKey};
 use crate::server_event::ServerEvent;
 
 // ── Closure type aliases ─────────────────────────────────────────────
@@ -264,6 +266,8 @@ pub struct SeaMeetServerBuilder {
     e2ee_join_timeout: Option<std::time::Duration>,
     listener: bool,
     max_connections: usize,
+    #[cfg(feature = "system-apps")]
+    system_identity_key: Option<SystemIdentityKey>,
 }
 
 impl SeaMeetServerBuilder {
@@ -288,6 +292,8 @@ impl SeaMeetServerBuilder {
             e2ee_join_timeout: None,
             listener: true,
             max_connections: crate::signaling::ws_listener::DEFAULT_MAX_CONNECTIONS,
+            #[cfg(feature = "system-apps")]
+            system_identity_key: None,
         }
     }
 
@@ -444,6 +450,15 @@ impl SeaMeetServerBuilder {
         self
     }
 
+    /// Identity key that signs the E2EE announcements of attached apps.
+    /// Default: a key generated at `build()`, so the fingerprint changes on
+    /// each restart.
+    #[cfg(feature = "system-apps")]
+    pub fn system_identity_key(mut self, key: SystemIdentityKey) -> Self {
+        self.system_identity_key = Some(key);
+        self
+    }
+
     // ── Build ────────────────────────────────────────────────────────
 
     pub async fn build(self) -> Result<SeaMeetServer, SeaMeetError> {
@@ -505,6 +520,13 @@ impl SeaMeetServerBuilder {
             None
         };
 
+        #[cfg(feature = "system-apps")]
+        let system_apps = SystemApps::new(
+            Arc::clone(&state),
+            self.system_identity_key
+                .unwrap_or_else(SystemIdentityKey::generate),
+        );
+
         let shutdown = ShutdownHandle::new();
         let handler = ConnectionHandler {
             hooks,
@@ -519,6 +541,8 @@ impl SeaMeetServerBuilder {
             shutdown,
             event_tx,
             udp_port,
+            #[cfg(feature = "system-apps")]
+            system_apps,
         })
     }
 }
@@ -530,6 +554,8 @@ pub struct SeaMeetServer {
     shutdown: ShutdownHandle,
     event_tx: broadcast::Sender<ServerEvent>,
     udp_port: u16,
+    #[cfg(feature = "system-apps")]
+    system_apps: SystemApps,
 }
 
 impl SeaMeetServer {
@@ -556,6 +582,19 @@ impl SeaMeetServer {
     /// A handle for feeding connections accepted by the host into the SFU flow.
     pub fn connection_handler(&self) -> ConnectionHandler {
         self.handler.clone()
+    }
+
+    /// A handle that attaches system apps to rooms. It stays usable after
+    /// [`Self::run`] has consumed the server.
+    #[cfg(feature = "system-apps")]
+    pub fn system_apps(&self) -> SystemApps {
+        self.system_apps.clone()
+    }
+
+    /// The fingerprint participants compare to trust attached apps.
+    #[cfg(feature = "system-apps")]
+    pub fn system_identity_fingerprint(&self) -> Fingerprint {
+        self.system_apps.fingerprint()
     }
 
     /// A handle that stops [`Self::run`] / [`Self::run_until`].
@@ -609,7 +648,7 @@ impl SeaMeetServer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::domain::Role;
     use crate::signaling::transport::{ConnectionReader, WsSink};
@@ -627,7 +666,7 @@ mod tests {
         }
     }
 
-    fn mock_connection() -> (
+    pub(crate) fn mock_connection() -> (
         IncomingConnection,
         mpsc::UnboundedSender<String>,
         mpsc::Receiver<String>,

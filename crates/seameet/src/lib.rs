@@ -36,9 +36,12 @@
 //! - `tungstenite` (default): WebSocket signaling transport.
 //! - `sfu`: `SeaMeetServer` and the signaling engine. Implies `tungstenite`.
 //! - `opus-ffi`: native Opus codec through FFI for the `room` API.
+//! - `system-apps`: in-process apps attached to a room. Implies `sfu`.
 //! - `room`: experimental in-process `Room` API. It does not carry media to
 //!   remote browsers yet.
 
+#[cfg(feature = "system-apps")]
+pub mod apps;
 #[cfg(feature = "room")]
 mod codec;
 mod domain;
@@ -60,11 +63,13 @@ mod sfu;
 // ── Ids, errors, events ─────────────────────────────────────────────────
 
 pub use crate::domain::{Admission, ParticipantId, Role, SeaMeetError};
+#[cfg(feature = "system-apps")]
+pub use crate::domain::{AppSpec, InvalidAppSpec};
 pub use uuid::Uuid;
 
 // ── Wire protocol ───────────────────────────────────────────────────────
 
-pub use crate::signaling::message::ParticipantStatus;
+pub use crate::signaling::message::{AppStatus, ParticipantStatus};
 pub use crate::signaling::SdpMessage;
 
 // ── Transport, for connections accepted by the host ─────────────────────
@@ -80,6 +85,11 @@ pub use crate::signaling::{WsSignaling, WsSignalingConfig};
 
 // ── Server ──────────────────────────────────────────────────────────────
 
+#[cfg(feature = "system-apps")]
+pub use apps::{
+    AttachError, AttachedApp, Fingerprint, FrameDecryptor, FrameError, KeyError, SystemApps,
+    SystemIdentityKey,
+};
 #[cfg(feature = "sfu")]
 pub use server::{ConnectionHandler, SeaMeetServer, SeaMeetServerBuilder, ShutdownHandle};
 #[cfg(feature = "sfu")]

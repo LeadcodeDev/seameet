@@ -9,6 +9,11 @@ use tokio::sync::RwLock;
 use tokio::time::Sleep;
 use tracing::{info, warn};
 
+#[cfg(feature = "system-apps")]
+use crate::signaling::apps::AppMember;
+use crate::signaling::apps::{AppSignal, KeyAnnouncement};
+#[cfg(not(feature = "system-apps"))]
+use crate::signaling::message::AppStatus;
 use crate::signaling::message::{ParticipantStatus, SdpMessage};
 use crate::signaling::transport::IncomingConnection;
 #[cfg(test)]
@@ -50,6 +55,8 @@ pub struct Member {
     pub media_state: MemberMediaState,
     /// Role granted by the admission.
     pub role: Role,
+    #[cfg(feature = "system-apps")]
+    pub(super) announced_key: Option<KeyAnnouncement>,
 }
 
 impl Member {
@@ -61,6 +68,8 @@ impl Member {
             display_name,
             media_state: MemberMediaState::default(),
             role,
+            #[cfg(feature = "system-apps")]
+            announced_key: None,
         }
     }
 
@@ -73,9 +82,11 @@ impl Member {
 /// A named signaling room containing members.
 #[derive(Debug)]
 pub struct Room {
-    members: HashMap<ParticipantId, Member>,
+    pub(super) members: HashMap<ParticipantId, Member>,
     /// Stored raw JSON of chat messages for late joiners.
     chat_history: Vec<String>,
+    #[cfg(feature = "system-apps")]
+    pub(super) apps: HashMap<ParticipantId, AppMember>,
 }
 
 impl Room {
@@ -84,6 +95,8 @@ impl Room {
         Self {
             members: HashMap::new(),
             chat_history: Vec::new(),
+            #[cfg(feature = "system-apps")]
+            apps: HashMap::new(),
         }
     }
 
@@ -231,6 +244,25 @@ impl Room {
     }
 }
 
+#[cfg(not(feature = "system-apps"))]
+impl Room {
+    pub(crate) fn apps_snapshot(&self) -> Vec<AppStatus> {
+        Vec::new()
+    }
+
+    pub(crate) fn has_app(&self, _id: &ParticipantId) -> bool {
+        false
+    }
+
+    pub(crate) fn notify_apps(&self, _signal: &AppSignal) {}
+
+    pub(crate) fn route_to_app(&self, _to: &ParticipantId, _signal: AppSignal) -> bool {
+        false
+    }
+
+    pub(crate) fn remember_announcement(&mut self, _id: &ParticipantId, _a: KeyAnnouncement) {}
+}
+
 impl Default for Room {
     fn default() -> Self {
         Self::new()
@@ -311,6 +343,7 @@ impl SignalingState {
     pub fn leave(&mut self, id: &ParticipantId, room_id: &str) -> bool {
         let room_empty = if let Some(room) = self.rooms.get_mut(room_id) {
             let empty = room.leave(id);
+            room.notify_apps(&AppSignal::ParticipantLeft { id: *id });
             if empty {
                 self.rooms.remove(room_id);
             }
@@ -579,6 +612,7 @@ pub fn broadcast_room_status(state: &SignalingState, room_id: &str) {
             room_id: room_id.to_owned(),
             participants: room.participants_snapshot(),
             e2ee_required: state.e2ee_required(),
+            apps: room.apps_snapshot(),
         };
         if let Ok(json) = serde_json::to_string(&msg) {
             room.broadcast_all(&json);
@@ -635,9 +669,10 @@ async fn check_bound_to_connection(
     }
     if let Some(target) = sdp.target() {
         let st = state.read().await;
-        let in_room = st
-            .room(joined_room)
-            .is_some_and(|room| room.get(&target).is_some());
+        let in_room = st.room(joined_room).is_some_and(|room| {
+            room.get(&target).is_some()
+                || (matches!(sdp, SdpMessage::E2eeSenderKey { .. }) && room.has_app(&target))
+        });
         if !in_room {
             return Err("addressee is not in the connection's room");
         }
@@ -690,6 +725,11 @@ pub async fn dispatch(
                 .room(room_id)
                 .map(|r| r.member_count() >= max_room_members)
                 .unwrap_or(false);
+            if st.room(room_id).is_some_and(|r| r.has_app(participant)) {
+                warn!(participant = %participant, room = %room_id, "join with an app id refused");
+                send_error(self_tx, 409, "participant id is taken");
+                return;
+            }
             if full {
                 warn!(participant = %participant, room = %room_id, "room full (atomic re-check)");
                 let err = SdpMessage::Error {
@@ -851,17 +891,64 @@ pub async fn dispatch(
         // ActiveSpeaker: server-only, ignore if received from client.
         SdpMessage::ActiveSpeaker { .. } => {}
         // E2EE: broadcast public key and key rotation to the room (except sender)
-        SdpMessage::E2eePublicKey { room_id, .. } | SdpMessage::E2eeKeyRotation { room_id, .. } => {
+        SdpMessage::E2eePublicKey {
+            room_id,
+            public_key,
+            identity_key,
+            signature,
+            ..
+        } => {
             let mut st = state.write().await;
             if let Some(room) = st.room_mut(room_id) {
                 room.set_e2ee(&pid, true);
                 room.broadcast(raw, &pid);
+                let announcement = KeyAnnouncement {
+                    public_key: public_key.clone(),
+                    identity_key: identity_key.clone(),
+                    signature: signature.clone(),
+                };
+                room.remember_announcement(&pid, announcement.clone());
+                room.notify_apps(&AppSignal::PublicKey {
+                    from: pid,
+                    announcement,
+                });
+            }
+            broadcast_room_status(&st, room_id);
+        }
+        SdpMessage::E2eeKeyRotation {
+            room_id, key_id, ..
+        } => {
+            let mut st = state.write().await;
+            if let Some(room) = st.room_mut(room_id) {
+                room.set_e2ee(&pid, true);
+                room.broadcast(raw, &pid);
+                room.notify_apps(&AppSignal::KeyRotation {
+                    from: pid,
+                    key_id: *key_id,
+                });
             }
             broadcast_room_status(&st, room_id);
         }
         // E2EE: unicast encrypted sender key to target participant
-        SdpMessage::E2eeSenderKey { to, .. } => {
+        SdpMessage::E2eeSenderKey {
+            to,
+            room_id,
+            key_id,
+            encrypted_key,
+            ..
+        } => {
             let st = state.read().await;
+            if let Some(room) = st.room(room_id).filter(|room| room.has_app(to)) {
+                room.route_to_app(
+                    to,
+                    AppSignal::SenderKey {
+                        from: pid,
+                        key_id: *key_id,
+                        encrypted_key: encrypted_key.clone(),
+                    },
+                );
+                return;
+            }
             if let Some(peer_tx) = st.sink(to) {
                 let _ = peer_tx.send(raw.to_owned());
             }
@@ -1219,7 +1306,7 @@ pub async fn run_connection<H: SignalingHooks>(
 // ── Tests ───────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::domain::{ParticipantId, Role};
     use crate::signaling::transport::ConnectionReader;
@@ -1383,13 +1470,16 @@ mod tests {
         }
     }
 
-    struct Client {
-        input: mpsc::UnboundedSender<String>,
-        output: mpsc::Receiver<String>,
+    pub(crate) struct Client {
+        pub(crate) input: mpsc::UnboundedSender<String>,
+        pub(crate) output: mpsc::Receiver<String>,
     }
 
     impl Client {
-        fn connect<H: SignalingHooks>(state: &Arc<RwLock<SignalingState>>, hooks: H) -> Self {
+        pub(crate) fn connect<H: SignalingHooks>(
+            state: &Arc<RwLock<SignalingState>>,
+            hooks: H,
+        ) -> Self {
             let (input, rx) = mpsc::unbounded_channel();
             let (writer, output) = WsSink::channel(OUTBOUND_QUEUE_CAP);
             let conn = IncomingConnection {
@@ -1401,7 +1491,7 @@ mod tests {
             Self { input, output }
         }
 
-        fn join(&self, pid: ParticipantId, display_name: Option<&str>) {
+        pub(crate) fn join(&self, pid: ParticipantId, display_name: Option<&str>) {
             let join = SdpMessage::Join {
                 participant: pid,
                 room_id: "room".to_owned(),
@@ -1413,7 +1503,7 @@ mod tests {
                 .unwrap();
         }
 
-        async fn next(&mut self) -> SdpMessage {
+        pub(crate) async fn next(&mut self) -> SdpMessage {
             let raw = tokio::time::timeout(std::time::Duration::from_secs(2), self.output.recv())
                 .await
                 .expect("timeout")
@@ -1421,7 +1511,7 @@ mod tests {
             serde_json::from_str(&raw).unwrap()
         }
 
-        async fn ready(&mut self) -> HashMap<String, String> {
+        pub(crate) async fn ready(&mut self) -> HashMap<String, String> {
             loop {
                 if let SdpMessage::Ready { display_names, .. } = self.next().await {
                     return display_names;
@@ -1429,7 +1519,7 @@ mod tests {
             }
         }
 
-        async fn room_status(&mut self) -> Vec<ParticipantStatus> {
+        pub(crate) async fn room_status(&mut self) -> Vec<ParticipantStatus> {
             loop {
                 if let SdpMessage::RoomStatus { participants, .. } = self.next().await {
                     return participants;

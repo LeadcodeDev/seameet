@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { renderHook, act } from '@testing-library/react'
+import { computeIdentityFingerprint } from '@/lib/e2ee-keys'
 import { useE2EE, KEY_SWITCH_DELAY_MS, publicKeySigningPayload, type UseE2EEOptions } from '@/hooks/useE2EE'
 
 // ── Mock Worker ─────────────────────────────────────────────────────────
@@ -824,5 +825,108 @@ describe('useE2EE', () => {
     // we received at most 20 setKey calls, not 30.
     expect(peerSetKeys.length).toBeLessThanOrEqual(20)
     expect(peerSetKeys.length).toBeGreaterThan(0)
+  })
+})
+
+describe('useE2EE apps', () => {
+  async function setup() {
+    const sig = createSignaling()
+    let ratchet: (() => Promise<void>) | null = null
+    const orig = globalThis.setInterval.bind(globalThis)
+    const spy = vi.spyOn(globalThis, 'setInterval').mockImplementation(
+      (fn: TimerHandler, delay?: number, ...args: unknown[]) => {
+        if (delay === 2 * 60 * 1000) ratchet = fn as () => Promise<void>
+        return orig(fn, delay, ...args)
+      },
+    )
+    let hook: { current: ReturnType<typeof useE2EE> } | null = null
+    await act(async () => {
+      hook = renderHook(() => useE2EE(defaultOptions({ signaling: sig as unknown as UseE2EEOptions['signaling'] }))).result
+    })
+    await flushAsync()
+    const sendAppKey = async (app: string) => {
+      await act(async () => {
+        await hook!.current.handleMessage({
+          type: 'e2ee_public_key', from: app, room_id: 'room-1', ...(await signedPublicKey(app, await freshEcdhPublicKey())),
+        } as any)
+      })
+      await flushAsync()
+    }
+    const keysTo = (to: string) => sig.sent.filter((m: any) => m.type === 'e2ee_sender_key' && m.to === to) as any[]
+    return { sig, hook: hook!, ratchet: () => ratchet!, spy, sendAppKey, keysTo }
+  }
+
+  it('sends the sender key to an attached app once its signed key arrives', async () => {
+    const t = await setup()
+    try {
+      await act(async () => { t.hook.current.onAppAttached('app-1') })
+      await t.sendAppKey('app-1')
+      expect(t.keysTo('app-1')).toHaveLength(1)
+      expect(t.keysTo('app-1')[0].key_id).toBe(0)
+    } finally { t.spy.mockRestore() }
+  })
+
+  it("holds an app's sender key until the app is attached", async () => {
+    const t = await setup()
+    try {
+      await t.sendAppKey('app-1')
+      expect(t.keysTo('app-1')).toHaveLength(0)
+      await act(async () => { t.hook.current.onAppAttached('app-1') })
+      await flushAsync()
+      expect(t.keysTo('app-1')).toHaveLength(1)
+    } finally { t.spy.mockRestore() }
+  })
+
+  it('an app is not an E2EE peer', async () => {
+    const t = await setup()
+    try {
+      await act(async () => { t.hook.current.onAppAttached('app-1') })
+      await t.sendAppKey('app-1')
+      expect(t.hook.current.peerStates.has('app-1')).toBe(false)
+      expect(lastWorker!.messages.some(m => m.type === 'setKey' && m.participantId === 'app-1')).toBe(false)
+    } finally { t.spy.mockRestore() }
+  })
+
+  it('resends the rotated key to attached apps', async () => {
+    const t = await setup()
+    try {
+      await act(async () => { t.hook.current.onAppAttached('app-1') })
+      await t.sendAppKey('app-1')
+      await act(async () => { await t.ratchet()() })
+      expect(t.keysTo('app-1').filter(m => m.key_id === 1)).toHaveLength(1)
+    } finally { t.spy.mockRestore() }
+  })
+
+  it('stops delivering after onAppDetached', async () => {
+    const t = await setup()
+    try {
+      await act(async () => { t.hook.current.onAppAttached('app-1') })
+      await t.sendAppKey('app-1')
+      await act(async () => { t.hook.current.onAppDetached('app-1') })
+      const before = t.keysTo('app-1').length
+      await act(async () => { await t.ratchet()() })
+      expect(t.keysTo('app-1')).toHaveLength(before)
+    } finally { t.spy.mockRestore() }
+  })
+
+  it('clears the safety number and fingerprint after onAppDetached', async () => {
+    const t = await setup()
+    try {
+      await act(async () => { t.hook.current.onAppAttached('app-1') })
+      await t.sendAppKey('app-1')
+      expect(t.hook.current.safetyNumbers.has('app-1')).toBe(true)
+      await act(async () => { t.hook.current.onAppDetached('app-1') })
+      expect(t.hook.current.safetyNumbers.has('app-1')).toBe(false)
+      expect(t.hook.current.identityFingerprints.has('app-1')).toBe(false)
+    } finally { t.spy.mockRestore() }
+  })
+
+  it('exposes identity fingerprints', async () => {
+    const t = await setup()
+    try {
+      await t.sendAppKey('app-1')
+      const raw = new Uint8Array(await crypto.subtle.exportKey('raw', identities.get('app-1')!.publicKey))
+      expect(t.hook.current.identityFingerprints.get('app-1')).toBe(await computeIdentityFingerprint(raw))
+    } finally { t.spy.mockRestore() }
   })
 })

@@ -18,6 +18,14 @@ pub struct ParticipantStatus {
     pub role: Role,
 }
 
+/// A connected app (a system identity) listed in `RoomStatus` snapshots.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AppStatus {
+    pub id: ParticipantId,
+    pub name: String,
+    pub purpose: String,
+}
+
 /// Messages exchanged over the signaling channel.
 ///
 /// Every variant except [`Error`](SdpMessage::Error) carries a `room_id`.
@@ -188,6 +196,23 @@ pub enum SdpMessage {
         /// peers without E2EE state when this is true.
         #[serde(default)]
         e2ee_required: bool,
+        /// Apps attached to the room. Omitted when there are none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        apps: Vec<AppStatus>,
+    },
+    /// Server-driven: an app was attached to the room.
+    AppAttached {
+        /// The room the app was attached to.
+        room_id: String,
+        /// The attached app.
+        app: AppStatus,
+    },
+    /// Server-driven: an app was detached from the room.
+    AppDetached {
+        /// The room the app was detached from.
+        room_id: String,
+        /// The detached app.
+        app_id: ParticipantId,
     },
     /// E2EE: broadcasts a participant's ECDH public key to the room.
     E2eePublicKey {
@@ -315,6 +340,8 @@ impl SdpMessage {
             | Self::RequestRenegotiation { room_id, .. }
             | Self::RequestKeyframe { room_id, .. }
             | Self::RoomStatus { room_id, .. }
+            | Self::AppAttached { room_id, .. }
+            | Self::AppDetached { room_id, .. }
             | Self::E2eePublicKey { room_id, .. }
             | Self::E2eeSenderKey { room_id, .. }
             | Self::E2eeKeyRotation { room_id, .. }
@@ -346,6 +373,8 @@ impl SdpMessage {
             Self::RequestRenegotiation { .. } => "request_renegotiation",
             Self::RequestKeyframe { .. } => "request_keyframe",
             Self::RoomStatus { .. } => "room_status",
+            Self::AppAttached { .. } => "app_attached",
+            Self::AppDetached { .. } => "app_detached",
             Self::E2eePublicKey { .. } => "e2ee_public_key",
             Self::E2eeSenderKey { .. } => "e2ee_sender_key",
             Self::E2eeKeyRotation { .. } => "e2ee_key_rotation",
@@ -382,6 +411,8 @@ impl SdpMessage {
             Self::Ready { .. }
             | Self::RequestRenegotiation { .. }
             | Self::RoomStatus { .. }
+            | Self::AppAttached { .. }
+            | Self::AppDetached { .. }
             | Self::ActiveSpeaker { .. }
             | Self::ScreenShareRouted { .. }
             | Self::SourceRouted { .. }
@@ -633,6 +664,7 @@ mod tests {
                 },
             ],
             e2ee_required: false,
+            apps: Vec::new(),
         };
         let json = serde_json::to_string(&msg).expect("ser");
         assert!(json.contains("\"type\":\"room_status\""));
@@ -640,6 +672,79 @@ mod tests {
         let back: SdpMessage = serde_json::from_str(&json).expect("de");
         assert_eq!(back, msg);
         assert_eq!(msg.room_id(), Some("r1"));
+    }
+
+    fn app_status() -> AppStatus {
+        AppStatus {
+            id: id_a(),
+            name: "Recorder".into(),
+            purpose: "Transcript".into(),
+        }
+    }
+
+    #[test]
+    fn app_attached_wire_shape() {
+        let msg = SdpMessage::AppAttached {
+            room_id: "r".into(),
+            app: app_status(),
+        };
+        let json = serde_json::to_string(&msg).expect("ser");
+        assert_eq!(
+            json,
+            r#"{"type":"app_attached","room_id":"r","app":{"id":"00000000-0000-0000-0000-000000000000","name":"Recorder","purpose":"Transcript"}}"#
+        );
+        let back: SdpMessage = serde_json::from_str(&json).expect("de");
+        assert_eq!(back, msg);
+    }
+
+    #[test]
+    fn app_detached_wire_shape() {
+        let msg = SdpMessage::AppDetached {
+            room_id: "r".into(),
+            app_id: id_a(),
+        };
+        let json = serde_json::to_string(&msg).expect("ser");
+        assert_eq!(
+            json,
+            r#"{"type":"app_detached","room_id":"r","app_id":"00000000-0000-0000-0000-000000000000"}"#
+        );
+        let back: SdpMessage = serde_json::from_str(&json).expect("de");
+        assert_eq!(back, msg);
+    }
+
+    #[test]
+    fn app_messages_have_no_sender() {
+        let attached = SdpMessage::AppAttached {
+            room_id: "r".into(),
+            app: app_status(),
+        };
+        let detached = SdpMessage::AppDetached {
+            room_id: "r".into(),
+            app_id: id_a(),
+        };
+        for (msg, kind) in [(attached, "app_attached"), (detached, "app_detached")] {
+            assert_eq!(msg.sender(), None);
+            assert_eq!(msg.target(), None);
+            assert_eq!(msg.kind(), kind);
+            assert_eq!(msg.room_id(), Some("r"));
+        }
+    }
+
+    #[test]
+    fn room_status_without_apps() {
+        let json = r#"{"type":"room_status","room_id":"r","participants":[]}"#;
+        let SdpMessage::RoomStatus { apps, .. } = serde_json::from_str(json).expect("de") else {
+            panic!("expected room_status");
+        };
+        assert!(apps.is_empty());
+        let msg = SdpMessage::RoomStatus {
+            room_id: "r".into(),
+            participants: Vec::new(),
+            e2ee_required: false,
+            apps,
+        };
+        let out = serde_json::to_string(&msg).expect("ser");
+        assert!(!out.contains("apps"));
     }
 
     #[test]

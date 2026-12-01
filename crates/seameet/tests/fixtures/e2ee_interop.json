@@ -1,0 +1,134 @@
+{
+  "version": 1,
+  "app": {
+    "ecdh_secret_hex": "42d4a019d05088ba2e74d090328627475bdca68a39f57ed903014f31af411759",
+    "ecdh_public_b64": "BNSiaBRQXIN1vwoom920dCHD72AcvRj/6BMtqFu69d64BirE2ictQCXpQoIzN9M00lFd2ZvirZMP0YmbZv7Vct8="
+  },
+  "clients": [
+    {
+      "id": "00000000-0000-4000-8000-00000000000a",
+      "identity_key_b64": "BIdesgGM9D0pFdgtpYYimkIjzve4RUXVytN3ANyZL4iGdPeH5pmNJjTQbPMr3zL3fGEYHUzJmtLmsKwg68Kc9w4=",
+      "identity_fingerprint": "15715 80440 29222 16114 60940 75243 11515 11311 14119 21811 50572 41188",
+      "announcements": [
+        {
+          "public_key_b64": "BLqEQ5vwtcyDd4WvfW1vpl1Ifuueb1dM0MHXa3OYOQ/8r2Js/3u9s1CNig9ckjRgS+h/v79e9cELGW4Wxg4V2zk=",
+          "signature_b64": "DZKmuWlMUPrXY/LfLnzxEyYGKtkZyLHWp6RMZ6asvKeUKY8l5Cjp9E/ObnwdfiK2+kdefRp7WSOHZP0jB3aN5A==",
+          "high_s": true
+        },
+        {
+          "public_key_b64": "BD1Qr2oWheuyVnyWvdH6eIBOcpad1GzsQ65kHXddZqGIP+cswjUNMzjh9ByFUbcseWseyAXpUCGN4qcQ/Opl/DM=",
+          "signature_b64": "dVsZlTpmZkKIP75x/9OcLbFJIoLaadrsawX1nQ1692xtekhJvvgP8BPwoJ4vvkcFQJlXHsHWEFOdBBGv3Z2YOw==",
+          "high_s": false
+        }
+      ],
+      "sender_keys": [
+        {
+          "key_id": 0,
+          "raw_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+          "announcement": 0,
+          "encrypted_key_b64": "xqnYh+71C6wZGn+rREWn/hDdLu9FPRXTVqK1eMiiqZHj0X7VrgHctxluiimPzAdbU0ihsM80dVfliVA7"
+        },
+        {
+          "key_id": 1,
+          "raw_hex": "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40",
+          "announcement": 1,
+          "encrypted_key_b64": "EkWtwsYE2OGPr8Y8UT71lczpdU7i3ynUR+YwIM0oB3AfbaB+rtZcCfMGi7ecKNACSKDCfac9tFW9FmSJ"
+        },
+        {
+          "key_id": 256,
+          "raw_hex": "4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60",
+          "announcement": 1,
+          "encrypted_key_b64": "Ssc+Np0QODrdrliR+Vgr9DJmI5An1OnUeCRQpDBr2Ak2qzNq2EAr3S9eb8J1ZUlNUzVOcYBaMoLPFZUv"
+        }
+      ],
+      "frames": [
+        {
+          "key_id": 0,
+          "ctr": 1,
+          "kind": "audio",
+          "codec_header_len": 0,
+          "encrypted_hex": "00000000015248057cda77d457641c8f718778aaf41b8a63f64c7de364cb94ab90382424a03ec501a36a385563d5a8d8f05422a585655198327297f79800",
+          "plaintext_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728"
+        },
+        {
+          "key_id": 0,
+          "ctr": 2,
+          "kind": "video",
+          "codec_header_len": 10,
+          "encrypted_hex": "100102030405060708090000000002cd740755fd975435f55f4b7039757f6d8db7bc7921fd36b96eb948d0d9598546f95d31109e9a97c93284fbb9ffc0a1d5a8957ff156c8289c9ee89e88eecc70b9e5c2004e873b4207febc9994d2ed92873b039459d9a4a6f7479132ed7ecc01d1dd4bdd24104923bd34afe8176a93d8a46175fc0a74e530841d51298af2f32b0683fab1ee870265b40a",
+          "plaintext_hex": "1001020304050607080902030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f70717273747576777879"
+        },
+        {
+          "key_id": 0,
+          "ctr": 3,
+          "kind": "audio",
+          "codec_header_len": 0,
+          "encrypted_hex": "000000000377b75029fe387869b39d73729abd8f87f1248f913dc998a69f993ebc87acce39129ef30266ebb70b9e2c60a80e32f13f339265173bf48e0b00",
+          "plaintext_hex": "030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a"
+        },
+        {
+          "key_id": 0,
+          "ctr": 300,
+          "kind": "audio",
+          "codec_header_len": 0,
+          "encrypted_hex": "000000012c2072bb570581bad804eff44166c57d0f9dd570d94ac0dbb86a91dfcf085c2c855e83d3b09e4b3614992452a2cb843373bb6936078c129ab500",
+          "plaintext_hex": "2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f50515253"
+        },
+        {
+          "key_id": 1,
+          "ctr": 1,
+          "kind": "audio",
+          "codec_header_len": 0,
+          "encrypted_hex": "0100000001e3af9cd5da589f5da987e9923eb6c424b9cf008691e2fb21850d4ead474cc7ad84651929bca0668f5ff9072c763df0ba268627e306397e2000",
+          "plaintext_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728"
+        },
+        {
+          "key_id": 1,
+          "ctr": 2,
+          "kind": "audio",
+          "codec_header_len": 0,
+          "encrypted_hex": "01000000029b170f7561cd3a1761213fd309cb2d94711ab2c19d141f96a984c7901105e9f873c1a57f757f51dea8f22123c8e8f2e3e7dbd574d1ce5f4000",
+          "plaintext_hex": "02030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20212223242526272829"
+        },
+        {
+          "key_id": 256,
+          "ctr": 1,
+          "kind": "audio",
+          "codec_header_len": 0,
+          "encrypted_hex": "000000000194c5ab1770500ada1ce56ea0966497462a178f0431eb1b3e74ca4be497c09fc1c28789c807584c181a46594e841ce84eac25757c80c949c000",
+          "plaintext_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728"
+        }
+      ]
+    },
+    {
+      "id": "00000000-0000-4000-8000-00000000000b",
+      "identity_key_b64": "BATQCEM861aWllTeLMT7FWq6lFMUy0vATRN3ftZvVsNLJy23cwhcdRnPxwSv0hK8SGxfq7MFI0sxwJ7RXgzZGvk=",
+      "identity_fingerprint": "05002 72061 58146 15019 20922 20013 02313 81351 08138 17916 12311 42152",
+      "announcements": [
+        {
+          "public_key_b64": "BFNgbHvn+VnIl97A9IbU4IwNE94tLH7Zt52EMFNNbdnW7irUKzqcEYpgtfglYEnU/1/oQltNpjOCQ8C0vgh/e7o=",
+          "signature_b64": "HIedxbwQVBtW9nkbVr127w82sLivve1iXyfHSYdVpMtU/R4RgDU8w2YrDF4xaqQ3sOxRIq2sKXaLU9znjckXDw==",
+          "high_s": false
+        }
+      ],
+      "sender_keys": [
+        {
+          "key_id": 0,
+          "raw_hex": "6162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80",
+          "announcement": 0,
+          "encrypted_key_b64": "M+jFePeMezU4H6CinkduMOmE1Qo/8+jjyqtMlxuKWeELXkmCES4BxKPTn4ySZD7t65Q7DCYPMgHjX9Gv"
+        }
+      ],
+      "frames": [
+        {
+          "key_id": 0,
+          "ctr": 1,
+          "kind": "audio",
+          "codec_header_len": 0,
+          "encrypted_hex": "000000000113442f62c1a3919ff8c4c7887142a8a87b61f2feb1e8a33176ec6ea9e5876eb666655996adbf638512e19d94b553bee47f4cfc894317082c00",
+          "plaintext_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728"
+        }
+      ]
+    }
+  ]
+}

@@ -25,7 +25,7 @@ import {
   E2EE_HEADER_LENGTH,
   TRAILER_LENGTH,
   initChainEntry,
-  getEncryptionKey,
+  sealFrame,
   getDecryptionKey,
   computeNonce,
   checkReplay,
@@ -134,39 +134,8 @@ async function encryptFrame(
     const ctr = (frameCounters.get(ctrKey) ?? 0) + 1
     frameCounters.set(ctrKey, ctr)
 
-    // Derive per-frame message key via KDF chain
-    const messageKey = await getEncryptionKey(entry)
-
-    // Deterministic nonce
-    const iv = computeNonce(entry.baseSalt, ctr)
-
-    // Build E2EE header: [KID 1 byte] [CTR 4 bytes big-endian]
-    const e2eeHeader = new Uint8Array(E2EE_HEADER_LENGTH)
-    e2eeHeader[0] = entry.keyId & 0xff
-    new DataView(e2eeHeader.buffer).setUint32(HEADER_KID_LENGTH, ctr)
-
-    // AAD = sender_id + codec header + e2ee header
-    const aad = buildAAD(participantId, codecHeader, e2eeHeader)
-
     try {
-      const ciphertext = await crypto.subtle.encrypt(
-        { name: 'AES-GCM', iv: iv as Uint8Array<ArrayBuffer>, additionalData: aad as Uint8Array<ArrayBuffer>, tagLength: GCM_TAG_LENGTH },
-        messageKey,
-        payload,
-      )
-
-      const ciphertextBytes = new Uint8Array(ciphertext)
-      const outputLength = unencryptedBytes + E2EE_HEADER_LENGTH + ciphertextBytes.byteLength + TRAILER_LENGTH
-      const output = new Uint8Array(outputLength)
-
-      let offset = 0
-      output.set(codecHeader, offset); offset += unencryptedBytes
-      output.set(e2eeHeader, offset); offset += E2EE_HEADER_LENGTH
-      output.set(ciphertextBytes, offset); offset += ciphertextBytes.byteLength
-      // Trailer: lower 7 bits = unencrypted codec header size
-      output[offset] = unencryptedBytes & 0x7f
-
-      frame.data = output.buffer
+      frame.data = (await sealFrame(entry, participantId, ctr, codecHeader, payload)).buffer as ArrayBuffer
       controller.enqueue(frame)
     } catch (e) {
       // Fail-closed: never emit plaintext on encrypt failure. Drop the frame.
