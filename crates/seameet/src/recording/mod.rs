@@ -10,8 +10,15 @@ mod sink;
 mod testing;
 
 #[allow(dead_code)]
+mod manifest;
+
+#[allow(dead_code)]
 mod opus;
 
 pub use fs::{FsSink, FsWriter};
 pub use key::ObjectKey;
+pub use manifest::{
+    Chunk, Event, EventKind, Manifest, ManifestStatus, Presence, RecorderInfo, Segment, Track,
+    TrackStatus,
+};
 pub use sink::{RecordingSink, SinkError, SinkWriter};
