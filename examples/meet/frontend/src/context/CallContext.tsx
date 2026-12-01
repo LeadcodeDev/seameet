@@ -26,8 +26,9 @@ interface CallContextValue {
   localScreenStream: MediaStream | null
   connectionState: RTCPeerConnectionState
   signalingState: 'connecting' | 'open' | 'closed'
-  /** True after the WebSocket has been open at least once and is now
-   *  re-establishing — used to render the "Reconnecting…" banner. */
+  /** True while the WebSocket is re-establishing after having been open, or
+   *  while the media connection is failed or disconnected — used to render
+   *  the "Reconnecting…" banner. */
   reconnecting: boolean
   /** Latest fatal signalling error from the SFU (e.g. 401 expired token,
    *  403 e2ee_required). Null when none. */
@@ -359,7 +360,9 @@ export function CallProvider({ participantId, displayName, roomId, authToken, in
     localScreenStream: webrtc.localScreenStream,
     connectionState: webrtc.connectionState,
     signalingState: signaling.state,
-    reconnecting: everOpenRef.current && signaling.state !== 'open',
+    reconnecting: (everOpenRef.current && signaling.state !== 'open')
+      || webrtc.connectionState === 'failed'
+      || webrtc.connectionState === 'disconnected',
     fatalError,
     leave,
     e2eeEnabled: e2ee.enabled,

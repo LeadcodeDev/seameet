@@ -13,6 +13,8 @@ export interface UseSignalingReturn {
   send: (msg: SignalingMessage) => void
   state: 'connecting' | 'open' | 'closed'
   close: () => void
+  /** Drops the current WebSocket; the auto-reconnect opens a new one. */
+  reconnect: () => void
   join: (participantId: string, roomId: string, displayName?: string, token?: string) => void
   sendOffer: (from: string, roomId: string, sdp: string) => void
   sendAnswer: (from: string, to: string, roomId: string, sdp: string) => void
@@ -171,6 +173,10 @@ export function useSignaling({ url, onMessage }: UseSignalingOptions): UseSignal
     send({ type: 'chat_message', from, room_id: roomId, content, display_name: displayName, timestamp: Date.now() })
   }, [send])
 
+  const reconnect = useCallback(() => {
+    wsRef.current?.close()
+  }, [])
+
   const close = useCallback(() => {
     mountedRef.current = false
     if (reconnectTimerRef.current) {
@@ -183,5 +189,5 @@ export function useSignaling({ url, onMessage }: UseSignalingOptions): UseSignal
     }
   }, [])
 
-  return { send, state, close, join, sendOffer, sendAnswer, sendIceCandidate, sendMuteAudio, sendUnmuteAudio, sendVideoConfig, sendChatMessage }
+  return { send, state, close, reconnect, join, sendOffer, sendAnswer, sendIceCandidate, sendMuteAudio, sendUnmuteAudio, sendVideoConfig, sendChatMessage }
 }

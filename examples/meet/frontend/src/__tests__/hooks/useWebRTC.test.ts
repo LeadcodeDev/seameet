@@ -19,6 +19,7 @@ function createMockSignaling(): UseSignalingReturn & { _sent: SignalingMessage[]
     sendMuteAudio: vi.fn(),
     sendUnmuteAudio: vi.fn(),
     sendVideoConfig: vi.fn(),
+    reconnect: vi.fn(),
   }
 }
 
@@ -757,6 +758,71 @@ describe('useWebRTC', () => {
 
     expect(restartSpy).toHaveBeenCalledTimes(1)
     expect(signaling.sendOffer.mock.calls.length).toBeGreaterThan(offersBefore) // renegotiation offer with fresh ICE
+  })
+})
+
+async function connectedPeerConnection(result: { current: ReturnType<typeof useWebRTC> }) {
+  await act(async () => {
+    result.current.handleMessage({ type: 'ready', room_id: 'room-1', initiator: true, peers: [] })
+    await new Promise(r => setTimeout(r, 20))
+  })
+  await act(async () => {
+    result.current.handleMessage({ type: 'answer', from: 'server', to: 'p1', room_id: 'room-1', sdp: 'a0' })
+    await new Promise(r => setTimeout(r, 10))
+  })
+  return MockRTCPeerConnection.instances.at(-1)!
+}
+
+async function setPcState(pc: MockRTCPeerConnection, state: RTCPeerConnectionState) {
+  await act(async () => {
+    pc.connectionState = state
+    pc.onconnectionstatechange?.(new Event('connectionstatechange') as unknown as never)
+    await new Promise(r => setTimeout(r, 20))
+  })
+}
+
+describe('useWebRTC recovery', () => {
+  it('rebuilds through a signaling reconnect when the ICE restart fails', async () => {
+    const { result, signaling } = renderWebRTC()
+    const pc = await connectedPeerConnection(result)
+
+    await setPcState(pc, 'failed')
+    expect(signaling.reconnect).not.toHaveBeenCalled()
+    await setPcState(pc, 'failed')
+
+    expect(signaling.reconnect).toHaveBeenCalledTimes(1)
+  })
+
+  it('rebuilds when the ICE restart does not reconnect in time', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      const { result, signaling } = renderWebRTC()
+      const pc = await connectedPeerConnection(result)
+
+      await setPcState(pc, 'failed')
+      await setPcState(pc, 'checking')
+      await act(async () => { vi.advanceTimersByTime(8_000) })
+
+      expect(signaling.reconnect).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not rebuild when the ICE restart succeeds', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      const { result, signaling } = renderWebRTC()
+      const pc = await connectedPeerConnection(result)
+
+      await setPcState(pc, 'failed')
+      await setPcState(pc, 'connected')
+      await act(async () => { vi.advanceTimersByTime(8_000) })
+
+      expect(signaling.reconnect).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
 
