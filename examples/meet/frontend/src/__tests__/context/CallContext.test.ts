@@ -368,6 +368,23 @@ describe('CallContext', () => {
     expect(forwarded.filter(m => m.type === 'error')).toHaveLength(2)
   })
 
+  it.each([
+    [409, 'participant id is taken'],
+    [400, 'invalid room_id (max 128 chars, no control chars)'],
+  ])('a join refused with %i before ready surfaces fatalError', async (code, message) => {
+    const wrapper = createWrapper()
+    const hook = renderHook(() => useCall(), { wrapper })
+    await flushAsync(50)
+    const ws = getLastMockWebSocket()
+
+    await act(async () => {
+      ws.serverPush({ type: 'error', code, message })
+      await new Promise(resolve => setTimeout(resolve, 30))
+    })
+
+    expect(hook.result.current.fatalError).toEqual({ code, message })
+  })
+
   it('a chat message sent while offline is not replayed and is reported as not sent', async () => {
     const { hook, ws } = await setupCall()
 
