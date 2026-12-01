@@ -26,9 +26,10 @@ import {
   TRAILER_LENGTH,
   initChainEntry,
   sealFrame,
-  getDecryptionKey,
+  prepareDecryptionKey,
   computeNonce,
   checkReplay,
+  isReplayed,
   buildAAD,
   getUnencryptedBytes,
 } from './e2ee-crypto'
@@ -201,13 +202,12 @@ async function decryptFrame(
       // Find matching chain entry by KID
       const matchingEntry = entries.find(e => (e.keyId & 0xff) === kid)
       if (matchingEntry) {
-        if (!checkReplay(replayWindows, senderId, kid, ctr)) {
+        if (isReplayed(replayWindows, senderId, kid, ctr)) {
           return
         }
 
-        // Derive per-frame message key via KDF chain
-        const messageKey = await getDecryptionKey(matchingEntry, ctr)
-        if (!messageKey) {
+        const step = await prepareDecryptionKey(matchingEntry, ctr)
+        if (!step) {
           return
         }
 
@@ -215,9 +215,11 @@ async function decryptFrame(
         try {
           const plaintext = await crypto.subtle.decrypt(
             { name: 'AES-GCM', iv: iv as Uint8Array<ArrayBuffer>, additionalData: aad as Uint8Array<ArrayBuffer>, tagLength: GCM_TAG_LENGTH },
-            messageKey,
+            step.messageKey,
             ciphertext,
           )
+          step.commit()
+          checkReplay(replayWindows, senderId, kid, ctr)
 
           const output = new Uint8Array(unencryptedBytes + plaintext.byteLength)
           output.set(codecHeader, 0)
@@ -237,7 +239,7 @@ async function decryptFrame(
 
         if (ctr < entry.nextCtr) {
           const cached = entry.skippedKeys.get(ctr)
-          if (cached) {
+          if (cached && !isReplayed(replayWindows, senderId, entry.keyId & 0xff, ctr)) {
             const iv = computeNonce(entry.baseSalt, ctr)
             try {
               const plaintext = await crypto.subtle.decrypt(
