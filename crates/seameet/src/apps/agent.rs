@@ -27,6 +27,7 @@ struct PeerKeys {
     current: Option<PublicKey>,
     previous: Option<PublicKey>,
     pending: VecDeque<Pending>,
+    announce_pending: bool,
 }
 
 impl PeerKeys {
@@ -65,15 +66,35 @@ impl KeyAgent {
                 from,
                 key_id,
                 encrypted_key,
-            } => self.on_sender_key(from, key_id, encrypted_key),
+            } => {
+                let mut actions = self.retry_announce(from);
+                actions.extend(self.on_sender_key(from, key_id, encrypted_key));
+                actions
+            }
             AppSignal::KeyRotation { from, key_id } => {
                 debug!(participant = %from, key_id, "sender key rotation announced");
-                Vec::new()
+                self.retry_announce(from)
             }
             AppSignal::ParticipantLeft { id } => {
                 self.peers.remove(&id);
                 vec![AgentAction::Key(KeyEvent::Forget { from: id })]
             }
+        }
+    }
+
+    pub(crate) fn announce_failed(&mut self, to: ParticipantId) {
+        if let Some(peer) = self.peers.get_mut(&to) {
+            peer.announce_pending = true;
+        }
+    }
+
+    fn retry_announce(&mut self, from: ParticipantId) -> Vec<AgentAction> {
+        match self.peers.get_mut(&from) {
+            Some(peer) if peer.announce_pending => {
+                peer.announce_pending = false;
+                vec![AgentAction::Announce { to: from }]
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -87,15 +108,18 @@ impl KeyAgent {
         };
         let peer = self.peers.entry(from).or_default();
         let mut actions = Vec::new();
-        if peer.identity_key.as_deref() == Some(&*verified.identity_key) {
-            if peer.current != Some(verified.ecdh_public) {
-                peer.previous = peer.current.replace(verified.ecdh_public);
-            }
-        } else {
-            actions.push(AgentAction::Announce { to: from });
+        let same_identity = peer.identity_key.as_deref() == Some(&*verified.identity_key);
+        let rotated = peer.current != Some(verified.ecdh_public);
+        if !same_identity {
             peer.identity_key = Some(verified.identity_key);
             peer.current = Some(verified.ecdh_public);
             peer.previous = None;
+        } else if rotated {
+            peer.previous = peer.current.replace(verified.ecdh_public);
+        }
+        if rotated || !same_identity || peer.announce_pending {
+            peer.announce_pending = false;
+            actions.push(AgentAction::Announce { to: from });
         }
         for pending in std::mem::take(&mut peer.pending) {
             match peer.unwrap(&self.ecdh, &pending.encrypted_key) {
@@ -180,7 +204,7 @@ mod tests {
     }
 
     #[test]
-    fn first_key_announces_and_ratchet_does_not() {
+    fn first_key_and_each_ratchet_announce() {
         let (mut agent, _) = agent();
         let mut client = TestClient::new(ParticipantId::random());
         assert_eq!(
@@ -188,7 +212,25 @@ mod tests {
             vec![client.id]
         );
         client.rotate_ecdh();
+        assert_eq!(
+            announced(&agent.on_signal(public_key(&client))),
+            vec![client.id]
+        );
         assert!(agent.on_signal(public_key(&client)).is_empty());
+    }
+
+    #[test]
+    fn failed_announcement_is_retried_on_the_next_signal() {
+        let (mut agent, _) = agent();
+        let client = TestClient::new(ParticipantId::random());
+        agent.on_signal(public_key(&client));
+        agent.announce_failed(client.id);
+        let rotation = || AppSignal::KeyRotation {
+            from: client.id,
+            key_id: 1,
+        };
+        assert_eq!(announced(&agent.on_signal(rotation())), vec![client.id]);
+        assert!(agent.on_signal(rotation()).is_empty());
     }
 
     #[test]

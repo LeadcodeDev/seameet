@@ -51,10 +51,13 @@ pub(crate) async fn run(rt: Runtime) {
                     match action {
                         AgentAction::Announce { to } => {
                             let announcement = identity.announce(id, &room_id, &ecdh_public);
-                            state
+                            let sent = state
                                 .read()
                                 .await
                                 .send_from_app(&room_id, &id, &announcement, Some(to));
+                            if !sent {
+                                agent.announce_failed(to);
+                            }
                         }
                         AgentAction::Key(event) => deliver(&keys, event),
                     }

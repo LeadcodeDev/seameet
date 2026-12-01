@@ -1,18 +1,20 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, RwLock};
 use tokio::time::{sleep, timeout};
 
 use super::identity::verify_announcement;
 use super::test_client::{app_public, seal_frame, TestClient};
-use super::{AttachedApp, Fingerprint, SystemIdentityKey};
-use crate::domain::{AppSpec, ParticipantId};
+use super::{AttachedApp, Fingerprint, SystemApps, SystemIdentityKey};
+use crate::domain::{AppSpec, ParticipantId, Role};
 use crate::server::tests::mock_connection;
 use crate::server::{SeaMeetServer, SeaMeetServerBuilder};
 use crate::signaling::apps::KeyAnnouncement;
+use crate::signaling::engine::{dispatch, SignalingState, WsSink};
 use crate::signaling::SdpMessage;
 
 const ROOM: &str = "r";
@@ -301,4 +303,69 @@ async fn injected_identity_key_sets_the_fingerprint() {
     assert!(one.identity_key.is_some());
     assert_eq!(one.identity_key, two.identity_key);
     assert_ne!(one.public_key, two.public_key);
+}
+
+async fn deliver(
+    state: &Arc<RwLock<SignalingState>>,
+    sink: &WsSink,
+    from: ParticipantId,
+    msg: &SdpMessage,
+) {
+    let raw = serde_json::to_string(msg).unwrap();
+    dispatch(msg, &raw, from, Role::Member, sink, state, 0, 25).await;
+}
+
+#[tokio::test]
+async fn missed_announcement_is_resent_after_the_peer_ratchets() {
+    let state = Arc::new(RwLock::new(SignalingState::new()));
+    let apps = SystemApps::new(Arc::clone(&state), SystemIdentityKey::generate());
+    let mut client = TestClient::new(ParticipantId::random());
+    let (sink, mut output) = WsSink::channel(8);
+    let join = SdpMessage::Join {
+        participant: client.id,
+        room_id: ROOM.into(),
+        display_name: None,
+        token: None,
+    };
+    deliver(&state, &sink, client.id, &join).await;
+    deliver(&state, &sink, client.id, &client.announce(ROOM)).await;
+    while sink.send(String::new()) {}
+    let mut app = apps.attach(ROOM, spec()).await.unwrap();
+    let mut decryptor = app.take_decryptor().unwrap();
+    sleep(Duration::from_millis(200)).await;
+    while let Ok(raw) = output.try_recv() {
+        let msg = serde_json::from_str::<SdpMessage>(&raw).ok();
+        assert!(msg.and_then(|m| app_announcement(&m, app.id())).is_none());
+    }
+    client.rotate_ecdh();
+    deliver(&state, &sink, client.id, &client.announce(ROOM)).await;
+    let announcement = timeout(Duration::from_secs(2), async {
+        loop {
+            let raw = output.recv().await.expect("connection closed");
+            let msg = serde_json::from_str::<SdpMessage>(&raw).ok();
+            if let Some(found) = msg.and_then(|m| app_announcement(&m, app.id())) {
+                return found;
+            }
+        }
+    })
+    .await
+    .expect("app never re-announced");
+    let raw = [9u8; 32];
+    let key = SdpMessage::E2eeSenderKey {
+        from: client.id,
+        to: app.id(),
+        room_id: ROOM.into(),
+        encrypted_key: client.wrap_sender_key(&app_public(&announcement.public_key), &raw),
+        key_id: 0,
+    };
+    deliver(&state, &sink, client.id, &key).await;
+    timeout(Duration::from_secs(2), async {
+        while !decryptor.has_key(client.id) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("sender key never installed");
+    let frame = seal_frame(&raw, 0, client.id, 1, &[], OPUS);
+    assert_eq!(decryptor.decrypt(client.id, &frame).unwrap(), OPUS);
 }
