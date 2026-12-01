@@ -5,7 +5,10 @@ use std::sync::Arc;
 
 use crate::domain::{Admission, ParticipantId, SeaMeetError};
 use crate::sfu::{SfuConfig, SfuServer};
-use crate::signaling::engine::{run_connection, RateLimit, SignalingHooks, SignalingState};
+use crate::signaling::engine::{
+    run_connection, Eviction, RateLimit, SignalingHooks, SignalingState,
+};
+use crate::signaling::message::ParticipantStatus;
 use crate::signaling::transport::{IncomingConnection, TransportListener};
 use crate::signaling::ws_listener::WsListener;
 use crate::signaling::SdpMessage;
@@ -90,6 +93,43 @@ impl ConnectionHandler {
             _ = run => {}
             _ = self.shutdown.wait() => {}
         }
+    }
+}
+
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct RoomInfo {
+    pub id: String,
+    pub participants: Vec<ParticipantStatus>,
+}
+
+#[derive(Clone)]
+pub struct RoomControl {
+    state: Arc<RwLock<SignalingState>>,
+}
+
+impl RoomControl {
+    pub async fn rooms(&self) -> Vec<RoomInfo> {
+        self.state
+            .read()
+            .await
+            .rooms()
+            .map(|(id, room)| RoomInfo {
+                id: id.to_owned(),
+                participants: room.participants_snapshot(),
+            })
+            .collect()
+    }
+
+    pub async fn kick(&self, room_id: &str, participant: ParticipantId) -> bool {
+        self.state
+            .write()
+            .await
+            .evict(&participant, room_id, Eviction::Kicked)
+    }
+
+    pub async fn close_room(&self, room_id: &str) -> usize {
+        self.state.write().await.close_room(room_id)
     }
 }
 
@@ -591,6 +631,9 @@ impl SeaMeetServerBuilder {
         };
 
         let shutdown = ShutdownHandle::new();
+        let room_control = RoomControl {
+            state: Arc::clone(&state),
+        };
         let handler = ConnectionHandler {
             hooks,
             state,
@@ -604,6 +647,7 @@ impl SeaMeetServerBuilder {
             shutdown,
             event_tx,
             udp_port,
+            room_control,
             #[cfg(feature = "system-apps")]
             system_apps,
             #[cfg(feature = "recording")]
@@ -619,6 +663,7 @@ pub struct SeaMeetServer {
     shutdown: ShutdownHandle,
     event_tx: broadcast::Sender<ServerEvent>,
     udp_port: u16,
+    room_control: RoomControl,
     #[cfg(feature = "system-apps")]
     system_apps: SystemApps,
     #[cfg(feature = "recording")]
@@ -649,6 +694,22 @@ impl SeaMeetServer {
     /// A handle for feeding connections accepted by the host into the SFU flow.
     pub fn connection_handler(&self) -> ConnectionHandler {
         self.handler.clone()
+    }
+
+    pub fn room_control(&self) -> RoomControl {
+        self.room_control.clone()
+    }
+
+    pub async fn rooms(&self) -> Vec<RoomInfo> {
+        self.room_control.rooms().await
+    }
+
+    pub async fn kick(&self, room_id: &str, participant: ParticipantId) -> bool {
+        self.room_control.kick(room_id, participant).await
+    }
+
+    pub async fn close_room(&self, room_id: &str) -> usize {
+        self.room_control.close_room(room_id).await
     }
 
     /// A handle that attaches system apps to rooms. It stays usable after
@@ -1072,5 +1133,105 @@ pub(crate) mod tests {
             .await
             .expect("run did not return")
             .unwrap();
+    }
+
+    fn join_room(server: &SeaMeetServer, id: u128) -> mpsc::Receiver<String> {
+        let handler = server.connection_handler();
+        let (conn, in_tx, out_rx) = mock_connection();
+        tokio::spawn(async move {
+            let join = SdpMessage::Join {
+                participant: ParticipantId::new(uuid::Uuid::from_u128(id)),
+                room_id: "r".into(),
+                display_name: None,
+                token: None,
+            };
+            in_tx.send(serde_json::to_string(&join).unwrap()).unwrap();
+            handler.handle(conn).await
+        });
+        out_rx
+    }
+
+    async fn next_error(out_rx: &mut mpsc::Receiver<String>) -> u16 {
+        loop {
+            let raw = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+                .await
+                .expect("timeout")
+                .expect("closed");
+            if let Ok(SdpMessage::Error { code, .. }) = serde_json::from_str(&raw) {
+                return code;
+            }
+        }
+    }
+
+    async fn drained(out_rx: &mut mpsc::Receiver<String>) -> bool {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while out_rx.recv().await.is_some() {}
+        })
+        .await
+        .is_ok()
+    }
+
+    async fn ids_in(server: &SeaMeetServer, room: &str) -> Vec<u128> {
+        let mut ids: Vec<u128> = server
+            .rooms()
+            .await
+            .into_iter()
+            .filter(|r| r.id == room)
+            .flat_map(|r| r.participants)
+            .map(|p| p.id.as_uuid().as_u128())
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    async fn wait_for_ids(server: &SeaMeetServer, room: &str, want: &[u128]) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while ids_in(server, room).await != want {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("room membership");
+    }
+
+    #[tokio::test]
+    async fn host_lists_kicks_and_closes_rooms() {
+        let server = SeaMeetServer::builder()
+            .without_listener()
+            .udp_port(0)
+            .allow_unauthenticated_joins()
+            .build()
+            .await
+            .unwrap();
+        let mut first = join_room(&server, 1);
+        let mut second = join_room(&server, 2);
+        wait_for_ids(&server, "r", &[1, 2]).await;
+
+        let control = server.room_control();
+        assert!(
+            control
+                .kick("r", ParticipantId::new(uuid::Uuid::from_u128(1)))
+                .await
+        );
+        assert_eq!(next_error(&mut first).await, 403);
+        assert!(drained(&mut first).await);
+        wait_for_ids(&server, "r", &[2]).await;
+        assert!(
+            !server
+                .kick("other", ParticipantId::new(uuid::Uuid::from_u128(2)))
+                .await
+        );
+
+        assert_eq!(server.close_room("r").await, 1);
+        assert_eq!(next_error(&mut second).await, 410);
+        assert!(drained(&mut second).await);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !server.rooms().await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("room closed");
+        server.shutdown_handle().shutdown();
     }
 }
