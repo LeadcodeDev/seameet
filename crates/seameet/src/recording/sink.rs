@@ -2,7 +2,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use bytes::Bytes;
-use tokio::time::{sleep, Instant};
+use tokio::time::{sleep, timeout, Instant};
 
 use super::key::ObjectKey;
 
@@ -64,6 +64,20 @@ pub enum SinkError {
 const FIRST_RETRY_DELAY: Duration = Duration::from_millis(250);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(8);
 pub(crate) const SHORT_RETRY_BUDGET: Duration = Duration::from_millis(1750);
+pub(crate) const PUT_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn put_once<S: RecordingSink>(
+    sink: &S,
+    key: &ObjectKey,
+    body: Bytes,
+) -> Result<(), SinkError> {
+    match timeout(PUT_TIMEOUT, sink.put(key, body)).await {
+        Ok(result) => result,
+        Err(_) => Err(SinkError::Backend(Box::new(std::io::Error::from(
+            std::io::ErrorKind::TimedOut,
+        )))),
+    }
+}
 
 pub(crate) async fn put_with_retry<S: RecordingSink>(
     sink: &S,
@@ -74,7 +88,7 @@ pub(crate) async fn put_with_retry<S: RecordingSink>(
     let start = Instant::now();
     let mut delay = FIRST_RETRY_DELAY;
     loop {
-        match sink.put(key, body.clone()).await {
+        match put_once(sink, key, body.clone()).await {
             Err(SinkError::Backend(_)) if start.elapsed() + delay <= budget => {
                 sleep(delay).await;
                 delay = (delay * 2).min(MAX_RETRY_DELAY);
@@ -114,6 +128,17 @@ mod tests {
         assert!(matches!(result, Err(SinkError::Backend(_))));
         assert_eq!(sink.ops().len(), 12);
         assert_eq!(start.elapsed(), Duration::from_millis(55_750));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_put_times_out_and_is_retried() {
+        let sink = MemorySink::hanging();
+        let start = Instant::now();
+        let key = key();
+        let put = put_with_retry(&sink, &key, Bytes::from_static(b"x"), SHORT_RETRY_BUDGET);
+        let result = tokio::time::timeout(Duration::from_secs(600), put).await;
+        assert!(matches!(result, Ok(Err(SinkError::Backend(_)))));
+        assert_eq!(start.elapsed(), PUT_TIMEOUT);
     }
 
     #[tokio::test(start_paused = true)]

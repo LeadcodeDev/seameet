@@ -352,7 +352,7 @@ pub(crate) async fn finalize_from_key<S: RecordingSink>(
 mod tests {
     use std::io;
     use std::io::Cursor;
-    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, SystemTime};
 
@@ -751,7 +751,7 @@ mod tests {
                 fingerprint: "12345".into(),
             },
             e2ee_required: false,
-            dropped: Arc::new(AtomicU64::new(0)),
+            drops: Arc::new(crate::sfu::tap::TapDrops::default()),
         };
         let mut rec = Recorder {
             ingest: Ingest::new(Clear, meta),
@@ -1087,7 +1087,7 @@ mod tests {
                 fingerprint: "12345".into(),
             },
             e2ee_required: false,
-            dropped: Arc::new(AtomicU64::new(0)),
+            drops: Arc::new(crate::sfu::tap::TapDrops::default()),
         };
         let mut rec = Recorder {
             ingest: Ingest::new(Clear, meta),

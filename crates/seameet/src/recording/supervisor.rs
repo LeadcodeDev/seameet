@@ -1,4 +1,3 @@
-use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -21,13 +20,14 @@ use crate::apps::{AttachError, AttachedApp, SystemApps};
 use crate::domain::{AppSpec, ParticipantId, RecordingId};
 use crate::server_event::ServerEvent;
 use crate::sfu::tap::{
-    room_tap, IngestMsg, RoomTap, RosterSnapshot, TapRegistry, TapSender, TAP_CAPACITY,
+    room_tap, IngestMsg, RoomTap, RosterSnapshot, TapDrops, TapRegistry, TapSender, TAP_CAPACITY,
 };
 use crate::signaling::engine::SignalingState;
 use crate::signaling::message::RecordingStopReason;
 
 const STORAGE_FAILED: &str = "recording: storage failed, recording stopped";
 const WORKER_STOPPED: &str = "recorder worker stopped";
+const DEGRADED: &str = "recording: degraded, audio dropped";
 
 pub(crate) struct Context<S> {
     pub sink: Arc<S>,
@@ -75,6 +75,8 @@ struct Live {
     attached: AttachedApp,
     tap: TapGuard,
     ingest: mpsc::Sender<IngestMsg>,
+    finish: oneshot::Sender<Instant>,
+    drops: Arc<TapDrops>,
     storage: Storage,
     notices: mpsc::UnboundedReceiver<Undecryptable>,
     leftover: oneshot::Receiver<Manifest>,
@@ -170,10 +172,13 @@ async fn supervise<S: RecordingSink>(ctx: Arc<Context<S>>, recording: Recording)
                 let state = ctx.state.read().await;
                 match state.room(&room_id) {
                     Some(room) if live.attached.is_attached() => {
-                        let _ = live.ingest.try_send(IngestMsg::Roster(RosterSnapshot {
+                        let roster = IngestMsg::Roster(RosterSnapshot {
                             at: Instant::now(),
                             participants: room.participants_snapshot(),
-                        }));
+                        });
+                        if live.ingest.try_send(roster).is_err() {
+                            live.drops.degrade();
+                        }
                     }
                     _ => break Outcome::Stop(StopRequest {
                         reason: RecordingStopReason::RoomClosed,
@@ -189,6 +194,10 @@ async fn supervise<S: RecordingSink>(ctx: Arc<Context<S>>, recording: Recording)
                 let message = undecryptable_message(&notice);
                 ctx.state.read().await.notify_hosts(&room_id, 424, &message);
             }
+            () = live.drops.degraded() => {
+                warn!(%id, room = room_id, "recording degraded, audio dropped");
+                ctx.state.read().await.notify_hosts(&room_id, 503, DEGRADED);
+            }
             result = &mut live.storage => break Outcome::Fail(match result {
                 Ok(Ok(_)) => WORKER_STOPPED.to_owned(),
                 Ok(Err(failure)) => failure.reason,
@@ -201,13 +210,14 @@ async fn supervise<S: RecordingSink>(ctx: Arc<Context<S>>, recording: Recording)
         attached,
         tap,
         ingest,
+        finish,
         storage,
         leftover,
         ..
     } = live;
     drop(tap);
     drop(stop);
-    let _ = ingest.send(IngestMsg::Stop { at: Instant::now() }).await;
+    let _ = finish.send(Instant::now());
     drop(ingest);
 
     match outcome {
@@ -297,7 +307,7 @@ async fn begin<S: RecordingSink>(
         return Err(RecordingError::RoomNotFound(room_id.to_owned()));
     };
 
-    let dropped = Arc::new(AtomicU64::new(0));
+    let drops = Arc::new(TapDrops::default());
     let ingest = Ingest::new(
         decryptor,
         RecordingMeta {
@@ -310,7 +320,7 @@ async fn begin<S: RecordingSink>(
                 fingerprint: ctx.apps.fingerprint().to_string(),
             },
             e2ee_required,
-            dropped: Arc::clone(&dropped),
+            drops: Arc::clone(&drops),
         },
     );
     let initial = ingest.manifest_json();
@@ -318,10 +328,20 @@ async fn begin<S: RecordingSink>(
     let (jobs, jobs_rx) = mpsc::channel(STORAGE_QUEUE_CAP);
     let (notices_tx, notices) = mpsc::unbounded_channel();
     let (leftover_tx, leftover) = oneshot::channel();
+    let (finish, finish_rx) = oneshot::channel();
     let worker_jobs = jobs.clone();
     let spawned = std::thread::Builder::new()
         .name(worker_name(id))
-        .spawn(move || work(ingest, ingest_rx, worker_jobs, notices_tx, leftover_tx));
+        .spawn(move || {
+            work(
+                ingest,
+                ingest_rx,
+                finish_rx,
+                worker_jobs,
+                notices_tx,
+                leftover_tx,
+            )
+        });
     if let Err(error) = spawned {
         warn!(%id, %error, "recorder worker could not start");
         release(ctx, room_id, id, RecordingStopReason::Failed, attached).await;
@@ -342,7 +362,11 @@ async fn begin<S: RecordingSink>(
         .await;
 
     let room_tap = room_tap(&ctx.taps, room_id);
-    if !room_tap.install(TapSender::new(ingest_tx.clone(), dropped, room_id)) {
+    if !room_tap.install(TapSender::new(
+        ingest_tx.clone(),
+        Arc::clone(&drops),
+        room_id,
+    )) {
         warn!(%id, room = room_id, "recording tap already in use");
         release(ctx, room_id, id, RecordingStopReason::Failed, attached).await;
         return Err(RecordingError::AlreadyRecording(room_id.to_owned()));
@@ -351,6 +375,8 @@ async fn begin<S: RecordingSink>(
         attached,
         tap: TapGuard(room_tap),
         ingest: ingest_tx,
+        finish,
+        drops,
         storage,
         notices,
         leftover,
@@ -420,27 +446,27 @@ fn failed<S>(ctx: &Context<S>, room_id: &str, id: RecordingId, reason: String) {
 fn work<D: Decrypt>(
     mut ingest: Ingest<D>,
     mut rx: mpsc::Receiver<IngestMsg>,
+    mut finish: oneshot::Receiver<Instant>,
     jobs: mpsc::Sender<StorageJob>,
     notices: mpsc::UnboundedSender<Undecryptable>,
     leftover: oneshot::Sender<Manifest>,
 ) {
     let mut out = Vec::new();
-    loop {
-        match rx.blocking_recv() {
-            Some(IngestMsg::Packet(packet)) => ingest.on_packet(packet, &mut out),
-            Some(IngestMsg::Roster(roster)) => ingest.on_roster(roster, &mut out),
-            Some(IngestMsg::Stop { at }) => {
-                let manifest = ingest.finish(at, &mut out);
-                forward(&mut out, &jobs, &notices);
-                let finish = StorageJob::Finish(Box::new(manifest));
-                if let Err(SendError(StorageJob::Finish(manifest))) = jobs.blocking_send(finish) {
-                    let _ = leftover.send(*manifest);
-                }
-                return;
-            }
-            None => return,
+    while let Some(msg) = rx.blocking_recv() {
+        match msg {
+            IngestMsg::Packet(packet) => ingest.on_packet(packet, &mut out),
+            IngestMsg::Roster(roster) => ingest.on_roster(roster, &mut out),
         }
         forward(&mut out, &jobs, &notices);
+    }
+    let Ok(at) = finish.try_recv() else {
+        return;
+    };
+    let manifest = ingest.finish(at, &mut out);
+    forward(&mut out, &jobs, &notices);
+    let finish = StorageJob::Finish(Box::new(manifest));
+    if let Err(SendError(StorageJob::Finish(manifest))) = jobs.blocking_send(finish) {
+        let _ = leftover.send(*manifest);
     }
 }
 
@@ -482,7 +508,67 @@ mod tests {
     use tokio::time::sleep;
 
     use super::*;
+    use crate::apps::FrameError;
     use crate::recording::testing::{recording_manifest, MemorySink};
+    use crate::signaling::message::ParticipantStatus;
+
+    struct Plain;
+
+    impl Decrypt for Plain {
+        fn decrypt(&mut self, _: ParticipantId, frame: &[u8]) -> Result<Vec<u8>, FrameError> {
+            Ok(frame.to_vec())
+        }
+    }
+
+    #[test]
+    fn stop_with_a_full_ingest_queue_still_finishes() {
+        let started = Instant::now();
+        let ingest = Ingest::new(
+            Plain,
+            RecordingMeta {
+                id: RecordingId::random(),
+                room_id: "r".into(),
+                started,
+                started_utc: SystemTime::UNIX_EPOCH,
+                recorder: recording_manifest(RecordingId::random()).recorder,
+                e2ee_required: false,
+                drops: Arc::new(TapDrops::default()),
+            },
+        );
+        let (tx, rx) = mpsc::channel(1);
+        let who = ParticipantId::new(uuid::Uuid::from_u128(7));
+        let roster = IngestMsg::Roster(RosterSnapshot {
+            at: started,
+            participants: vec![ParticipantStatus {
+                id: who,
+                display_name: None,
+                audio_muted: false,
+                video_muted: false,
+                screen_sharing: false,
+                e2ee: false,
+                role: Default::default(),
+            }],
+        });
+        tx.try_send(roster).unwrap();
+        assert!(tx
+            .try_send(IngestMsg::Roster(RosterSnapshot {
+                at: started,
+                participants: Vec::new(),
+            }))
+            .is_err());
+        let (finish, finish_rx) = oneshot::channel();
+        finish.send(started + Duration::from_secs(2)).unwrap();
+        drop(tx);
+        let (jobs, mut jobs_rx) = mpsc::channel(4);
+        let (notices, _notices_rx) = mpsc::unbounded_channel();
+        let (leftover, _leftover_rx) = oneshot::channel();
+        work(ingest, rx, finish_rx, jobs, notices, leftover);
+        let Ok(StorageJob::Finish(manifest)) = jobs_rx.try_recv() else {
+            panic!("no finish job");
+        };
+        assert_eq!(manifest.duration_ms, 2_000);
+        assert_eq!(manifest.tracks.len(), 1);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn failed_manifest_is_stored_once_the_sink_recovers() {

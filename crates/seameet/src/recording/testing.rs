@@ -15,6 +15,7 @@ struct State {
     objects: BTreeMap<ObjectKey, Bytes>,
     ops: Vec<String>,
     fail_after: Option<usize>,
+    hanging: bool,
     max_write: usize,
     writes: usize,
 }
@@ -52,8 +53,16 @@ impl MemorySink {
         sink
     }
 
+    pub(crate) fn hanging() -> Self {
+        let sink = Self::default();
+        lock(&sink.state).hanging = true;
+        sink
+    }
+
     pub(crate) fn heal(&self) {
-        lock(&self.state).fail_after = None;
+        let mut state = lock(&self.state);
+        state.fail_after = None;
+        state.hanging = false;
     }
 
     pub(crate) fn keys(&self) -> Vec<String> {
@@ -92,8 +101,15 @@ impl RecordingSink for MemorySink {
     type Writer = MemoryWriter;
 
     async fn put(&self, key: &ObjectKey, body: Bytes) -> Result<(), SinkError> {
+        let hanging = {
+            let mut state = lock(&self.state);
+            state.ops.push(format!("put {key}"));
+            state.hanging
+        };
+        if hanging {
+            return std::future::pending().await;
+        }
         let mut state = lock(&self.state);
-        state.ops.push(format!("put {key}"));
         state.admit()?;
         state.objects.insert(key.clone(), body);
         Ok(())

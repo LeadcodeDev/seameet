@@ -8,11 +8,15 @@ use crate::domain::ParticipantId;
 #[cfg(feature = "recording")]
 use crate::signaling::message::ParticipantStatus;
 #[cfg(feature = "recording")]
+use std::collections::HashMap;
+#[cfg(feature = "recording")]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(feature = "recording")]
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError, RwLock};
 #[cfg(feature = "recording")]
 use tokio::sync::mpsc::{self, error::TrySendError};
+#[cfg(feature = "recording")]
+use tokio::sync::Notify;
 #[cfg(feature = "recording")]
 use tracing::warn;
 
@@ -62,7 +66,52 @@ pub(crate) struct RosterSnapshot {
 pub(crate) enum IngestMsg {
     Packet(TappedPacket),
     Roster(RosterSnapshot),
-    Stop { at: tokio::time::Instant },
+}
+
+#[cfg(feature = "recording")]
+#[derive(Default)]
+pub(crate) struct TapDrops {
+    total: AtomicU64,
+    by_participant: RwLock<HashMap<ParticipantId, u64>>,
+    degraded: AtomicBool,
+    notify: Notify,
+}
+
+#[cfg(feature = "recording")]
+impl TapDrops {
+    pub(crate) fn record(&self, from: ParticipantId) -> u64 {
+        *self
+            .by_participant
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(from)
+            .or_default() += 1;
+        self.degrade();
+        self.total.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) fn degrade(&self) {
+        if !self.degraded.swap(true, Ordering::Relaxed) {
+            self.notify.notify_one();
+        }
+    }
+
+    pub(crate) async fn degraded(&self) {
+        self.notify.notified().await;
+    }
+
+    pub(crate) fn total(&self) -> u64 {
+        self.total.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn of(&self, participant: ParticipantId) -> u64 {
+        self.by_participant
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&participant)
+            .copied()
+            .unwrap_or(0)
+    }
 }
 
 #[cfg(feature = "recording")]
@@ -75,26 +124,27 @@ enum Offered {
 #[cfg(feature = "recording")]
 pub(crate) struct TapSender {
     tx: mpsc::Sender<IngestMsg>,
-    dropped: Arc<AtomicU64>,
+    drops: Arc<TapDrops>,
     room_id: Arc<str>,
 }
 
 #[cfg(feature = "recording")]
 impl TapSender {
-    pub(crate) fn new(tx: mpsc::Sender<IngestMsg>, dropped: Arc<AtomicU64>, room_id: &str) -> Self {
+    pub(crate) fn new(tx: mpsc::Sender<IngestMsg>, drops: Arc<TapDrops>, room_id: &str) -> Self {
         Self {
             tx,
-            dropped,
+            drops,
             room_id: Arc::from(room_id),
         }
     }
 
-    fn send(&self, msg: IngestMsg) -> Offered {
-        match self.tx.try_send(msg) {
+    fn send(&self, packet: TappedPacket) -> Offered {
+        let from = packet.from;
+        match self.tx.try_send(IngestMsg::Packet(packet)) {
             Ok(()) => Offered::Sent,
             Err(TrySendError::Closed(_)) => Offered::Closed,
             Err(TrySendError::Full(_)) => {
-                let previous = self.dropped.fetch_add(1, Ordering::Relaxed);
+                let previous = self.drops.record(from);
                 let dropped = previous + 1;
                 let log = previous == 0 || dropped.is_multiple_of(1000);
                 Offered::Dropped(log.then(|| (Arc::clone(&self.room_id), dropped)))
@@ -122,7 +172,7 @@ impl RoomTap {
             let Some(sender) = slot.as_ref() else {
                 return false;
             };
-            let offered = sender.send(IngestMsg::Packet(packet()));
+            let offered = sender.send(packet());
             if let Offered::Closed = offered {
                 self.active.store(false, Ordering::Relaxed);
                 slot.take();
@@ -158,6 +208,13 @@ impl RoomTap {
 
     pub(crate) fn is_active(&self) -> bool {
         self.active.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn degrade(&self) {
+        if let Some(sender) = self.lock().as_ref() {
+            sender.drops.degrade();
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<TapSender>> {
@@ -200,12 +257,12 @@ mod tests {
         }
     }
 
-    fn installed(capacity: usize) -> (RoomTap, mpsc::Receiver<IngestMsg>, Arc<AtomicU64>) {
+    fn installed(capacity: usize) -> (RoomTap, mpsc::Receiver<IngestMsg>, Arc<TapDrops>) {
         let tap = RoomTap::default();
         let (tx, rx) = mpsc::channel(capacity);
-        let dropped = Arc::new(AtomicU64::new(0));
-        assert!(tap.install(TapSender::new(tx, Arc::clone(&dropped), "room")));
-        (tap, rx, dropped)
+        let drops = Arc::new(TapDrops::default());
+        assert!(tap.install(TapSender::new(tx, Arc::clone(&drops), "room")));
+        (tap, rx, drops)
     }
 
     #[test]
@@ -247,7 +304,29 @@ mod tests {
         })
         .await;
         assert!(offered.is_ok());
-        assert_eq!(dropped.load(Ordering::Relaxed), 2);
+        assert_eq!(dropped.total(), 2);
+    }
+
+    #[tokio::test]
+    async fn drops_are_counted_per_participant_and_degrade_once() {
+        let (tap, _rx, drops) = installed(1);
+        let from = |n| {
+            move || TappedPacket {
+                from: pid(n),
+                ..packet()
+            }
+        };
+        tap.offer(from(1));
+        tap.offer(from(1));
+        tap.offer(from(2));
+        tap.offer(from(2));
+        tap.offer(from(2));
+        assert_eq!((drops.of(pid(1)), drops.of(pid(2))), (1, 3));
+        assert_eq!(drops.total(), 4);
+        let first = tokio::time::timeout(Duration::from_millis(100), drops.degraded()).await;
+        assert!(first.is_ok());
+        let second = tokio::time::timeout(Duration::from_millis(100), drops.degraded()).await;
+        assert!(second.is_err());
     }
 
     #[tokio::test]
@@ -273,14 +352,14 @@ mod tests {
         tap.offer(packet);
         assert!(!tap.is_active());
         let (tx, _rx) = mpsc::channel(8);
-        assert!(tap.install(TapSender::new(tx, Arc::new(AtomicU64::new(0)), "room")));
+        assert!(tap.install(TapSender::new(tx, Arc::new(TapDrops::default()), "room")));
     }
 
     #[test]
     fn second_install_is_refused() {
         let (tap, _rx, _) = installed(8);
         let (tx, _rx2) = mpsc::channel(8);
-        assert!(!tap.install(TapSender::new(tx, Arc::new(AtomicU64::new(0)), "room")));
+        assert!(!tap.install(TapSender::new(tx, Arc::new(TapDrops::default()), "room")));
         assert!(tap.is_active());
     }
 
