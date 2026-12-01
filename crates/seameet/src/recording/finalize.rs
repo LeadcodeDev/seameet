@@ -1,0 +1,723 @@
+use std::io;
+
+use bytes::Bytes;
+use tracing::warn;
+
+use super::key::{manifest_key, parts_prefix, track_key, ObjectKey};
+use super::manifest::{Manifest, ManifestStatus, Segment, Track};
+use super::opus::{
+    packet_samples, read_audio_packets, stream_serial, OggOpusWriter, FRAME_SAMPLES, SAMPLES_PER_MS,
+};
+use super::sink::{put_with_retry, RecordingSink, SinkError, SinkWriter};
+
+const MANIFEST_SUFFIX: &str = "/manifest.json";
+
+/// Failure while finalising a recording.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum FinalizeError {
+    /// Storage failure.
+    #[error(transparent)]
+    Sink(#[from] SinkError),
+    /// The stored manifest could not be parsed.
+    #[error("manifest is not valid JSON: {0}")]
+    Manifest(#[from] serde_json::Error),
+    /// The key does not point at a manifest.
+    #[error("{0} is not a recording manifest key")]
+    NotAManifest(String),
+}
+
+fn frame_floor(ms: u64) -> u64 {
+    ms.saturating_mul(SAMPLES_PER_MS) / FRAME_SAMPLES * FRAME_SAMPLES
+}
+
+fn gap_frames(cursor: u64, target: u64) -> u64 {
+    target.saturating_sub(cursor) / FRAME_SAMPLES
+}
+
+fn track_end(track: &Track) -> u64 {
+    track.segments.iter().fold(0, |cursor, segment| {
+        let start = cursor + gap_frames(cursor, frame_floor(segment.start_ms)) * FRAME_SAMPLES;
+        start
+            + segment
+                .chunks
+                .iter()
+                .map(|chunk| chunk.samples)
+                .sum::<u64>()
+    })
+}
+
+fn io_error(error: io::Error) -> SinkError {
+    SinkError::Backend(Box::new(error))
+}
+
+async fn flush<W: SinkWriter>(writer: &mut W, ogg: &mut OggOpusWriter) -> Result<(), SinkError> {
+    let bytes = ogg.take_bytes();
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    writer.write(Bytes::from(bytes)).await
+}
+
+async fn push<W: SinkWriter>(
+    writer: &mut W,
+    ogg: &mut OggOpusWriter,
+    packet: &[u8],
+    samples: u32,
+) -> Result<(), SinkError> {
+    ogg.push(packet, samples).map_err(io_error)?;
+    flush(writer, ogg).await
+}
+
+async fn silence<W: SinkWriter>(
+    writer: &mut W,
+    ogg: &mut OggOpusWriter,
+    frames: u64,
+) -> Result<(), SinkError> {
+    for _ in 0..frames {
+        ogg.push_silence(1).map_err(io_error)?;
+        flush(writer, ogg).await?;
+    }
+    Ok(())
+}
+
+async fn load<S: RecordingSink>(
+    sink: &S,
+    key: &ObjectKey,
+) -> Result<Option<Vec<Vec<u8>>>, SinkError> {
+    let bytes = match sink.get(key).await {
+        Ok(bytes) => bytes,
+        Err(SinkError::NotFound(_)) => {
+            warn!(%key, "recording chunk is missing, filled with silence");
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    match read_audio_packets(bytes) {
+        Ok(packets) => Ok(Some(packets)),
+        Err(error) => {
+            warn!(%key, %error, "recording chunk is unreadable, filled with silence");
+            Ok(None)
+        }
+    }
+}
+
+async fn place<W: SinkWriter>(
+    writer: &mut W,
+    ogg: &mut OggOpusWriter,
+    track: &Track,
+    segment: &Segment,
+) -> Result<(), SinkError> {
+    let cursor = ogg.granule();
+    let target = frame_floor(segment.start_ms);
+    if target < cursor {
+        warn!(
+            participant = %track.participant_id,
+            segment = segment.index,
+            overlap_ms = (cursor - target) / SAMPLES_PER_MS,
+            "recording segment overlaps the previous one, appended after it"
+        );
+    }
+    silence(writer, ogg, gap_frames(cursor, target)).await
+}
+
+async fn write_track<S: RecordingSink>(
+    sink: &S,
+    writer: &mut S::Writer,
+    track: &Track,
+    total: u64,
+) -> Result<u64, SinkError> {
+    let mut ogg = OggOpusWriter::new(stream_serial(track.participant_id));
+    let mut lost_ms = 0;
+    for segment in &track.segments {
+        place(writer, &mut ogg, track, segment).await?;
+        for chunk in &segment.chunks {
+            match load(sink, &chunk.key).await? {
+                Some(packets) => {
+                    for packet in &packets {
+                        if let Some(samples) = packet_samples(packet) {
+                            push(writer, &mut ogg, packet, samples).await?;
+                        }
+                    }
+                }
+                None => {
+                    silence(writer, &mut ogg, chunk.samples / FRAME_SAMPLES).await?;
+                    lost_ms += chunk.samples / SAMPLES_PER_MS;
+                }
+            }
+        }
+    }
+    let cursor = ogg.granule();
+    silence(writer, &mut ogg, gap_frames(cursor, total)).await?;
+    let tail = ogg.finish().map_err(io_error)?;
+    writer.write(Bytes::from(tail)).await?;
+    Ok(lost_ms)
+}
+
+async fn remux<S: RecordingSink>(
+    sink: &S,
+    key: &ObjectKey,
+    track: &Track,
+    total: u64,
+) -> Result<u64, SinkError> {
+    let mut writer = sink.create(key).await?;
+    match write_track(sink, &mut writer, track, total).await {
+        Ok(lost_ms) => {
+            writer.finish().await?;
+            Ok(lost_ms)
+        }
+        Err(error) => {
+            if let Err(abort) = writer.abort().await {
+                warn!(%key, error = %abort, "recording file could not be aborted");
+            }
+            Err(error)
+        }
+    }
+}
+
+pub(crate) async fn finalize<S: RecordingSink>(
+    sink: &S,
+    mut manifest: Manifest,
+    interrupted: bool,
+) -> Result<Manifest, FinalizeError> {
+    for track in &mut manifest.tracks {
+        track
+            .segments
+            .sort_by_key(|segment| (segment.start_ms, segment.index));
+    }
+    let total = manifest
+        .tracks
+        .iter()
+        .map(track_end)
+        .fold(frame_floor(manifest.duration_ms), u64::max);
+    let id = manifest.recording_id;
+    for track in &mut manifest.tracks {
+        let key = track_key(id, track.participant_id);
+        track.lost_ms += remux(sink, &key, track, total).await?;
+        track.file = Some(key);
+        track.duration_ms = total / SAMPLES_PER_MS;
+        track.segments.clear();
+        for presence in &mut track.presence {
+            presence.to_ms.get_or_insert(track.duration_ms);
+        }
+    }
+    manifest.status = ManifestStatus::Complete;
+    manifest.interrupted = interrupted;
+    let json = serde_json::to_vec(&manifest)?;
+    put_with_retry(sink, &manifest_key(id), Bytes::from(json)).await?;
+    sink.delete_prefix(&parts_prefix(id)).await?;
+    Ok(manifest)
+}
+
+pub(crate) async fn finalize_from_key<S: RecordingSink>(
+    sink: &S,
+    key: &ObjectKey,
+) -> Result<Manifest, FinalizeError> {
+    if !key.as_str().ends_with(MANIFEST_SUFFIX) {
+        return Err(FinalizeError::NotAManifest(key.to_string()));
+    }
+    let manifest: Manifest = serde_json::from_slice(&sink.get(key).await?)?;
+    match manifest.status {
+        ManifestStatus::Complete => Ok(manifest),
+        ManifestStatus::Recording => finalize(sink, manifest, true).await,
+        ManifestStatus::Failed => finalize(sink, manifest, false).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::Arc;
+    use std::time::{Duration, SystemTime};
+
+    use bytes::Bytes;
+    use serde_json::Value;
+    use tokio::time::Instant;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::apps::FrameError;
+    use crate::domain::{ParticipantId, RecordingId, Role};
+    use crate::recording::ingest::{Decrypt, Ingest, IngestOutput, RecordingMeta};
+    use crate::recording::key::{chunk_key, manifest_key, track_key};
+    use crate::recording::manifest::{
+        Chunk, ManifestStatus, Presence, RecorderInfo, Segment, Track, TrackStatus,
+    };
+    use crate::recording::opus::{read_audio_packets, stream_serial, OggOpusWriter, SILENCE_FRAME};
+    use crate::recording::sink::RecordingSink;
+    use crate::recording::testing::MemorySink;
+    use crate::sfu::tap::{RosterSnapshot, TappedPacket};
+    use crate::signaling::message::ParticipantStatus;
+
+    struct Clear;
+
+    impl Decrypt for Clear {
+        fn decrypt(&mut self, _: ParticipantId, _: &[u8]) -> Result<Vec<u8>, FrameError> {
+            Err(FrameError::NoKey)
+        }
+    }
+
+    fn pid(n: u128) -> ParticipantId {
+        ParticipantId::new(Uuid::from_u128(n))
+    }
+
+    fn a() -> ParticipantId {
+        pid(0x0a)
+    }
+
+    fn b() -> ParticipantId {
+        pid(0x0b)
+    }
+
+    fn voice(n: usize) -> Vec<u8> {
+        vec![0x78, (n % 251) as u8]
+    }
+
+    async fn store_chunk(
+        sink: &MemorySink,
+        rid: RecordingId,
+        who: ParticipantId,
+        segment: u32,
+        index: u32,
+        packets: &[Vec<u8>],
+    ) -> Chunk {
+        let mut w = OggOpusWriter::new(stream_serial(who));
+        for p in packets {
+            w.push(p, 960).unwrap();
+        }
+        let key = chunk_key(rid, who, segment, index);
+        sink.put(&key, Bytes::from(w.finish().unwrap()))
+            .await
+            .unwrap();
+        Chunk {
+            key,
+            samples: packets.len() as u64 * 960,
+        }
+    }
+
+    fn voices(n: usize) -> Vec<Vec<u8>> {
+        (0..n).map(voice).collect()
+    }
+
+    fn track(who: ParticipantId, segments: Vec<Segment>) -> Track {
+        Track {
+            participant_id: who,
+            display_name: None,
+            role: Role::Member,
+            status: TrackStatus::Ok,
+            e2ee: false,
+            file: None,
+            duration_ms: 0,
+            first_decrypted_ms: Some(0),
+            presence: vec![Presence {
+                from_ms: 0,
+                to_ms: None,
+            }],
+            packets: 0,
+            discarded_packets: 0,
+            lost_ms: 0,
+            segments,
+        }
+    }
+
+    fn manifest(rid: RecordingId, duration_ms: u64, tracks: Vec<Track>) -> Manifest {
+        Manifest {
+            version: 1,
+            recording_id: rid,
+            room_id: "room".into(),
+            status: ManifestStatus::Recording,
+            started_at: "2025-12-01T12:00:00.000Z".into(),
+            ended_at: None,
+            duration_ms,
+            stop_reason: None,
+            interrupted: false,
+            recorder: RecorderInfo {
+                app_id: pid(0xaa),
+                fingerprint: "12345".into(),
+            },
+            failure: None,
+            dropped_packets: 0,
+            tracks,
+            events: Vec::new(),
+        }
+    }
+
+    fn segment(index: u32, start_ms: u64, chunks: Vec<Chunk>) -> Segment {
+        Segment {
+            index,
+            start_ms,
+            chunks,
+        }
+    }
+
+    fn pages(bytes: Bytes) -> Vec<ogg::Packet> {
+        let mut reader = ogg::PacketReader::new(Cursor::new(bytes));
+        let mut out = Vec::new();
+        while let Some(p) = reader.read_packet().unwrap() {
+            out.push(p);
+        }
+        out
+    }
+
+    fn file(sink: &MemorySink, rid: RecordingId, who: ParticipantId) -> Bytes {
+        sink.object(track_key(rid, who).as_str()).expect("file")
+    }
+
+    fn last_granule(bytes: Bytes) -> u64 {
+        pages(bytes).last().expect("packet").absgp_page()
+    }
+
+    fn found(m: &Manifest, who: ParticipantId) -> &Track {
+        m.tracks
+            .iter()
+            .find(|t| t.participant_id == who)
+            .expect("track")
+    }
+
+    async fn two_speakers(sink: &MemorySink, rid: RecordingId) -> Manifest {
+        let ca = store_chunk(sink, rid, a(), 0, 0, &voices(100)).await;
+        let cb = store_chunk(sink, rid, b(), 0, 0, &voices(50)).await;
+        manifest(
+            rid,
+            3000,
+            vec![
+                track(a(), vec![segment(0, 0, vec![ca])]),
+                track(b(), vec![segment(0, 1000, vec![cb])]),
+            ],
+        )
+    }
+
+    fn parts(sink: &MemorySink, rid: RecordingId) -> Vec<String> {
+        let prefix = format!("{rid}/parts/");
+        sink.keys()
+            .into_iter()
+            .filter(|k| k.starts_with(&prefix))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn tracks_start_at_zero_and_share_one_length() {
+        let sink = MemorySink::default();
+        let rid = RecordingId::random();
+        let m = finalize(&sink, two_speakers(&sink, rid).await, false)
+            .await
+            .unwrap();
+        let audio_b = read_audio_packets(file(&sink, rid, b())).unwrap();
+        assert!(audio_b[..50].iter().all(|p| p == &SILENCE_FRAME));
+        assert_eq!(audio_b[50..100], voices(50)[..]);
+        assert!(audio_b[100..].iter().all(|p| p == &SILENCE_FRAME));
+        for who in [a(), b()] {
+            assert_eq!(last_granule(file(&sink, rid, who)), 144_000);
+            let t = found(&m, who);
+            assert_eq!(t.duration_ms, 3000);
+            assert_eq!(t.file, Some(track_key(rid, who)));
+            assert_eq!(t.presence[0].to_ms, Some(3000));
+        }
+        assert_eq!(m.status, ManifestStatus::Complete);
+        assert!(!m.interrupted);
+    }
+
+    #[tokio::test]
+    async fn rejoin_segments_are_one_stream_with_one_serial() {
+        let sink = MemorySink::default();
+        let rid = RecordingId::random();
+        let first = store_chunk(&sink, rid, a(), 0, 0, &voices(50)).await;
+        let second = store_chunk(&sink, rid, a(), 1, 0, &voices(50)).await;
+        let m = manifest(
+            rid,
+            3000,
+            vec![track(
+                a(),
+                vec![segment(1, 2000, vec![second]), segment(0, 0, vec![first])],
+            )],
+        );
+        finalize(&sink, m, false).await.unwrap();
+        let bytes = file(&sink, rid, a());
+        let packets = pages(bytes.clone());
+        assert!(packets
+            .iter()
+            .all(|p| p.stream_serial() == stream_serial(a())));
+        assert_eq!(packets.last().unwrap().absgp_page(), 144_000);
+        let audio = read_audio_packets(bytes).unwrap();
+        assert_eq!(audio.len(), 150);
+        assert_eq!(audio[..50], voices(50)[..]);
+        assert!(audio[50..100].iter().all(|p| p == &SILENCE_FRAME));
+        assert_eq!(audio[100..], voices(50)[..]);
+    }
+
+    #[tokio::test]
+    async fn overlapping_segment_is_appended_after_the_previous_one() {
+        let sink = MemorySink::default();
+        let rid = RecordingId::random();
+        let first = store_chunk(&sink, rid, a(), 0, 0, &voices(50)).await;
+        let second = store_chunk(&sink, rid, a(), 1, 0, &voices(50)).await;
+        let ca = segment(0, 0, vec![first]);
+        let cb = segment(1, 500, vec![second]);
+        let m = manifest(
+            rid,
+            1000,
+            vec![track(a(), vec![ca, cb]), track(b(), Vec::new())],
+        );
+        let m = finalize(&sink, m, false).await.unwrap();
+        let audio = read_audio_packets(file(&sink, rid, a())).unwrap();
+        assert_eq!(audio.len(), 100);
+        assert!(audio.iter().all(|p| p != &SILENCE_FRAME));
+        assert_eq!(last_granule(file(&sink, rid, b())), 96_000);
+        assert_eq!(found(&m, a()).duration_ms, 2000);
+        assert_eq!(found(&m, b()).duration_ms, 2000);
+    }
+
+    #[tokio::test]
+    async fn parts_are_deleted_after_the_manifest_is_complete() {
+        let sink = MemorySink::default();
+        let rid = RecordingId::random();
+        finalize(&sink, two_speakers(&sink, rid).await, false)
+            .await
+            .unwrap();
+        assert!(parts(&sink, rid).is_empty());
+        let ops = sink.ops();
+        let put = ops
+            .iter()
+            .position(|op| *op == format!("put {rid}/manifest.json"))
+            .expect("put");
+        let delete = ops
+            .iter()
+            .position(|op| *op == format!("delete {rid}/parts"))
+            .expect("delete");
+        assert!(put < delete);
+        let json: Value =
+            serde_json::from_slice(&sink.object(manifest_key(rid).as_str()).unwrap()).unwrap();
+        assert_eq!(json["status"], "complete");
+        for t in json["tracks"].as_array().unwrap() {
+            assert!(t.get("segments").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_chunk_becomes_silence_and_lost_ms() {
+        let sink = MemorySink::default();
+        let rid = RecordingId::random();
+        let c0 = store_chunk(&sink, rid, a(), 0, 0, &voices(50)).await;
+        let c1 = Chunk {
+            key: chunk_key(rid, a(), 0, 1),
+            samples: 48_000,
+        };
+        let c2 = store_chunk(&sink, rid, a(), 0, 2, &voices(50)).await;
+        let m = manifest(
+            rid,
+            3000,
+            vec![track(a(), vec![segment(0, 0, vec![c0, c1, c2])])],
+        );
+        let m = finalize(&sink, m, false).await.unwrap();
+        let bytes = file(&sink, rid, a());
+        assert_eq!(last_granule(bytes.clone()), 144_000);
+        let audio = read_audio_packets(bytes).unwrap();
+        assert_eq!(audio.len(), 150);
+        assert!(audio[50..100].iter().all(|p| p == &SILENCE_FRAME));
+        assert_eq!(audio[100..], voices(50)[..]);
+        let t = found(&m, a());
+        assert_eq!(t.lost_ms, 1000);
+        assert_eq!(t.duration_ms, 3000);
+    }
+
+    #[tokio::test]
+    async fn unreadable_chunk_becomes_silence_and_lost_ms() {
+        let sink = MemorySink::default();
+        let rid = RecordingId::random();
+        let key = chunk_key(rid, a(), 0, 0);
+        sink.put(&key, Bytes::from_static(b"garbage"))
+            .await
+            .unwrap();
+        let chunk = Chunk {
+            key,
+            samples: 48_000,
+        };
+        let m = manifest(
+            rid,
+            1000,
+            vec![track(a(), vec![segment(0, 0, vec![chunk])])],
+        );
+        let m = finalize(&sink, m, false).await.unwrap();
+        assert_eq!(found(&m, a()).lost_ms, 1000);
+        assert_eq!(last_granule(file(&sink, rid, a())), 48_000);
+    }
+
+    struct Recorder {
+        ingest: Ingest<Clear>,
+        base: Instant,
+        out: Vec<IngestOutput>,
+    }
+
+    impl Recorder {
+        fn at(&self, ms: u64) -> Instant {
+            self.base + Duration::from_millis(ms)
+        }
+
+        fn packet(&mut self, from: ParticipantId, ssrc: u32, i: u32) {
+            let packet = TappedPacket {
+                from,
+                ssrc,
+                rtp_ts: i * 960,
+                received_at: self.at(u64::from(i) * 20),
+                payload: Bytes::from(voice(i as usize)),
+            };
+            self.ingest.on_packet(packet, &mut self.out);
+        }
+
+        fn roster(&mut self, at_ms: u64) {
+            let member = |id| ParticipantStatus {
+                id,
+                display_name: None,
+                audio_muted: false,
+                video_muted: false,
+                screen_sharing: false,
+                e2ee: false,
+                role: Role::Member,
+            };
+            let roster = RosterSnapshot {
+                at: self.at(at_ms),
+                participants: vec![member(a()), member(b())],
+            };
+            self.ingest.on_roster(roster, &mut self.out);
+        }
+    }
+
+    #[tokio::test]
+    async fn finalize_recording_recovers_an_interrupted_manifest() {
+        let rid = RecordingId::random();
+        let base = Instant::now();
+        let meta = RecordingMeta {
+            id: rid,
+            room_id: "room".into(),
+            started: base,
+            started_utc: SystemTime::UNIX_EPOCH,
+            recorder: RecorderInfo {
+                app_id: pid(0xaa),
+                fingerprint: "12345".into(),
+            },
+            e2ee_required: false,
+            dropped: Arc::new(AtomicU64::new(0)),
+        };
+        let mut rec = Recorder {
+            ingest: Ingest::new(Clear, meta),
+            base,
+            out: Vec::new(),
+        };
+        rec.roster(0);
+        for i in 0..3001 {
+            rec.packet(a(), 1, i);
+        }
+        for i in 0..1500 {
+            rec.packet(b(), 2, i);
+        }
+        rec.roster(60_100);
+        let sink = MemorySink::default();
+        let key = manifest_key(rid);
+        let mut stored = 0;
+        for output in rec.out {
+            if let IngestOutput::Chunk {
+                key: chunk,
+                bytes,
+                manifest,
+            } = output
+            {
+                sink.put(&chunk, bytes).await.unwrap();
+                sink.put(&key, manifest).await.unwrap();
+                stored += 1;
+            }
+        }
+        assert_eq!(stored, 2);
+        let m = finalize_from_key(&sink, &key).await.unwrap();
+        assert_eq!(m.status, ManifestStatus::Complete);
+        assert!(m.interrupted);
+        let (ta, tb) = (found(&m, a()), found(&m, b()));
+        assert_eq!(ta.duration_ms, 60_100);
+        assert_eq!(ta.duration_ms, tb.duration_ms);
+        for who in [a(), b()] {
+            assert_eq!(last_granule(file(&sink, rid, who)), 60_100 * 48);
+        }
+        assert!(parts(&sink, rid).is_empty());
+        let stored: Manifest = serde_json::from_slice(&sink.object(key.as_str()).unwrap()).unwrap();
+        assert_eq!(stored, m);
+    }
+
+    #[tokio::test]
+    async fn finalize_is_idempotent_on_complete() {
+        let sink = MemorySink::default();
+        let rid = RecordingId::random();
+        let key = manifest_key(rid);
+        let m = two_speakers(&sink, rid).await;
+        sink.put(&key, Bytes::from(serde_json::to_vec(&m).unwrap()))
+            .await
+            .unwrap();
+        let first = finalize_from_key(&sink, &key).await.unwrap();
+        let writes = |ops: Vec<String>| {
+            ops.into_iter()
+                .filter(|op| op.starts_with("put ") || op.starts_with("create "))
+                .count()
+        };
+        let before = writes(sink.ops());
+        let second = finalize_from_key(&sink, &key).await.unwrap();
+        assert_eq!(second, first);
+        assert_eq!(writes(sink.ops()), before);
+    }
+
+    #[tokio::test]
+    async fn finalize_from_key_rejects_other_keys() {
+        let sink = MemorySink::default();
+        let key = ObjectKey::new("r/parts/x.opus").unwrap();
+        assert!(matches!(
+            finalize_from_key(&sink, &key).await,
+            Err(FinalizeError::NotAManifest(k)) if k == "r/parts/x.opus"
+        ));
+    }
+
+    #[tokio::test]
+    async fn failed_manifest_is_finalised_without_interrupted() {
+        let sink = MemorySink::default();
+        let rid = RecordingId::random();
+        let key = manifest_key(rid);
+        let mut m = two_speakers(&sink, rid).await;
+        m.status = ManifestStatus::Failed;
+        sink.put(&key, Bytes::from(serde_json::to_vec(&m).unwrap()))
+            .await
+            .unwrap();
+        let m = finalize_from_key(&sink, &key).await.unwrap();
+        assert_eq!(m.status, ManifestStatus::Complete);
+        assert!(!m.interrupted);
+    }
+
+    #[tokio::test]
+    async fn sink_failure_keeps_parts() {
+        let sink = MemorySink::failing_after(2);
+        let rid = RecordingId::random();
+        let m = two_speakers(&sink, rid).await;
+        let result = finalize(&sink, m, false).await;
+        assert!(matches!(result, Err(FinalizeError::Sink(_))));
+        assert_eq!(parts(&sink, rid).len(), 2);
+        assert!(sink.object(track_key(rid, a()).as_str()).is_none());
+        assert!(sink.object(manifest_key(rid).as_str()).is_none());
+    }
+
+    #[tokio::test]
+    async fn final_file_is_streamed_page_by_page() {
+        let sink = MemorySink::default();
+        let rid = RecordingId::random();
+        let packet = vec![0x78; 200];
+        let packets = vec![packet; 3000];
+        let mut chunks = Vec::new();
+        for i in 0..10 {
+            chunks.push(store_chunk(&sink, rid, a(), 0, i, &packets).await);
+        }
+        let m = manifest(rid, 660_000, vec![track(a(), vec![segment(0, 0, chunks)])]);
+        let m = finalize(&sink, m, false).await.unwrap();
+        assert_eq!(found(&m, a()).duration_ms, 660_000);
+        assert_eq!(last_granule(file(&sink, rid, a())), 660_000 * 48);
+        assert!(
+            sink.max_write_len() <= 64 * 1024,
+            "{}",
+            sink.max_write_len()
+        );
+    }
+}

@@ -1,5 +1,7 @@
 //! Per-speaker room recording.
 
+#[allow(dead_code)]
+mod finalize;
 mod fs;
 #[allow(dead_code)]
 mod ingest;
