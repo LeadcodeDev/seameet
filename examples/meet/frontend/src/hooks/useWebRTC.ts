@@ -12,6 +12,10 @@ const MAX_PEER_SLOTS = 7
 // lock. Used for both the initial offer and subsequent renegotiations.
 const RENEGOTIATION_TIMEOUT_MS = 10_000
 
+// How long an ICE restart may take before the PeerConnection is rebuilt
+// through a signaling reconnect (server cleanup, re-join, fresh offer).
+const ICE_RESTART_TIMEOUT_MS = 8_000
+
 function getBitrate(height: number, fps: number): number {
   const base: Record<number, number> = { 360: 500_000, 480: 800_000, 720: 1_500_000, 1080: 3_000_000 }
   const bitrate = base[height] ?? 800_000
@@ -81,6 +85,7 @@ export function useWebRTC({
   const renegotiateRef = useRef<() => Promise<void>>(async () => {})
   const disconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const iceRestartingRef = useRef(false)
+  const iceRestartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const attemptIceRestartRef = useRef<() => void>(() => {})
   const screenTransceiverRef = useRef<RTCRtpTransceiver | null>(null)
   const localAudioTransceiverRef = useRef<RTCRtpTransceiver | null>(null)
@@ -308,14 +313,35 @@ export function useWebRTC({
 
   renegotiateRef.current = renegotiate
 
+  const clearIceRestart = useCallback(() => {
+    iceRestartingRef.current = false
+    if (iceRestartTimerRef.current) {
+      clearTimeout(iceRestartTimerRef.current)
+      iceRestartTimerRef.current = null
+    }
+  }, [])
+
+  const rebuildConnection = useCallback(() => {
+    clearIceRestart()
+    console.warn('[WebRTC] ICE restart did not recover — rebuilding through a signaling reconnect')
+    signalingRef.current.reconnect()
+  }, [clearIceRestart])
+
   const attemptIceRestart = useCallback(() => {
     const pc = pcRef.current
-    if (!pc || iceRestartingRef.current) return
+    if (!pc) return
+    if (iceRestartingRef.current) {
+      if (pc.connectionState === 'failed') rebuildConnection()
+      return
+    }
     iceRestartingRef.current = true
     console.warn('[WebRTC] attempting ICE restart')
     try { pc.restartIce() } catch (e) { console.warn('[WebRTC] restartIce failed:', e) }
+    iceRestartTimerRef.current = setTimeout(() => {
+      if (pcRef.current === pc && pc.connectionState !== 'connected') rebuildConnection()
+    }, ICE_RESTART_TIMEOUT_MS)
     void renegotiate()
-  }, [renegotiate])
+  }, [renegotiate, rebuildConnection])
 
   attemptIceRestartRef.current = attemptIceRestart
 
@@ -329,6 +355,7 @@ export function useWebRTC({
     }
     remotePeersRef.current.clear()
     routedMidsRef.current.clear()
+    clearIceRestart()
     updateRemotePeersState()
 
     const pc = new RTCPeerConnection({
@@ -395,7 +422,7 @@ export function useWebRTC({
       }
 
       if (state === 'connected') {
-        iceRestartingRef.current = false
+        clearIceRestart()
       } else if (state === 'failed') {
         attemptIceRestartRef.current()
       } else if (state === 'disconnected') {
@@ -499,7 +526,7 @@ export function useWebRTC({
       offer.sdp!,
     )
     console.log('[WebRTC] initial offer sent')
-  }, [addRemotePeer, finishRenegotiation, updateRemotePeersState])
+  }, [addRemotePeer, finishRenegotiation, updateRemotePeersState, clearIceRestart])
 
   // Async message handler — mirrors browser-demo's async handleSignalingMessage
   const processMessage = useCallback(async (data: SignalingMessage) => {
