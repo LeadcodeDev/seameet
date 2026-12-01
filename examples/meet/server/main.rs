@@ -79,10 +79,50 @@ impl AuthProvider for SharedSecretAuth {
         _display_name: Option<&str>,
     ) -> AuthOutcome {
         match bearer {
-            Some(token) if token == self.expected => AuthOutcome::Anonymous { role: Role::Member },
+            Some(token) if secrets_match(self.expected.as_bytes(), token.as_bytes()) => {
+                AuthOutcome::Anonymous { role: Role::Member }
+            }
             Some(_) => AuthOutcome::Rejected("invalid token".to_owned()),
             None => AuthOutcome::Rejected("missing token".to_owned()),
         }
+    }
+}
+
+fn secrets_match(expected: &[u8], given: &[u8]) -> bool {
+    let mut diff = u8::from(expected.len() != given.len());
+    for (i, &byte) in expected.iter().enumerate() {
+        diff |= byte ^ given.get(i).copied().unwrap_or(!byte);
+    }
+    std::hint::black_box(diff) == 0
+}
+
+#[derive(Default)]
+struct RateTable {
+    entries: HashMap<ParticipantId, (Instant, u32)>,
+    last_sweep: Option<Instant>,
+}
+
+impl RateTable {
+    fn check(&mut self, pid: ParticipantId, now: Instant) -> bool {
+        let sweep_due = self
+            .last_sweep
+            .is_none_or(|at| now.duration_since(at) >= RATE_LIMIT_WINDOW);
+        if sweep_due {
+            self.entries
+                .retain(|_, (start, _)| now.duration_since(*start) < RATE_LIMIT_WINDOW);
+            self.last_sweep = Some(now);
+        }
+        let entry = self.entries.entry(pid).or_insert((now, 0));
+        if now.duration_since(entry.0) >= RATE_LIMIT_WINDOW {
+            *entry = (now, 0);
+        }
+        entry.1 += 1;
+        entry.1 <= RATE_LIMIT_MSGS
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
     }
 }
 
@@ -210,20 +250,10 @@ async fn main() {
         async move { result }
     });
 
-    let rate_state: Arc<RwLock<HashMap<ParticipantId, (Instant, u32)>>> =
-        Arc::new(RwLock::new(HashMap::new()));
+    let rate_table = Arc::new(RwLock::new(RateTable::default()));
     builder = builder.on_rate_check(move |pid| {
-        let rate_state = Arc::clone(&rate_state);
-        async move {
-            let mut state = rate_state.write().await;
-            let now = Instant::now();
-            let entry = state.entry(pid).or_insert((now, 0));
-            if now.duration_since(entry.0) >= RATE_LIMIT_WINDOW {
-                *entry = (now, 0);
-            }
-            entry.1 += 1;
-            entry.1 <= RATE_LIMIT_MSGS
-        }
+        let rate_table = Arc::clone(&rate_table);
+        async move { rate_table.write().await.check(pid, Instant::now()) }
     });
 
     #[cfg(feature = "s3")]
@@ -307,7 +337,13 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
-    use super::{drain_events, DEFAULT_LOG_FILTER};
+    use super::{
+        drain_events, secrets_match, RateTable, SharedSecretAuth, DEFAULT_LOG_FILTER,
+        RATE_LIMIT_MSGS, RATE_LIMIT_WINDOW,
+    };
+    use crate::http::{AuthOutcome, AuthProvider};
+    use seameet::ParticipantId;
+    use std::time::Instant;
     use tokio::sync::broadcast;
     use tracing::Level;
     use tracing_subscriber::layer::SubscriberExt;
@@ -334,6 +370,54 @@ mod tests {
         let mut seen = Vec::new();
         drain_events(rx, |event| seen.push(event)).await;
         assert_eq!(seen, vec![3]);
+    }
+
+    #[test]
+    fn secrets_match_only_on_equal_bytes() {
+        assert!(secrets_match(b"s3cret", b"s3cret"));
+        assert!(!secrets_match(b"s3cret", b"s3creT"));
+        assert!(!secrets_match(b"s3cret", b"s3cre"));
+        assert!(!secrets_match(b"s3cret", b"s3crets"));
+        assert!(!secrets_match(b"", b"s3cret"));
+    }
+
+    #[test]
+    fn shared_secret_auth_accepts_only_the_secret() {
+        let auth = SharedSecretAuth {
+            expected: "s3cret".to_owned(),
+        };
+        assert!(matches!(
+            auth.authorize(Some("s3cret"), "r", None),
+            AuthOutcome::Anonymous { .. }
+        ));
+        assert!(matches!(
+            auth.authorize(Some("s3cre"), "r", None),
+            AuthOutcome::Rejected(_)
+        ));
+    }
+
+    #[test]
+    fn rate_table_limits_within_window() {
+        let mut table = RateTable::default();
+        let pid = ParticipantId::random();
+        let t0 = Instant::now();
+        for _ in 0..RATE_LIMIT_MSGS {
+            assert!(table.check(pid, t0));
+        }
+        assert!(!table.check(pid, t0));
+        assert!(table.check(pid, t0 + RATE_LIMIT_WINDOW));
+    }
+
+    #[test]
+    fn rate_table_drops_stale_entries() {
+        let mut table = RateTable::default();
+        let t0 = Instant::now();
+        for _ in 0..10 {
+            table.check(ParticipantId::random(), t0);
+        }
+        let fresh = ParticipantId::random();
+        table.check(fresh, t0 + RATE_LIMIT_WINDOW * 2);
+        assert_eq!(table.len(), 1);
     }
 }
 
