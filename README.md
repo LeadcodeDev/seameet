@@ -403,7 +403,8 @@ The server listens on `ws://localhost:3001` (signaling) and UDP port `10000` (me
 ```bash
 # Build and run the SFU server
 docker build -f examples/meet/server/Dockerfile -t seameet-server .
-docker run -p 3001:3001 -p 3002:3002 -p 10000:10000/udp seameet-server
+docker run -p 3001:3001 -p 3002:3002 -p 10000:10000/udp \
+  -e SEAMEET_ALLOWED_ORIGINS=http://localhost:8080 seameet-server
 
 # Build and run the frontend
 docker build -t seameet-frontend examples/meet/frontend
