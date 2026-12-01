@@ -1,10 +1,17 @@
+//! Remux of recorded chunks into one Ogg/Opus file per participant.
+//!
+//! Placement, silence and padding assume 20 ms (960-sample) Opus frames, so
+//! every track ends exactly on the shared total.
+
 use std::io;
+use std::ops::Range;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use tracing::warn;
 
 use super::key::{manifest_key, parts_prefix, track_key, ObjectKey};
-use super::manifest::{Manifest, ManifestStatus, Segment, Track};
+use super::manifest::{rfc3339_millis, Manifest, ManifestStatus, Segment, Track};
 use super::opus::{
     packet_samples, read_audio_packets, stream_serial, OggOpusWriter, FRAME_SAMPLES, SAMPLES_PER_MS,
 };
@@ -149,6 +156,7 @@ async fn write_track<S: RecordingSink>(
     }
     let cursor = ogg.granule();
     silence(writer, &mut ogg, gap_frames(cursor, total)).await?;
+    debug_assert_eq!(ogg.granule(), total);
     let tail = ogg.finish().map_err(io_error)?;
     writer.write(Bytes::from(tail)).await?;
     Ok(lost_ms)
@@ -203,10 +211,67 @@ pub(crate) async fn finalize<S: RecordingSink>(
     }
     manifest.status = ManifestStatus::Complete;
     manifest.interrupted = interrupted;
+    manifest.duration_ms = total / SAMPLES_PER_MS;
+    if interrupted && manifest.ended_at.is_none() {
+        manifest.ended_at = parse_rfc3339_millis(&manifest.started_at)
+            .map(|start| rfc3339_millis(start + Duration::from_millis(manifest.duration_ms)));
+    }
     let json = serde_json::to_vec(&manifest)?;
     put_with_retry(sink, &manifest_key(id), Bytes::from(json)).await?;
-    sink.delete_prefix(&parts_prefix(id)).await?;
+    delete_parts(sink, &manifest).await;
     Ok(manifest)
+}
+
+async fn delete_parts<S: RecordingSink>(sink: &S, manifest: &Manifest) {
+    let prefix = parts_prefix(manifest.recording_id);
+    if let Err(error) = sink.delete_prefix(&prefix).await {
+        warn!(%prefix, %error, "recording parts could not be deleted");
+    }
+}
+
+fn parse_rfc3339_millis(s: &str) -> Option<SystemTime> {
+    let bytes = s.as_bytes();
+    let layout = bytes.len() == 24
+        && [
+            (4, b'-'),
+            (7, b'-'),
+            (10, b'T'),
+            (13, b':'),
+            (16, b':'),
+            (19, b'.'),
+            (23, b'Z'),
+        ]
+        .iter()
+        .all(|&(at, sep)| bytes[at] == sep);
+    if !layout {
+        return None;
+    }
+    let num = |range: Range<usize>| -> Option<i64> {
+        let digits = s.get(range)?;
+        if !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        digits.parse().ok()
+    };
+    let (year, month, day) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let (hour, minute, second, milli) = (num(11..13)?, num(14..16)?, num(17..19)?, num(20..23)?);
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return None;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let ms = ((days * 24 + hour) * 60 + minute) * 60_000 + second * 1_000 + milli;
+    Some(UNIX_EPOCH + Duration::from_millis(u64::try_from(ms).ok()?))
 }
 
 pub(crate) async fn finalize_from_key<S: RecordingSink>(
@@ -218,7 +283,10 @@ pub(crate) async fn finalize_from_key<S: RecordingSink>(
     }
     let manifest: Manifest = serde_json::from_slice(&sink.get(key).await?)?;
     match manifest.status {
-        ManifestStatus::Complete => Ok(manifest),
+        ManifestStatus::Complete => {
+            delete_parts(sink, &manifest).await;
+            Ok(manifest)
+        }
         ManifestStatus::Recording => finalize(sink, manifest, true).await,
         ManifestStatus::Failed => finalize(sink, manifest, false).await,
     }
@@ -226,8 +294,9 @@ pub(crate) async fn finalize_from_key<S: RecordingSink>(
 
 #[cfg(test)]
 mod tests {
+    use std::io;
     use std::io::Cursor;
-    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, SystemTime};
 
@@ -241,12 +310,13 @@ mod tests {
     use crate::domain::{ParticipantId, RecordingId, Role};
     use crate::recording::ingest::{Decrypt, Ingest, IngestOutput, RecordingMeta};
     use crate::recording::key::{chunk_key, manifest_key, track_key};
+    use crate::recording::manifest::rfc3339_millis;
     use crate::recording::manifest::{
         Chunk, ManifestStatus, Presence, RecorderInfo, Segment, Track, TrackStatus,
     };
     use crate::recording::opus::{read_audio_packets, stream_serial, OggOpusWriter, SILENCE_FRAME};
-    use crate::recording::sink::RecordingSink;
-    use crate::recording::testing::MemorySink;
+    use crate::recording::sink::{RecordingSink, SinkWriter};
+    use crate::recording::testing::{MemorySink, MemoryWriter};
     use crate::sfu::tap::{RosterSnapshot, TappedPacket};
     use crate::signaling::message::ParticipantStatus;
 
@@ -640,6 +710,8 @@ mod tests {
         assert!(parts(&sink, rid).is_empty());
         let stored: Manifest = serde_json::from_slice(&sink.object(key.as_str()).unwrap()).unwrap();
         assert_eq!(stored, m);
+        assert_eq!(m.duration_ms, 60_100);
+        assert_eq!(m.ended_at.as_deref(), Some("1970-01-01T00:01:00.100Z"));
     }
 
     #[tokio::test]
@@ -719,5 +791,198 @@ mod tests {
             "{}",
             sink.max_write_len()
         );
+    }
+
+    #[derive(Clone)]
+    struct Faulty {
+        inner: MemorySink,
+        writes_left: Arc<AtomicUsize>,
+        fail_delete: bool,
+        aborted: Arc<AtomicBool>,
+    }
+
+    impl Faulty {
+        fn new(writes_left: usize, fail_delete: bool) -> Self {
+            Self {
+                inner: MemorySink::default(),
+                writes_left: Arc::new(AtomicUsize::new(writes_left)),
+                fail_delete,
+                aborted: Arc::new(AtomicBool::new(false)),
+            }
+        }
+    }
+
+    fn injected() -> SinkError {
+        SinkError::Backend(Box::new(io::Error::other("injected failure")))
+    }
+
+    struct FaultyWriter {
+        inner: MemoryWriter,
+        writes_left: Arc<AtomicUsize>,
+        aborted: Arc<AtomicBool>,
+    }
+
+    impl RecordingSink for Faulty {
+        type Writer = FaultyWriter;
+
+        async fn put(&self, key: &ObjectKey, body: Bytes) -> Result<(), SinkError> {
+            self.inner.put(key, body).await
+        }
+
+        async fn get(&self, key: &ObjectKey) -> Result<Bytes, SinkError> {
+            self.inner.get(key).await
+        }
+
+        async fn create(&self, key: &ObjectKey) -> Result<FaultyWriter, SinkError> {
+            Ok(FaultyWriter {
+                inner: self.inner.create(key).await?,
+                writes_left: Arc::clone(&self.writes_left),
+                aborted: Arc::clone(&self.aborted),
+            })
+        }
+
+        async fn delete_prefix(&self, prefix: &ObjectKey) -> Result<(), SinkError> {
+            if self.fail_delete {
+                return Err(injected());
+            }
+            self.inner.delete_prefix(prefix).await
+        }
+    }
+
+    impl SinkWriter for FaultyWriter {
+        async fn write(&mut self, chunk: Bytes) -> Result<(), SinkError> {
+            if self.writes_left.load(Ordering::Relaxed) == 0 {
+                return Err(injected());
+            }
+            self.writes_left.fetch_sub(1, Ordering::Relaxed);
+            self.inner.write(chunk).await
+        }
+
+        async fn finish(self) -> Result<(), SinkError> {
+            self.inner.finish().await
+        }
+
+        async fn abort(self) -> Result<(), SinkError> {
+            self.aborted.store(true, Ordering::Relaxed);
+            self.inner.abort().await
+        }
+    }
+
+    async fn stored_manifest(sink: &MemorySink, m: &Manifest) -> ObjectKey {
+        let key = manifest_key(m.recording_id);
+        sink.put(&key, Bytes::from(serde_json::to_vec(m).unwrap()))
+            .await
+            .unwrap();
+        key
+    }
+
+    fn writes(sink: &MemorySink) -> usize {
+        sink.ops()
+            .iter()
+            .filter(|op| op.starts_with("put ") || op.starts_with("create "))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn complete_manifest_with_leftover_parts_is_cleaned() {
+        let sink = MemorySink::default();
+        let rid = RecordingId::random();
+        let mut m = two_speakers(&sink, rid).await;
+        m.status = ManifestStatus::Complete;
+        let key = stored_manifest(&sink, &m).await;
+        let before = writes(&sink);
+        let got = finalize_from_key(&sink, &key).await.unwrap();
+        assert_eq!(got, m);
+        assert!(parts(&sink, rid).is_empty());
+        assert_eq!(writes(&sink), before);
+    }
+
+    #[tokio::test]
+    async fn parts_cleanup_failure_still_returns_the_complete_manifest() {
+        let sink = Faulty::new(usize::MAX, true);
+        let rid = RecordingId::random();
+        let m = two_speakers(&sink.inner, rid).await;
+        let m = finalize(&sink, m, false).await.unwrap();
+        assert_eq!(m.status, ManifestStatus::Complete);
+        assert_eq!(parts(&sink.inner, rid).len(), 2);
+        let stored: Manifest =
+            serde_json::from_slice(&sink.inner.object(manifest_key(rid).as_str()).unwrap())
+                .unwrap();
+        assert_eq!(stored, m);
+    }
+
+    #[tokio::test]
+    async fn failed_write_aborts_the_file_and_keeps_the_recording() {
+        let sink = Faulty::new(3, false);
+        let rid = RecordingId::random();
+        let m = two_speakers(&sink.inner, rid).await;
+        let key = stored_manifest(&sink.inner, &m).await;
+        let result = finalize_from_key(&sink, &key).await;
+        assert!(matches!(result, Err(FinalizeError::Sink(_))));
+        assert!(sink.aborted.load(Ordering::Relaxed));
+        for who in [a(), b()] {
+            assert!(sink.inner.object(track_key(rid, who).as_str()).is_none());
+        }
+        assert_eq!(parts(&sink.inner, rid).len(), 2);
+        let stored: Manifest =
+            serde_json::from_slice(&sink.inner.object(key.as_str()).unwrap()).unwrap();
+        assert_eq!(stored.status, ManifestStatus::Recording);
+        assert_eq!(stored, m);
+    }
+
+    #[tokio::test]
+    async fn finalisation_sets_the_recording_duration() {
+        let sink = MemorySink::default();
+        let rid = RecordingId::random();
+        let mut m = two_speakers(&sink, rid).await;
+        m.duration_ms = 2990;
+        m.ended_at = Some("2025-12-01T12:00:02.990Z".into());
+        let m = finalize(&sink, m, false).await.unwrap();
+        assert_eq!(m.duration_ms, 2980);
+        assert_eq!(found(&m, a()).duration_ms, 2980);
+        assert_eq!(m.ended_at.as_deref(), Some("2025-12-01T12:00:02.990Z"));
+        let rid = RecordingId::random();
+        let mut m = two_speakers(&sink, rid).await;
+        m.duration_ms = 1500;
+        let m = finalize(&sink, m, false).await.unwrap();
+        assert_eq!(m.duration_ms, 2000);
+        assert_eq!(m.ended_at, None);
+    }
+
+    #[tokio::test]
+    async fn interrupted_recovery_derives_ended_at_from_the_duration() {
+        let sink = MemorySink::default();
+        let rid = RecordingId::random();
+        let m = two_speakers(&sink, rid).await;
+        let key = stored_manifest(&sink, &m).await;
+        let m = finalize_from_key(&sink, &key).await.unwrap();
+        assert!(m.interrupted);
+        assert_eq!(m.duration_ms, 3000);
+        assert_eq!(m.ended_at.as_deref(), Some("2025-12-01T12:00:03.000Z"));
+    }
+
+    #[test]
+    fn started_at_parses_back_to_the_same_instant() {
+        for s in [
+            "1970-01-01T00:00:00.000Z",
+            "2025-12-01T12:00:00.000Z",
+            "2024-02-29T23:59:59.999Z",
+            "2000-03-01T00:00:00.001Z",
+        ] {
+            assert_eq!(
+                parse_rfc3339_millis(s).map(rfc3339_millis).as_deref(),
+                Some(s)
+            );
+        }
+        for bad in [
+            "",
+            "2025-12-01T12:00:00Z",
+            "2025-13-01T12:00:00.000Z",
+            "2025-12-01T24:00:00.000Z",
+            "2025-12-01T12:00:00.+00Z",
+            "1969-12-31T23:59:59.999Z",
+        ] {
+            assert_eq!(parse_rfc3339_millis(bad), None, "{bad}");
+        }
     }
 }
