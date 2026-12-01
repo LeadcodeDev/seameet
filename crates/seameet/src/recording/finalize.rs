@@ -75,14 +75,18 @@ struct Output<'w, W> {
     writer: &'w mut W,
     ogg: OggOpusWriter,
     pending: BytesMut,
+    total: u64,
+    cut: u64,
 }
 
 impl<'w, W: SinkWriter> Output<'w, W> {
-    fn new(writer: &'w mut W, ogg: OggOpusWriter) -> Self {
+    fn new(writer: &'w mut W, ogg: OggOpusWriter, total: u64) -> Self {
         Self {
             writer,
             ogg,
             pending: BytesMut::new(),
+            total,
+            cut: 0,
         }
     }
 
@@ -92,12 +96,17 @@ impl<'w, W: SinkWriter> Output<'w, W> {
     }
 
     async fn push(&mut self, packet: &[u8], samples: u32) -> Result<(), SinkError> {
+        if self.ogg.granule() + u64::from(samples) > self.total {
+            self.cut += u64::from(samples);
+            return Ok(());
+        }
         self.ogg.push(packet, samples).map_err(io_error)?;
         self.flush().await
     }
 
     async fn silence(&mut self, frames: u64) -> Result<(), SinkError> {
-        for _ in 0..frames {
+        let room = self.total.saturating_sub(self.ogg.granule()) / FRAME_SAMPLES;
+        for _ in 0..frames.min(room) {
             self.ogg.push_silence(1).map_err(io_error)?;
             self.flush().await?;
         }
@@ -109,6 +118,7 @@ impl<'w, W: SinkWriter> Output<'w, W> {
             writer,
             ogg,
             mut pending,
+            ..
         } = self;
         pending.extend_from_slice(&ogg.finish().map_err(io_error)?);
         write_batches(writer, &mut pending, 1).await
@@ -163,6 +173,7 @@ async fn write_track<S: RecordingSink>(
     let mut out = Output::new(
         writer,
         OggOpusWriter::new(stream_serial(track.participant_id)),
+        total,
     );
     let mut lost_ms = 0;
     for segment in &track.segments {
@@ -193,6 +204,7 @@ async fn write_track<S: RecordingSink>(
             "recording track does not end on the shared total"
         );
     }
+    lost_ms += out.cut / SAMPLES_PER_MS;
     out.finish().await?;
     Ok(lost_ms)
 }
@@ -228,11 +240,14 @@ pub(crate) async fn finalize<S: RecordingSink>(
             .segments
             .sort_by_key(|segment| (segment.start_ms, segment.index));
     }
+    let wall = frame_floor(manifest.duration_ms);
     let total = manifest
         .tracks
         .iter()
         .map(track_end)
-        .fold(frame_floor(manifest.duration_ms), u64::max);
+        .max()
+        .unwrap_or(0)
+        .clamp(wall, wall + FRAME_SAMPLES);
     let id = manifest.recording_id;
     for track in &mut manifest.tracks {
         let key = track_key(id, track.participant_id);
@@ -578,7 +593,7 @@ mod tests {
         let cb = segment(1, 500, vec![second]);
         let m = manifest(
             rid,
-            1000,
+            2000,
             vec![track(a(), vec![ca, cb]), track(b(), Vec::new())],
         );
         let m = finalize(&sink, m, false).await.unwrap();
@@ -683,6 +698,17 @@ mod tests {
                 rtp_ts: i * 960,
                 received_at: self.at(u64::from(i) * 20),
                 payload: Bytes::from(voice(i as usize)),
+            };
+            self.ingest.on_packet(packet, &mut self.out);
+        }
+
+        fn send(&mut self, from: ParticipantId, ssrc: u32, rtp_ts: u32, at_ms: u64, opus: Vec<u8>) {
+            let packet = TappedPacket {
+                from,
+                ssrc,
+                rtp_ts,
+                received_at: self.at(at_ms),
+                payload: Bytes::from(opus),
             };
             self.ingest.on_packet(packet, &mut self.out);
         }
@@ -1015,8 +1041,93 @@ mod tests {
         let mut m = two_speakers(&sink, rid).await;
         m.duration_ms = 1500;
         let m = finalize(&sink, m, false).await.unwrap();
-        assert_eq!(m.duration_ms, 2000);
+        assert_eq!(m.duration_ms, 1520);
         assert_eq!(m.ended_at, None);
+        for who in [a(), b()] {
+            assert_eq!(last_granule(file(&sink, rid, who)), 72_960);
+            assert_eq!(found(&m, who).lost_ms, 480);
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_recovery_cuts_tracks_at_the_manifest_duration() {
+        let sink = MemorySink::default();
+        let rid = RecordingId::random();
+        let mut m = two_speakers(&sink, rid).await;
+        m.duration_ms = 1500;
+        let key = stored_manifest(&sink, &m).await;
+        let m = finalize_from_key(&sink, &key).await.unwrap();
+        assert!(m.interrupted);
+        assert_eq!(m.duration_ms, 1520);
+        let audio = read_audio_packets(file(&sink, rid, a())).unwrap();
+        assert_eq!(audio, voices(76));
+        for who in [a(), b()] {
+            assert_eq!(last_granule(file(&sink, rid, who)), 72_960);
+            assert_eq!(found(&m, who).duration_ms, 1520);
+        }
+    }
+
+    #[tokio::test]
+    async fn hostile_segments_never_lengthen_the_recording() {
+        let rid = RecordingId::random();
+        let base = Instant::now();
+        let meta = RecordingMeta {
+            id: rid,
+            room_id: "room".into(),
+            started: base,
+            started_utc: SystemTime::UNIX_EPOCH,
+            recorder: RecorderInfo {
+                app_id: pid(0xaa),
+                fingerprint: "12345".into(),
+            },
+            e2ee_required: false,
+            dropped: Arc::new(AtomicU64::new(0)),
+        };
+        let mut rec = Recorder {
+            ingest: Ingest::new(Clear, meta),
+            base,
+            out: Vec::new(),
+        };
+        rec.roster(0);
+        let mut rtp = 0u32;
+        for cycle in 0..30u32 {
+            let start = u64::from(cycle) * 6_000;
+            for _ in 0..150 {
+                rec.send(a(), cycle + 1, rtp, start, voice(0));
+                rtp = rtp.wrapping_add(960);
+            }
+            for i in 0..300u64 {
+                rec.send(a(), cycle + 1, rtp, start + i * 20, voice(1));
+                rtp = rtp.wrapping_add(960);
+            }
+        }
+        for i in 0..9_000u32 {
+            rec.send(b(), 99, i * 960, u64::from(i) * 20, voice(i as usize));
+        }
+        let at = rec.at(180_000);
+        let mut out = rec.out;
+        let m = rec.ingest.finish(at, &mut out);
+        assert_eq!(m.duration_ms, 180_000);
+        let sink = MemorySink::default();
+        for output in out {
+            if let IngestOutput::Chunk { key, bytes, .. } = output {
+                sink.put(&key, bytes).await.unwrap();
+            }
+        }
+        let m = finalize(&sink, m, false).await.unwrap();
+        for who in [a(), b()] {
+            let granule = last_granule(file(&sink, rid, who));
+            assert!(granule.abs_diff(180_000 * 48) <= 960, "{who}: {granule}");
+            assert!(found(&m, who).duration_ms.abs_diff(180_000) <= 20);
+        }
+        let honest: Vec<Vec<u8>> = read_audio_packets(file(&sink, rid, b()))
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.as_slice() != SILENCE_FRAME)
+            .collect();
+        assert_eq!(honest.len(), 9_000);
+        assert_eq!(honest, (0..9_000).map(voice).collect::<Vec<_>>());
+        assert_eq!(found(&m, b()).lost_ms, 0);
     }
 
     #[tokio::test]

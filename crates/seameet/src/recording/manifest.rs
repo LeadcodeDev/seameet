@@ -84,7 +84,8 @@ pub struct Track {
     pub packets: u64,
     /// Packets discarded: no key, failed decrypt, malformed, late or rate-limited.
     pub discarded_packets: u64,
-    /// Audio lost, in milliseconds.
+    /// Audio lost, in milliseconds: missing or unreadable chunks, and audio
+    /// past the end of the recording.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub lost_ms: u64,
     /// Uploaded parts while the recording is in progress.
