@@ -3,7 +3,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use crate::domain::{Admission, ParticipantId};
+use crate::domain::{Admission, ParticipantId, Role};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::RwLock;
 use tokio::time::Sleep;
@@ -48,20 +48,19 @@ pub struct Member {
     pub display_name: Option<String>,
     /// Current media state.
     pub media_state: MemberMediaState,
+    /// Role granted by the admission.
+    pub role: Role,
 }
 
 impl Member {
-    /// Creates a new member with a display name.
-    pub fn with_display_name(
-        id: ParticipantId,
-        sink: WsSink,
-        display_name: Option<String>,
-    ) -> Self {
+    /// Creates a new member with a display name and an admitted role.
+    pub fn new(id: ParticipantId, sink: WsSink, display_name: Option<String>, role: Role) -> Self {
         Self {
             id,
             sink,
             display_name,
             media_state: MemberMediaState::default(),
+            role,
         }
     }
 
@@ -213,6 +212,7 @@ impl Room {
                 video_muted: m.media_state.video_muted,
                 screen_sharing: m.media_state.screen_sharing,
                 e2ee: m.media_state.e2ee,
+                role: m.role,
             })
             .collect()
     }
@@ -279,7 +279,7 @@ impl SignalingState {
         self.e2ee_required
     }
 
-    /// Registers a participant in a room with an optional display name.
+    /// Registers a participant in a room with an optional display name and its admitted role.
     /// Returns `true` if this is the first participant (initiator).
     pub fn join(
         &mut self,
@@ -287,9 +287,10 @@ impl SignalingState {
         room_id: &str,
         sink: WsSink,
         display_name: Option<String>,
+        role: Role,
     ) -> bool {
         let room = self.rooms.entry(room_id.to_owned()).or_default();
-        let is_first = room.join(Member::with_display_name(id, sink.clone(), display_name));
+        let is_first = room.join(Member::new(id, sink.clone(), display_name, role));
 
         let conn = self
             .connections
@@ -653,10 +654,12 @@ async fn check_bound_to_connection(
 /// The `max_room_members` parameter is re-checked atomically under the write
 /// lock in the `Join` branch to close the TOCTOU race with the pre-check in
 /// `run_connection`.
+#[allow(clippy::too_many_arguments)]
 pub async fn dispatch(
     sdp: &SdpMessage,
     raw: &str,
     pid: ParticipantId,
+    sender_role: Role,
     self_tx: &WsSink,
     state: &Arc<RwLock<SignalingState>>,
     max_chat_history: usize,
@@ -709,7 +712,13 @@ pub async fn dispatch(
                 .map(|r| r.display_names(participant))
                 .unwrap_or_default();
 
-            let initiator = st.join(*participant, room_id, self_tx.clone(), display_name.clone());
+            let initiator = st.join(
+                *participant,
+                room_id,
+                self_tx.clone(),
+                display_name.clone(),
+                sender_role,
+            );
 
             // Send Ready with the list of existing peers and their display names.
             let ready = SdpMessage::Ready {
@@ -881,6 +890,7 @@ pub async fn run_connection<H: SignalingHooks>(
 
     let mut participant_id: Option<ParticipantId> = None;
     let mut joined_room = String::new();
+    let mut connection_role = Role::Member;
 
     // Each connection gets a unique generation from a process-wide counter.
     // When the same participant reconnects, the new connection overwrites
@@ -978,12 +988,6 @@ pub async fn run_connection<H: SignalingHooks>(
                     continue;
                 }
 
-                // ── Sanitize display name ──────────────────────────────
-                let max_name = hooks.max_display_name_len();
-                let sanitized_name = display_name
-                    .as_deref()
-                    .map(|name| sanitize_display_name(name, max_name));
-
                 // ── Authenticate ───────────────────────────────────────
                 let auth = match hooks
                     .on_authenticate(*participant, room_id, token.as_deref())
@@ -993,21 +997,32 @@ pub async fn run_connection<H: SignalingHooks>(
                         Some(identity) if identity != *participant => {
                             Err("participant id does not match token".to_owned())
                         }
-                        _ => Ok(()),
+                        _ => Ok(admission),
                     },
                     Err(reason) => Err(reason),
                 };
-                if let Err(reason) = auth {
-                    warn!(participant = %participant, room = room_id, "auth rejected: {reason}");
-                    let err = SdpMessage::Error {
-                        code: 401,
-                        message: reason,
-                    };
-                    if let Ok(json) = serde_json::to_string(&err) {
-                        let _ = tx.send(json);
+                let admission = match auth {
+                    Ok(admission) => admission,
+                    Err(reason) => {
+                        warn!(participant = %participant, room = room_id, "auth rejected: {reason}");
+                        let err = SdpMessage::Error {
+                            code: 401,
+                            message: reason,
+                        };
+                        if let Ok(json) = serde_json::to_string(&err) {
+                            let _ = tx.send(json);
+                        }
+                        return; // close connection
                     }
-                    return; // close connection
-                }
+                };
+
+                // ── Sanitize display name ──────────────────────────────
+                let max_name = hooks.max_display_name_len();
+                let sanitized_name = admission
+                    .display_name
+                    .as_deref()
+                    .or(display_name.as_deref())
+                    .map(|name| sanitize_display_name(name, max_name));
 
                 // ── Check room capacity ────────────────────────────────
                 {
@@ -1028,6 +1043,7 @@ pub async fn run_connection<H: SignalingHooks>(
                 }
 
                 participant_id = Some(*participant);
+                connection_role = admission.role;
                 // Register our generation before hooks/dispatch process the Join.
                 let mut st = state.write().await;
                 st.set_connection_gen(*participant, my_gen);
@@ -1052,6 +1068,7 @@ pub async fn run_connection<H: SignalingHooks>(
                         &sanitized_sdp,
                         &sanitized_raw,
                         pid,
+                        connection_role,
                         &tx,
                         &state,
                         hooks.max_chat_history(),
@@ -1135,6 +1152,7 @@ pub async fn run_connection<H: SignalingHooks>(
                 &sdp,
                 &msg,
                 pid,
+                connection_role,
                 &tx,
                 &state,
                 hooks.max_chat_history(),
@@ -1198,7 +1216,8 @@ pub async fn run_connection<H: SignalingHooks>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::ParticipantId;
+    use crate::domain::{ParticipantId, Role};
+    use crate::signaling::transport::ConnectionReader;
     use tokio::sync::mpsc;
 
     /// Fill a room to exactly `cap` members via `dispatch`, then verify that
@@ -1249,7 +1268,17 @@ mod tests {
                 token: None,
             };
             let raw = serde_json::to_string(&join_msg).unwrap();
-            dispatch(&join_msg, &raw, pid, &sink_tx, &state, 1000, cap).await;
+            dispatch(
+                &join_msg,
+                &raw,
+                pid,
+                Role::Member,
+                &sink_tx,
+                &state,
+                1000,
+                cap,
+            )
+            .await;
         }
 
         // Verify the room is at capacity.
@@ -1276,6 +1305,7 @@ mod tests {
             &overflow_join,
             &overflow_raw,
             overflow_pid,
+            Role::Member,
             &overflow_tx,
             &state,
             1000,
@@ -1306,5 +1336,200 @@ mod tests {
             }
         }
         assert!(got_403, "overflow joiner must receive a 403 error");
+    }
+
+    struct ChannelReader(mpsc::UnboundedReceiver<String>);
+
+    impl ConnectionReader for ChannelReader {
+        fn recv(&mut self) -> Pin<Box<dyn Future<Output = Option<String>> + Send + '_>> {
+            Box::pin(self.0.recv())
+        }
+    }
+
+    struct FixedAdmission(Admission);
+
+    impl SignalingHooks for FixedAdmission {
+        async fn on_message(
+            &self,
+            _sdp: &SdpMessage,
+            _raw: &str,
+            _pid: ParticipantId,
+            _self_tx: &WsSink,
+            _state: &Arc<RwLock<SignalingState>>,
+        ) -> bool {
+            false
+        }
+
+        async fn on_disconnect(
+            &self,
+            _pid: ParticipantId,
+            _affected_rooms: &[(String, bool)],
+            _state: &Arc<RwLock<SignalingState>>,
+        ) {
+        }
+
+        async fn on_authenticate(
+            &self,
+            _claimed: ParticipantId,
+            _room_id: &str,
+            _token: Option<&str>,
+        ) -> Result<Admission, String> {
+            Ok(self.0.clone())
+        }
+    }
+
+    struct Client {
+        input: mpsc::UnboundedSender<String>,
+        output: mpsc::Receiver<String>,
+    }
+
+    impl Client {
+        fn connect<H: SignalingHooks>(state: &Arc<RwLock<SignalingState>>, hooks: H) -> Self {
+            let (input, rx) = mpsc::unbounded_channel();
+            let (writer, output) = WsSink::channel(OUTBOUND_QUEUE_CAP);
+            let conn = IncomingConnection {
+                reader: Box::new(ChannelReader(rx)),
+                writer,
+                writer_handle: None,
+            };
+            tokio::spawn(run_connection(conn, Arc::clone(state), Arc::new(hooks)));
+            Self { input, output }
+        }
+
+        fn join(&self, pid: ParticipantId, display_name: Option<&str>) {
+            let join = SdpMessage::Join {
+                participant: pid,
+                room_id: "room".to_owned(),
+                display_name: display_name.map(str::to_owned),
+                token: None,
+            };
+            self.input
+                .send(serde_json::to_string(&join).unwrap())
+                .unwrap();
+        }
+
+        async fn next(&mut self) -> SdpMessage {
+            let raw = tokio::time::timeout(std::time::Duration::from_secs(2), self.output.recv())
+                .await
+                .expect("timeout")
+                .expect("closed");
+            serde_json::from_str(&raw).unwrap()
+        }
+
+        async fn ready(&mut self) -> HashMap<String, String> {
+            loop {
+                if let SdpMessage::Ready { display_names, .. } = self.next().await {
+                    return display_names;
+                }
+            }
+        }
+
+        async fn room_status(&mut self) -> Vec<ParticipantStatus> {
+            loop {
+                if let SdpMessage::RoomStatus { participants, .. } = self.next().await {
+                    return participants;
+                }
+            }
+        }
+    }
+
+    fn entry(participants: &[ParticipantStatus], pid: ParticipantId) -> &ParticipantStatus {
+        participants.iter().find(|p| p.id == pid).expect("entry")
+    }
+
+    #[tokio::test]
+    async fn host_admission_is_broadcast_in_room_status() {
+        let state = Arc::new(RwLock::new(SignalingState::new()));
+        let a = ParticipantId::random();
+        let mut client = Client::connect(
+            &state,
+            FixedAdmission(Admission::identified(a).with_role(Role::Host)),
+        );
+        client.join(a, None);
+        let status = client.room_status().await;
+        assert_eq!(entry(&status, a).role, Role::Host);
+    }
+
+    #[tokio::test]
+    async fn default_hook_admits_member() {
+        let state = Arc::new(RwLock::new(SignalingState::new()));
+        let a = ParticipantId::random();
+        let mut client = Client::connect(&state, NoopHooks);
+        client.join(a, None);
+        let status = client.room_status().await;
+        assert_eq!(entry(&status, a).role, Role::Member);
+    }
+
+    #[tokio::test]
+    async fn admission_name_overrides_client_name() {
+        let state = Arc::new(RwLock::new(SignalingState::new()));
+        let a = ParticipantId::random();
+        let mut first = Client::connect(
+            &state,
+            FixedAdmission(Admission::identified(a).with_display_name("Awen MILLE")),
+        );
+        first.join(a, Some("Fake"));
+        let status = first.room_status().await;
+        assert_eq!(
+            entry(&status, a).display_name.as_deref(),
+            Some("Awen MILLE")
+        );
+
+        let b = ParticipantId::random();
+        let mut second = Client::connect(&state, NoopHooks);
+        second.join(b, Some("Bob"));
+        let names = second.ready().await;
+        assert_eq!(
+            names.get(&a.to_string()).map(String::as_str),
+            Some("Awen MILLE")
+        );
+    }
+
+    #[tokio::test]
+    async fn admission_name_is_sanitized() {
+        let state = Arc::new(RwLock::new(SignalingState::new()));
+        let a = ParticipantId::random();
+        let hooks = FixedAdmission(Admission::identified(a).with_display_name("A\u{0007}wen"));
+        let expected = sanitize_display_name("A\u{0007}wen", hooks.max_display_name_len());
+        let mut client = Client::connect(&state, hooks);
+        client.join(a, None);
+        let status = client.room_status().await;
+        assert_eq!(
+            entry(&status, a).display_name.as_deref(),
+            Some(expected.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn client_role_field_is_ignored() {
+        let state = Arc::new(RwLock::new(SignalingState::new()));
+        let a = ParticipantId::random();
+        let mut client = Client::connect(&state, NoopHooks);
+        let raw =
+            format!(r#"{{"type":"join","participant":"{a}","room_id":"room","role":"host"}}"#);
+        client.input.send(raw).unwrap();
+        let status = client.room_status().await;
+        assert_eq!(entry(&status, a).role, Role::Member);
+    }
+
+    #[tokio::test]
+    async fn reconnect_takes_new_admission_role() {
+        let state = Arc::new(RwLock::new(SignalingState::new()));
+        let a = ParticipantId::random();
+        let mut first = Client::connect(&state, FixedAdmission(Admission::identified(a)));
+        first.join(a, None);
+        assert_eq!(entry(&first.room_status().await, a).role, Role::Member);
+
+        let mut second = Client::connect(
+            &state,
+            FixedAdmission(Admission::identified(a).with_role(Role::Host)),
+        );
+        second.join(a, None);
+        assert_eq!(entry(&second.room_status().await, a).role, Role::Host);
+        let st = state.read().await;
+        assert_eq!(
+            st.room("room").and_then(|r| r.get(&a)).map(|m| m.role),
+            Some(Role::Host)
+        );
     }
 }
