@@ -5,9 +5,9 @@ use seameet::{
     AudioPassthrough, Encoder, Passthrough, PcmFrame, Processor, ProcessorHint,
     ParticipantId, Room, RoomConfig, RoomEvent, SeaMeetError, VideoFrame,
 };
-use seameet_pipeline::outbound::rtp_channel;
-use seameet_pipeline::{OutboundPipeline, Peer};
-use seameet_rtp::RtpPacket;
+use seameet::pipeline::outbound::rtp_channel;
+use seameet::pipeline::{OutboundPipeline, Peer};
+use seameet::rtp::RtpPacket;
 use tokio_stream::StreamExt;
 
 #[tokio::test]

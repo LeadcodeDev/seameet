@@ -3,12 +3,12 @@ use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use seameet_core::{ParticipantId, SeaMeetError};
-use seameet_sfu::{SfuConfig, SfuServer};
-use seameet_signaling::engine::{run_connection, SignalingHooks, SignalingState};
-use seameet_signaling::transport::{IncomingConnection, TransportListener};
-use seameet_signaling::ws_listener::WsListener;
-use seameet_signaling::SdpMessage;
+use crate::domain::{ParticipantId, SeaMeetError};
+use crate::sfu::{SfuConfig, SfuServer};
+use crate::signaling::engine::{run_connection, SignalingHooks, SignalingState};
+use crate::signaling::transport::{IncomingConnection, TransportListener};
+use crate::signaling::ws_listener::WsListener;
+use crate::signaling::SdpMessage;
 use tokio::sync::{broadcast, RwLock};
 
 use crate::server_event::ServerEvent;
@@ -101,7 +101,7 @@ impl<H: SignalingHooks> SignalingHooks for ClosureHooks<H> {
         sdp: &SdpMessage,
         raw: &str,
         pid: ParticipantId,
-        self_tx: &seameet_signaling::engine::WsSink,
+        self_tx: &crate::signaling::engine::WsSink,
         state: &Arc<RwLock<SignalingState>>,
     ) -> bool {
         // Snapshot room existence before dispatch for Join messages.

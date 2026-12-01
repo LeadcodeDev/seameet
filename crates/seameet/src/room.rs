@@ -2,14 +2,14 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
-use seameet_core::events::RoomEvent;
-use seameet_core::frame::{PcmFrame, VideoFrame};
-use seameet_core::traits::Processor;
-use seameet_core::track::TrackId;
-use seameet_core::{ParticipantId, SeaMeetError};
-use seameet_pipeline::peer_connection::{PeerCmd, PeerConnection, PeerEvent};
-use seameet_pipeline::{MediaKind, Mid};
-use seameet_rtp::PT_AUDIO;
+use crate::domain::events::RoomEvent;
+use crate::domain::frame::{PcmFrame, VideoFrame};
+use crate::domain::traits::Processor;
+use crate::domain::track::TrackId;
+use crate::domain::{ParticipantId, SeaMeetError};
+use crate::pipeline::peer_connection::{PeerCmd, PeerConnection, PeerEvent};
+use crate::pipeline::{MediaKind, Mid};
+use crate::rtp::PT_AUDIO;
 use tokio::net::UdpSocket;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -323,7 +323,7 @@ impl Room {
         _processor: P,
     ) -> Result<RoomHandle, SeaMeetError>
     where
-        S: seameet_signaling::SignalingBackend + Send + 'static,
+        S: crate::signaling::SignalingBackend + Send + 'static,
         P: Processor + Send + 'static,
     {
         // Check capacity under a brief read lock.
@@ -613,7 +613,7 @@ async fn run_forwarding_task(
     let mut source_slots: HashMap<ParticipantId, SourceSlot> = HashMap::new();
 
     // Inbound audio pipeline (passthrough decode for now).
-    let mut audio_decoder = seameet_codec::AudioPassthrough;
+    let mut audio_decoder = crate::codec::AudioPassthrough;
 
     loop {
         tokio::select! {
@@ -624,8 +624,8 @@ async fn run_forwarding_task(
 
                         // Decode audio and publish to the audio broadcast channel.
                         if is_audio {
-                            use seameet_core::traits::Decoder;
-                            use seameet_core::frame::EncodedAudio;
+                            use crate::domain::traits::Decoder;
+                            use crate::domain::frame::EncodedAudio;
                             let encoded = EncodedAudio(packet.payload.clone());
                             if let Ok(frame) = audio_decoder.decode(encoded) {
                                 let _ = audio_tx.send(frame);
@@ -700,7 +700,7 @@ async fn run_forwarding_task(
                             own_audio_mid,
                             own_video_mid,
                             PT_AUDIO,
-                            seameet_rtp::PT_VIDEO,
+                            crate::rtp::PT_VIDEO,
                         ) {
                             let (mid, seq, pt) = if fwd.is_audio {
                                 let seq = slot.audio_seq;
@@ -768,19 +768,19 @@ fn merge_stop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use seameet_core::Passthrough;
+    use crate::domain::Passthrough;
     use std::time::Duration;
     use tokio_stream::StreamExt;
 
     /// A dummy signaling backend for tests.
     struct DummySignaling;
 
-    impl seameet_signaling::SignalingBackend for DummySignaling {
-        async fn send(&self, _msg: seameet_signaling::SdpMessage) -> Result<(), SeaMeetError> {
+    impl crate::signaling::SignalingBackend for DummySignaling {
+        async fn send(&self, _msg: crate::signaling::SdpMessage) -> Result<(), SeaMeetError> {
             Ok(())
         }
 
-        async fn recv(&mut self) -> Result<seameet_signaling::SdpMessage, SeaMeetError> {
+        async fn recv(&mut self) -> Result<crate::signaling::SdpMessage, SeaMeetError> {
             tokio::time::sleep(Duration::from_secs(3600)).await;
             Err(SeaMeetError::Signaling("dummy closed".into()))
         }
