@@ -5,21 +5,7 @@ import { Input } from '@/components/ui/input'
 import { Button } from '@/components/ui/button'
 import { Video, VideoOff, Mic, MicOff, ShieldCheck } from 'lucide-react'
 import { isE2EESupported } from '@/lib/e2ee-support'
-
-const ADJECTIVES = [
-  'blue', 'red', 'green', 'happy', 'calm', 'bold', 'warm', 'cool',
-  'fast', 'soft', 'bright', 'dark', 'fresh', 'wild', 'kind', 'free',
-]
-
-const NOUNS = [
-  'cat', 'dog', 'fox', 'owl', 'bear', 'wolf', 'hawk', 'deer',
-  'lion', 'fish', 'duck', 'frog', 'swan', 'crow', 'moth', 'seal',
-]
-
-function generateRoomCode(): string {
-  const pick = (arr: string[]) => arr[Math.floor(Math.random() * arr.length)]
-  return `${pick(ADJECTIVES)}-${pick(ADJECTIVES)}-${pick(NOUNS)}`
-}
+import { generateRoomCode } from '@/lib/roomCode'
 
 export default function LobbyPage() {
   const { code } = useParams<{ code?: string }>()

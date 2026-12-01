@@ -14,7 +14,10 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::auth_jwks::{JwksAuth, JwksConfig, DEFAULT_PID_NAMESPACE};
-use crate::http::{authorize_join, router, AppState, AuthOutcome, AuthProvider};
+use crate::http::{
+    authorize_join, parse_allowed_origins, router, AppState, AuthOutcome, AuthProvider,
+    DEFAULT_ALLOWED_ORIGINS,
+};
 
 const JWKS_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 
@@ -194,7 +197,13 @@ async fn main() {
     });
 
     // ── HTTP server ────────────────────────────────────────────────────
-    let app = router(AppState { auth: auth.clone() });
+    let origins =
+        var("SEAMEET_ALLOWED_ORIGINS").unwrap_or_else(|_| DEFAULT_ALLOWED_ORIGINS.to_owned());
+    info!(origins = %origins, "CORS allowed origins");
+    let app = router(AppState {
+        auth: auth.clone(),
+        allowed_origins: parse_allowed_origins(&origins),
+    });
     let listener = tokio::net::TcpListener::bind(http_addr)
         .await
         .expect("HTTP bind");
