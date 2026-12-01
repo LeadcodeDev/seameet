@@ -12,6 +12,7 @@ import {
   publicKeySigningPayload,
   verifySignedPublicKey,
   computeSafetyNumber,
+  computeIdentityFingerprint,
   toBase64,
   fromBase64,
   IDENTITY_KEY_PARAMS,
@@ -70,6 +71,10 @@ export interface UseE2EEReturn {
   onPeerLeft: (peerId: string) => void
   /** Notify E2EE of a new peer arrival */
   onPeerJoined: (peerId: string) => void
+  /** Start delivering our sender key to a connected app (never a WebRTC peer) */
+  onAppAttached: (appId: string) => void
+  /** Stop delivering our sender key to a departed app */
+  onAppDetached: (appId: string) => void
   /** Current local key ID */
   localKeyId: number
   /** Encrypt a chat message with our sender key. Returns null if E2EE not ready. */
@@ -78,6 +83,8 @@ export interface UseE2EEReturn {
   decryptChat: (from: string, ciphertext: string, keyId: number) => Promise<string | null>
   /** Per-peer safety numbers for identity verification (hex fingerprints). */
   safetyNumbers: Map<string, string>
+  /** Identity fingerprint per sender with a verified public key, apps included. */
+  identityFingerprints: Map<string, string>
   /**
    * Frames the worker had to drop because a key was not yet installed.
    * `local` is true when our own outbound encryption was blocked (handshake
@@ -123,6 +130,8 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
   // Identity key (base64) pinned per peer from its first valid public key.
   const peerIdentitiesRef = useRef<Map<string, string>>(new Map())
   const [safetyNumbers, setSafetyNumbers] = useState<Map<string, string>>(new Map())
+  const identityFingerprintsRef = useRef<Map<string, string>>(new Map())
+  const [identityFingerprints, setIdentityFingerprints] = useState<Map<string, string>>(new Map())
   // Sender-key messages received before our shared secret with the peer was
   // derived — either out-of-order arrival, or because handleMessage is async
   // and an e2ee_sender_key handler can interleave between awaits of an
@@ -583,6 +592,8 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
       }
       if (peerIdentitiesRef.current.get(senderId) !== msg.identity_key) {
         peerIdentitiesRef.current.set(senderId, msg.identity_key)
+        identityFingerprintsRef.current.set(senderId, await computeIdentityFingerprint(fromBase64(msg.identity_key)))
+        setIdentityFingerprints(new Map(identityFingerprintsRef.current))
         if (identityPublicRawRef.current) {
           const safetyNumber = await computeSafetyNumber(identityPublicRawRef.current, fromBase64(msg.identity_key))
           safetyNumbersRef.current.set(senderId, safetyNumber)
@@ -687,6 +698,8 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
     safetyNumbersRef.current.delete(peerId)
     peerIdentitiesRef.current.delete(peerId)
     pendingSenderKeysRef.current.delete(peerId)
+    identityFingerprintsRef.current.delete(peerId)
+    setIdentityFingerprints(new Map(identityFingerprintsRef.current))
     updatePeerStates()
     updateSafetyNumbers()
     setE2eeNotReady(prev => {
@@ -703,6 +716,26 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
     // minutes) provides forward secrecy without the per-departure freeze that
     // hit existing peers when a tile left mid-call. See M2 in the spec.
   }, [enabled, updatePeerStates, updateSafetyNumbers])
+
+  const onAppAttached = useCallback(async (appId: string) => {
+    if (!enabled) return
+    roomMembersRef.current.add(appId)
+    if (awaitingMembershipRef.current.delete(appId)) {
+      await sendSenderKeyTo(appId)
+    }
+  }, [enabled, sendSenderKeyTo])
+
+  const onAppDetached = useCallback((appId: string) => {
+    if (!enabled) return
+    roomMembersRef.current.delete(appId)
+    awaitingMembershipRef.current.delete(appId)
+    peerPublicKeysRef.current.delete(appId)
+    sharedSecretsRef.current.delete(appId)
+    peerIdentitiesRef.current.delete(appId)
+    pendingSenderKeysRef.current.delete(appId)
+    identityFingerprintsRef.current.delete(appId)
+    setIdentityFingerprints(new Map(identityFingerprintsRef.current))
+  }, [enabled])
 
   // ── Chat encryption / decryption ──────────────────────────────────
 
@@ -756,10 +789,13 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
     handleMessage,
     onPeerLeft,
     onPeerJoined,
+    onAppAttached,
+    onAppDetached,
     localKeyId,
     encryptChat,
     decryptChat,
     safetyNumbers,
+    identityFingerprints,
     e2eeNotReady,
   }
 }

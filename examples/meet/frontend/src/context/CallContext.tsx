@@ -6,6 +6,7 @@ import { useWebRTC, type RemotePeer } from '@/hooks/useWebRTC'
 import { useE2EE, type E2EEPeerState } from '@/hooks/useE2EE'
 import type { ChatMessage } from '@/components/ChatPanel'
 import type { SignalingMessage } from '@/types'
+import { reduceConnectedApps, type ConnectedApps } from '@/lib/connectedApps'
 import { pushRecentSpeaker } from '@/lib/roomMode'
 import { useVerification, type VerificationStatus } from '@/hooks/useVerification'
 
@@ -39,6 +40,8 @@ interface CallContextValue {
   e2eeEnabled: boolean
   e2eePeerStates: Map<string, E2EEPeerState>
   e2eeSafetyNumbers: Map<string, string>
+  e2eeIdentityFingerprints: Map<string, string>
+  connectedApps: ConnectedApps
   /** Tiles whose video frames the worker is currently dropping because no
    *  E2EE key is installed yet. `local` is true when our own outbound
    *  encryption is blocked; `peers` lists peer ids whose inbound frames we
@@ -93,9 +96,17 @@ export function CallProvider({ participantId, displayName, roomId, authToken, in
 
   // Ref-based message routing: useSignaling → useWebRTC
   const webrtcHandlerRef = useRef<(msg: SignalingMessage) => void>(() => {})
+  const [connectedApps, setConnectedApps] = useState<ConnectedApps>(new Map())
 
   const signaling = useSignaling({
     onMessage: (msg) => {
+      if (msg.type === 'app_attached' || msg.type === 'app_detached') {
+        setConnectedApps(prev => reduceConnectedApps(prev, msg))
+        return
+      }
+      if (msg.type === 'room_status') {
+        setConnectedApps(prev => reduceConnectedApps(prev, msg))
+      }
       // Route E2EE signaling messages to the E2EE hook
       if (msg.type === 'e2ee_public_key' || msg.type === 'e2ee_sender_key' || msg.type === 'e2ee_key_rotation') {
         e2eeHandlerRef.current(msg)
@@ -307,6 +318,19 @@ export function CallProvider({ participantId, displayName, roomId, authToken, in
     prevRemotePeerIdsRef.current = currentIds
   }, [webrtc.remotePeers, e2ee])
 
+  const prevAppIdsRef = useRef<Set<string>>(new Set())
+  useEffect(() => {
+    const currentIds = new Set(connectedApps.keys())
+    const prevIds = prevAppIdsRef.current
+    for (const id of currentIds) {
+      if (!prevIds.has(id)) e2ee.onAppAttached(id)
+    }
+    for (const id of prevIds) {
+      if (!currentIds.has(id)) e2ee.onAppDetached(id)
+    }
+    prevAppIdsRef.current = currentIds
+  }, [connectedApps, e2ee])
+
   const handleSendChatMessage = useCallback((content: string) => {
     if (e2eeRef.current.enabled) {
       e2eeRef.current.encryptChat(content).then((result) => {
@@ -371,6 +395,8 @@ export function CallProvider({ participantId, displayName, roomId, authToken, in
     e2eeEnabled: e2ee.enabled,
     e2eePeerStates: e2ee.peerStates,
     e2eeSafetyNumbers: e2ee.safetyNumbers,
+    e2eeIdentityFingerprints: e2ee.identityFingerprints,
+    connectedApps,
     e2eeNotReady: e2ee.e2eeNotReady,
     chatMessages,
     sendChatMessage: handleSendChatMessage,

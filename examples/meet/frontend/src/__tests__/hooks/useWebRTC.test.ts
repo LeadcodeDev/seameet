@@ -145,6 +145,28 @@ describe('useWebRTC', () => {
     expect(result.current.remotePeers.get('peer-c')?.displayName).toBe('Charlie')
   })
 
+  it('room_status apps never create remote peers', async () => {
+    const { result } = renderWebRTC()
+    await act(async () => {
+      result.current.handleMessage({ type: 'ready', room_id: 'room-1', initiator: true, peers: [] })
+      await new Promise(resolve => setTimeout(resolve, 20))
+    })
+    await act(async () => {
+      result.current.handleMessage({
+        type: 'room_status',
+        room_id: 'room-1',
+        participants: [
+          { id: 'p1', audio_muted: false, video_muted: false, screen_sharing: false },
+          { id: 'peer-c', audio_muted: false, video_muted: false, screen_sharing: false },
+        ],
+        apps: [{ id: 'app-1', name: 'Notes', purpose: 'notes' }],
+      })
+      await new Promise(resolve => setTimeout(resolve, 20))
+    })
+    expect(result.current.remotePeers.size).toBe(1)
+    expect(result.current.remotePeers.has('app-1')).toBe(false)
+  })
+
   it('room_status sets remote peer role and local role', async () => {
     const { result } = renderWebRTC()
     await join(result)

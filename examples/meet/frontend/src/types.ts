@@ -1,3 +1,5 @@
+export interface AppStatus { id: string; name: string; purpose: string }
+
 export type SignalingMessage =
   | { type: 'join'; participant: string; room_id: string; display_name?: string; token?: string }
   | { type: 'leave'; participant: string; room_id: string }
@@ -29,7 +31,10 @@ export type SignalingMessage =
         role?: 'host' | 'member';
       }>;
       e2ee_required?: boolean;
+      apps?: AppStatus[];
     }
+  | { type: 'app_attached'; room_id: string; app: AppStatus }
+  | { type: 'app_detached'; room_id: string; app_id: string }
   | { type: 'e2ee_public_key'; from: string; room_id: string; public_key: string; identity_key?: string; signature?: string }
   | { type: 'e2ee_sender_key'; from: string; to: string; room_id: string; encrypted_key: string; key_id: number }
   | { type: 'e2ee_key_rotation'; from: string; room_id: string; key_id: number }
