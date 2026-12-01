@@ -149,6 +149,7 @@ struct SegmentState {
     index: u32,
     last_rtp: u32,
     last_at: Instant,
+    anchor_at: Instant,
     elapsed: u64,
     start_ms: u64,
     chunk: u32,
@@ -161,6 +162,7 @@ struct TrackState {
     display_name: Option<String>,
     role: Role,
     e2ee: bool,
+    described: bool,
     present: bool,
     audio_muted: bool,
     presence: Vec<Presence>,
@@ -182,6 +184,7 @@ impl TrackState {
             display_name: None,
             role: Role::Member,
             e2ee: false,
+            described: false,
             present: false,
             audio_muted: false,
             presence: Vec::new(),
@@ -294,6 +297,7 @@ impl TrackState {
             index,
             last_rtp: 0,
             last_at: at,
+            anchor_at: at,
             elapsed: 0,
             start_ms: t,
             chunk: 0,
@@ -322,17 +326,19 @@ impl TrackState {
         let at = packet.received_at;
         let restart = match self.segment.as_mut() {
             Some(seg) if seg.ssrc == packet.ssrc => {
-                let d = packet.rtp_ts.wrapping_sub(seg.last_rtp) as i32;
-                if d <= 0 {
+                let d = i64::from(packet.rtp_ts.wrapping_sub(seg.last_rtp) as i32);
+                let step = signed_ms(seg.last_at, at) - d / SAMPLES_PER_MS as i64;
+                let stepped = step.abs() > RESYNC_MS;
+                if d <= 0 && !stepped {
                     self.discarded += 1;
                     return;
                 }
-                let wall = signed_ms(seg.last_at, at);
-                let rtp = i64::from(d) / SAMPLES_PER_MS as i64;
-                if (wall - rtp).abs() > RESYNC_MS {
+                let elapsed = seg.elapsed + d.unsigned_abs();
+                let drift = signed_ms(seg.anchor_at, at) - (elapsed / SAMPLES_PER_MS) as i64;
+                if d <= 0 || stepped || drift.abs() > RESYNC_MS {
                     true
                 } else {
-                    seg.elapsed += u64::from(d.unsigned_abs());
+                    seg.elapsed = elapsed;
                     false
                 }
             }
@@ -418,6 +424,10 @@ impl<D: Decrypt> Ingest<D> {
             .tracks
             .entry(*packet.from.as_uuid())
             .or_insert_with(|| TrackState::new(packet.from));
+        if !track.described {
+            track.discarded += 1;
+            return;
+        }
         let decrypted;
         let opus: &[u8] = if self.meta.e2ee_required || track.e2ee {
             track.first_e2ee_at.get_or_insert(at);
@@ -459,6 +469,7 @@ impl<D: Decrypt> Ingest<D> {
             track.display_name = status.display_name;
             track.role = status.role;
             track.e2ee = status.e2ee;
+            track.described = true;
             if !track.present {
                 track.present = true;
                 track.presence.push(Presence {
@@ -503,13 +514,12 @@ impl<D: Decrypt> Ingest<D> {
             track.close_chunk(self.meta.id, &mut closed);
             track.close_presence(t);
         }
-        self.last_ms = t;
         self.emit(closed, out);
         let mut manifest = self.snapshot();
         manifest.ended_at = Some(rfc3339_millis(
-            self.meta.started_utc + Duration::from_millis(t),
+            self.meta.started_utc + Duration::from_millis(self.last_ms),
         ));
-        manifest.duration_ms = t;
+        manifest.duration_ms = self.last_ms;
         manifest
     }
 
@@ -757,6 +767,7 @@ mod tests {
     #[test]
     fn segment_start_uses_least_delayed_packet() {
         let mut f = Fixture::new(false);
+        f.roster(0, vec![member(a(), false, false)]);
         f.pkt(a(), 1, 0, 130, opus(0));
         f.pkt(a(), 1, 960, 120, opus(1));
         let (m, _) = f.finish(200);
@@ -766,6 +777,7 @@ mod tests {
     #[test]
     fn rtp_timestamp_wraparound_is_continuous() {
         let mut f = Fixture::new(false);
+        f.roster(0, vec![member(a(), false, false)]);
         f.pkt(a(), 1, u32::MAX - 959, 0, opus(0));
         f.pkt(a(), 1, 0, 20, opus(1));
         let (m, out) = f.finish(100);
@@ -833,6 +845,7 @@ mod tests {
     #[test]
     fn rtp_stall_against_wall_clock_resegments() {
         let mut f = Fixture::new(false);
+        f.roster(0, vec![member(a(), false, false)]);
         f.pkt(a(), 1, 0, 0, opus(0));
         f.pkt(a(), 1, 960, 20, opus(1));
         f.pkt(a(), 1, 1920, 3020, opus(2));
@@ -867,6 +880,7 @@ mod tests {
     #[test]
     fn chunks_rotate_every_60_seconds_of_audio() {
         let mut f = Fixture::new(false);
+        f.roster(0, vec![member(a(), false, false)]);
         for i in 0..3001u32 {
             f.pkt(a(), 1, i * 960, u64::from(i) * 20, opus(i as u8));
             let expected = usize::from(i >= 2999);
@@ -997,6 +1011,7 @@ mod tests {
     #[test]
     fn late_or_duplicate_packet_is_discarded() {
         let mut f = Fixture::new(false);
+        f.roster(0, vec![member(a(), false, false)]);
         f.pkt(a(), 1, 960, 0, opus(0));
         f.pkt(a(), 1, 0, 20, opus(1));
         f.pkt(a(), 1, 960, 40, opus(2));
@@ -1026,15 +1041,108 @@ mod tests {
     }
 
     #[test]
-    fn unknown_sender_gets_a_track() {
+    fn unknown_sender_is_discarded_until_the_roster_lists_it() {
         let mut f = Fixture::new(false);
         f.pkt(b(), 1, 0, 0, opus(0));
+        f.pkt(b(), 1, 960, 20, opus(1));
         let m = f.manifest();
         let t = track(&m, b());
         assert_eq!(t.display_name, None);
         assert_eq!(t.role, Role::Member);
         assert!(t.presence.is_empty());
+        assert_eq!(t.packets, 0);
+        assert_eq!(t.discarded_packets, 2);
+        assert_eq!(t.first_decrypted_ms, None);
+        f.roster(40, vec![member(b(), false, false)]);
+        f.pkt(b(), 1, 1920, 40, opus(2));
+        let (m, out) = f.finish(100);
+        let t = track(&m, b());
         assert_eq!(t.packets, 1);
+        assert_eq!(t.first_decrypted_ms, Some(40));
+        assert_eq!(chunks(&out)[0].1, vec![opus(2)]);
+    }
+
+    #[test]
+    fn e2ee_sender_before_the_roster_never_takes_the_plaintext_path() {
+        let mut f = Fixture::new(false);
+        for i in 0..100u32 {
+            f.pkt(a(), 1, i * 960, u64::from(i) * 20, sealed(i as u8));
+        }
+        assert!(f.out.is_empty());
+        assert_eq!(f.calls(a()), 0);
+        f.roster(
+            2_000,
+            vec![member(a(), true, false), member(b(), false, false)],
+        );
+        let mut fired_at = Vec::new();
+        for i in 100..=650u32 {
+            let at = u64::from(i) * 20;
+            let before = f.out.len();
+            f.pkt(a(), 1, i * 960, at, sealed(i as u8));
+            f.pkt(b(), 2, i * 960, at, opus(i as u8));
+            if !undecryptable(&f.out[before..]).is_empty() {
+                fired_at.push(at);
+            }
+        }
+        assert_eq!(fired_at, vec![12_000]);
+        let (m, out) = f.finish(13_100);
+        let ta = track(&m, a());
+        assert_eq!(ta.status, TrackStatus::Undecryptable);
+        assert_eq!(ta.packets, 0);
+        assert_eq!(ta.discarded_packets, 651);
+        assert_eq!(ta.first_decrypted_ms, None);
+        assert!(ta.segments.is_empty());
+        let tb = track(&m, b());
+        assert_eq!(tb.packets, 551);
+        assert_eq!(tb.first_decrypted_ms, Some(2_000));
+        assert!(chunks(&out)
+            .iter()
+            .all(|(k, _)| k.contains(&b().to_string())));
+    }
+
+    #[test]
+    fn cumulative_rtp_drift_is_bounded() {
+        let mut f = Fixture::new(false);
+        f.roster(0, vec![member(a(), false, false)]);
+        let step = (20 + 999) * 48;
+        for i in 0..100u32 {
+            f.pkt(a(), 1, i * step, u64::from(i) * 20, opus(i as u8));
+        }
+        let (m, _) = f.finish(2_000);
+        let t = track(&m, a());
+        assert!(t.segments.len() > 1);
+        let end = t
+            .segments
+            .iter()
+            .map(|s| s.start_ms + s.chunks.iter().map(|c| c.samples).sum::<u64>() / 48)
+            .max()
+            .expect("segments");
+        assert!(end <= 1_980 + 1_000, "recorded end {end} ms");
+    }
+
+    #[test]
+    fn rtp_timestamp_reset_starts_a_new_segment() {
+        let mut f = Fixture::new(false);
+        f.roster(0, vec![member(a(), false, false)]);
+        f.pkt(a(), 1, 480_000, 0, opus(0));
+        f.pkt(a(), 1, 480_960, 20, opus(1));
+        f.pkt(a(), 1, 0, 40, opus(2));
+        f.pkt(a(), 1, 960, 60, opus(3));
+        let (m, _) = f.finish(100);
+        let t = track(&m, a());
+        assert_eq!(t.packets, 4);
+        assert_eq!(t.discarded_packets, 0);
+        assert_eq!(t.segments.len(), 2);
+        assert_eq!(t.segments[1].start_ms, 40);
+    }
+
+    #[test]
+    fn finish_never_shrinks_the_duration() {
+        let mut f = Fixture::new(false);
+        f.roster(0, vec![member(a(), false, false)]);
+        f.pkt(a(), 1, 0, 3_000, opus(0));
+        let (m, _) = f.finish(2_000);
+        assert_eq!(m.duration_ms, 3_000);
     }
 
     #[test]
