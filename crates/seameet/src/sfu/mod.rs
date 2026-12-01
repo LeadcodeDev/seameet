@@ -8,6 +8,7 @@
 
 mod ice_filter;
 pub mod media;
+mod speaker;
 pub(crate) mod tap;
 
 pub use media::{PeerCmd, Peers, RouteTable, SfuPeer};
@@ -23,6 +24,7 @@ use crate::signaling::engine::{
 use crate::signaling::SdpMessage;
 use dashmap::DashMap;
 use media::*;
+use speaker::{run_election, RoomSpeakers};
 use str0m::bwe::Bitrate;
 use str0m::change::SdpOffer;
 use str0m::net::Protocol;
@@ -80,12 +82,14 @@ impl SfuConfig {
 
 struct RoomState {
     peers: Peers,
+    speakers: Arc<RoomSpeakers>,
 }
 
 impl RoomState {
     fn new() -> Self {
         Self {
             peers: Arc::new(RwLock::new(HashMap::new())),
+            speakers: Arc::default(),
         }
     }
 }
@@ -188,6 +192,15 @@ impl SfuServer {
         }))
     }
 
+    fn spawn_room_task<F>(&self, fut: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let mut tasks = self.media_tasks.lock().unwrap_or_else(|e| e.into_inner());
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn(fut);
+    }
+
     fn spawn_media<F>(&self, guard: MediaTaskGuard, fut: F)
     where
         F: std::future::Future<Output = MediaExit> + Send + 'static,
@@ -216,15 +229,17 @@ impl SfuServer {
     async fn room_media_for(
         &self,
         pid: &ParticipantId,
-    ) -> Option<(String, Peers, Arc<tap::RoomTap>)> {
+    ) -> Option<(String, Peers, Arc<tap::RoomTap>, Arc<RoomSpeakers>)> {
         let sess = self.sessions.read().await;
         let room_id = sess.get(pid)?.current_room_id.as_ref()?.clone();
         drop(sess);
 
         let rooms = self.rooms.read().await;
-        let peers = Arc::clone(&rooms.get(&room_id)?.peers);
+        let room = rooms.get(&room_id)?;
+        let peers = Arc::clone(&room.peers);
+        let speakers = Arc::clone(&room.speakers);
         let tap = room_tap(&self.taps, &room_id);
-        Some((room_id, peers, tap))
+        Some((room_id, peers, tap, speakers))
     }
 
     /// Returns the shared Peers map for a participant's current room.
@@ -271,7 +286,9 @@ impl SignalingHooks for SfuServer {
                 let has_media = sess.get(&pid).map(|s| s.has_media_task).unwrap_or(false);
                 drop(sess);
 
-                let Some((media_room_id, room_peers, tap)) = self.room_media_for(&pid).await else {
+                let Some((media_room_id, room_peers, tap, speakers)) =
+                    self.room_media_for(&pid).await
+                else {
                     send_offer_error(self_tx, 409, "offer before join");
                     return true;
                 };
@@ -486,6 +503,7 @@ impl SignalingHooks for SfuServer {
                         peer_gen,
                         tap,
                         MEDIA_PATH_TIMEOUT,
+                        speakers,
                     )
                     .await
                 });
@@ -748,7 +766,16 @@ impl SignalingHooks for SfuServer {
 
                 {
                     let mut r = self.rooms.write().await;
-                    r.entry(room_id.clone()).or_insert_with(RoomState::new);
+                    if let std::collections::hash_map::Entry::Vacant(slot) =
+                        r.entry(room_id.clone())
+                    {
+                        let room = slot.insert(RoomState::new());
+                        self.spawn_room_task(run_election(
+                            room_id.clone(),
+                            Arc::downgrade(&room.speakers),
+                            Arc::downgrade(&room.peers),
+                        ));
+                    }
                 }
 
                 {
@@ -2031,7 +2058,7 @@ mod tests {
         let (mut a, _ha) = ctx.connect_peer();
         join_and_register(&ctx, &mut a, pid(1), "r").await;
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
-        let (_, peers, _) = ctx.hooks.room_media_for(&pid(1)).await.unwrap();
+        let (_, peers, _, _) = ctx.hooks.room_media_for(&pid(1)).await.unwrap();
         peers.write().await.get_mut(&pid(1)).unwrap().cmd_tx = cmd_tx;
         let held = tokio::spawn(async move {
             let mut replies = Vec::new();
@@ -2067,7 +2094,7 @@ mod tests {
         let ctx = TestCtx::new().await;
         let (mut a, _ha) = ctx.connect_peer();
         join_and_register(&ctx, &mut a, pid(1), "r").await;
-        let (_, room_peers, _) = ctx.hooks.room_media_for(&pid(1)).await.unwrap();
+        let (_, room_peers, _, _) = ctx.hooks.room_media_for(&pid(1)).await.unwrap();
         let route: SocketAddr = "127.0.0.1:40000".parse().unwrap();
         ctx.hooks.routes.insert(route, pid(1));
 
@@ -2104,7 +2131,7 @@ mod tests {
         let ctx = TestCtx::new().await;
         let (mut a, _ha) = ctx.connect_peer();
         join_and_register(&ctx, &mut a, pid(1), "r").await;
-        let (_, room_peers, _) = ctx.hooks.room_media_for(&pid(1)).await.unwrap();
+        let (_, room_peers, _, _) = ctx.hooks.room_media_for(&pid(1)).await.unwrap();
         let (ws_tx, mut ws_rx) = WsSink::channel(8);
 
         let guard = ctx.hooks.media_guard(pid(1), 0, Arc::clone(&room_peers));
@@ -3685,7 +3712,7 @@ mod tests {
         let (mut a, _ha) = ctx.connect_peer();
         join_and_register(&ctx, &mut a, pid(1), "r").await;
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
-        let (_, peers, _) = ctx.hooks.room_media_for(&pid(1)).await.unwrap();
+        let (_, peers, _, _) = ctx.hooks.room_media_for(&pid(1)).await.unwrap();
         peers.write().await.get_mut(&pid(1)).unwrap().cmd_tx = cmd_tx;
         let seen = tokio::spawn(async move {
             while let Some(cmd) = cmd_rx.recv().await {

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::domain::ParticipantId;
+use crate::sfu::speaker::RoomSpeakers;
 use crate::sfu::tap::{tap_audio, RoomTap};
 use crate::signaling::engine::WsSink;
 use crate::signaling::SdpMessage;
@@ -141,7 +142,6 @@ fn is_pending_media_stale(wallclock: Instant, now: Instant) -> bool {
 // ── UDP reader (single socket, routed per peer) ─────────────────
 
 const SAFETY_PLI_PERIOD: Duration = Duration::from_secs(30);
-const ACTIVE_SPEAKER_PERIOD: Duration = Duration::from_millis(500);
 const SOURCE_KEYFRAME_RETRY_PERIOD: Duration = Duration::from_millis(250);
 const SOURCE_KEYFRAME_RETRY_WINDOW: Duration = Duration::from_secs(3);
 const PLI_BURST_DELAYS_MS: [u64; 5] = [0, 200, 500, 1000, 2000];
@@ -170,7 +170,7 @@ fn request_source_keyframe(
     }
 }
 
-fn periodic(period: Duration) -> tokio::time::Interval {
+pub(crate) fn periodic(period: Duration) -> tokio::time::Interval {
     let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     interval
@@ -395,6 +395,7 @@ pub async fn run_media(
     my_gen: u64,
     tap: Arc<RoomTap>,
     path_timeout: Duration,
+    speakers: Arc<RoomSpeakers>,
 ) -> MediaExit {
     let mut path = PathWatch::new(Instant::now(), path_timeout);
     let mut path_lost = false;
@@ -418,11 +419,7 @@ pub async fn run_media(
     let mut safety_pli_tick = periodic(SAFETY_PLI_PERIOD);
     let mut last_bwe_notify = Instant::now();
     let mut last_remote_peer_count: usize = 0;
-    // Active speaker detection: exponential moving average of audio level per peer.
-    let mut audio_levels: HashMap<ParticipantId, f32> = HashMap::new();
-    let mut active_speaker_tick = periodic(ACTIVE_SPEAKER_PERIOD);
     let mut source_keyframe_retry_tick = periodic(SOURCE_KEYFRAME_RETRY_PERIOD);
-    let mut current_active_speaker: Option<ParticipantId> = None;
     let mut all_mids: Vec<(Mid, MediaKind)> = Vec::new();
     let mut rtp_rx_count: u64 = 0;
     let mut rtp_tx_count: u64 = 0;
@@ -475,7 +472,7 @@ pub async fn run_media(
             &mut path,
             &ws_tx,
             &mut last_bwe_notify,
-            &mut audio_levels,
+            &speakers,
             &tap,
         )
         .await;
@@ -827,7 +824,6 @@ pub async fn run_media(
                         announced_slots.remove(&left_pid);
                         muted_peers.remove(&left_pid);
                         source_keyframe_pending.remove(&left_pid);
-                        audio_levels.remove(&left_pid);
                     }
                     Some(PeerCmd::SourceScreenStopped { pid: source_pid }) => {
                         if let Some(slot) = source_slots.get_mut(&source_pid) {
@@ -895,33 +891,6 @@ pub async fn run_media(
                     if let Some(rx) = api.stream_rx_by_mid(mid, None) {
                         rx.request_keyframe(str0m::media::KeyframeRequestKind::Pli);
                     }
-                }
-            }
-
-            _ = active_speaker_tick.tick(), if media_started => {
-                let loudest = audio_levels.iter()
-                    .filter(|(_, level)| **level > 10.0)
-                    .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal));
-                if let Some((speaker_pid, level)) = loudest {
-                    let speaker_pid = *speaker_pid;
-                    let level_u8 = (*level as u8).min(127);
-                    if current_active_speaker != Some(speaker_pid) {
-                        current_active_speaker = Some(speaker_pid);
-                        let msg = SdpMessage::ActiveSpeaker {
-                            room_id: room_id.clone(),
-                            speaker: speaker_pid,
-                            level: level_u8,
-                        };
-                        if let Ok(json) = serde_json::to_string(&msg) {
-                            let p = peers.read().await;
-                            for peer in p.values() {
-                                let _ = peer.ws_tx.send(json.clone());
-                            }
-                        }
-                    }
-                }
-                for level in audio_levels.values_mut() {
-                    *level *= 0.85;
                 }
             }
 
@@ -1050,7 +1019,7 @@ async fn drain_outputs(
     path: &mut PathWatch,
     ws_tx: &WsSink,
     last_bwe_notify: &mut Instant,
-    audio_levels: &mut HashMap<ParticipantId, f32>,
+    speakers: &RoomSpeakers,
     tap: &RoomTap,
 ) -> Option<Instant> {
     // Resolve screen share SSRC from own_screen_mid via str0m's stream mapping.
@@ -1101,15 +1070,9 @@ async fn drain_outputs(
                         );
                     }
 
-                    // Extract audio level from RTP extension for active speaker detection.
                     if is_audio {
                         if let Some(level) = pkt.header.ext_vals.audio_level {
-                            // audio_level is 0..=127 where 0=loudest, 127=silence (RFC 6464).
-                            // Invert: 127 - level so higher = louder for our EMA.
-                            let linear = (127 - level as i32).max(0) as f32;
-                            let entry = audio_levels.entry(*pid).or_insert(0.0);
-                            // Exponential moving average (α=0.3)
-                            *entry = 0.3 * linear + 0.7 * *entry;
+                            speakers.record(*pid, level);
                         }
                     }
 
@@ -1810,6 +1773,7 @@ mod tests {
                 0,
                 tap,
                 Duration::from_millis(50),
+                Arc::new(RoomSpeakers::default()),
             ),
         )
         .await
@@ -3926,6 +3890,7 @@ a=mid:3\r\n";
             0,
             Arc::new(RoomTap::default()),
             Duration::from_secs(60),
+            Arc::new(RoomSpeakers::default()),
         ));
         cmd_tx
             .send(PeerCmd::Media(ForwardedMedia {
