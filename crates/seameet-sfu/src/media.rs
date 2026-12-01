@@ -130,6 +130,18 @@ fn is_pending_media_stale(wallclock: Instant, now: Instant) -> bool {
 
 // ── UDP reader (single socket, broadcast to all peers) ─────────────────
 
+const STUN_MAGIC_COOKIE: [u8; 4] = [0x21, 0x12, 0xA4, 0x42];
+const STUN_HEADER_LEN: usize = 20;
+const STUN_MAX_LEN: usize = 1500;
+
+/// Whether a datagram is shaped like a STUN message (RFC 5389 header).
+fn is_stun(data: &[u8]) -> bool {
+    data.len() >= STUN_HEADER_LEN
+        && data.len() <= STUN_MAX_LEN
+        && data[0] & 0xC0 == 0
+        && data[4..8] == STUN_MAGIC_COOKIE
+}
+
 pub async fn udp_reader(socket: Arc<UdpSocket>, peers: Peers, routes: RouteTable) {
     let mut buf = vec![0u8; 65535];
     loop {
@@ -152,8 +164,9 @@ pub async fn udp_reader(socket: Arc<UdpSocket>, peers: Peers, routes: RouteTable
             if let Some(peer) = p.get(&pid) {
                 let _ = peer.cmd_tx.send(PeerCmd::UdpPacket { data, source });
             }
-        } else {
-            // Unknown source (initial STUN) → broadcast to all peers.
+        } else if is_stun(&data) {
+            // Unknown source: only STUN can identify its peer. Each media
+            // task keeps it only if its `Rtc` accepts the credentials.
             for peer in p.values() {
                 let _ = peer.cmd_tx.send(PeerCmd::UdpPacket {
                     data: data.clone(),
@@ -195,7 +208,6 @@ pub async fn run_media(
     let mut ice_connected = false;
     let mut connected_at: Option<Instant> = None;
     let mut post_connect_pli_count: u32 = 0;
-    let mut route_registered = false;
 
     let mut source_slots: HashMap<ParticipantId, SourceSlot> = HashMap::new();
     let mut last_pli = Instant::now();
@@ -342,10 +354,13 @@ pub async fn run_media(
                         if let Ok(receive) = str0m::net::Receive::new(
                             Protocol::Udp, source, local_addr, &data,
                         ) {
-                            let _ = rtc.handle_input(Input::Receive(Instant::now(), receive));
-                            if ice_connected && !route_registered {
+                            let input = Input::Receive(Instant::now(), receive);
+                            if !rtc.accepts(&input) {
+                                continue;
+                            }
+                            let _ = rtc.handle_input(input);
+                            if routes.get(&source).map(|r| *r) != Some(pid) {
                                 routes.insert(source, pid);
-                                route_registered = true;
                                 info!(participant = %pid, %source, "registered UDP route");
                             }
                         }
@@ -1281,6 +1296,73 @@ mod tests {
 
     fn no_watermarks() -> HashMap<Mid, u64> {
         HashMap::new()
+    }
+
+    fn stun_binding() -> Vec<u8> {
+        let mut msg = vec![0x00, 0x01, 0x00, 0x00];
+        msg.extend_from_slice(&STUN_MAGIC_COOKIE);
+        msg.extend_from_slice(&[7u8; 12]);
+        msg
+    }
+
+    #[test]
+    fn is_stun_matches_header_only() {
+        assert!(is_stun(&stun_binding()));
+        let mut rtp = stun_binding();
+        rtp[0] = 0x80;
+        assert!(!is_stun(&rtp));
+        assert!(!is_stun(&[0u8; 19]));
+        let mut big = stun_binding();
+        big.resize(STUN_MAX_LEN + 1, 0);
+        assert!(!is_stun(&big));
+    }
+
+    fn test_peer() -> (SfuPeer, mpsc::UnboundedReceiver<PeerCmd>) {
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (ws_tx, _ws_rx) = WsSink::channel(8);
+        let peer = SfuPeer {
+            cmd_tx,
+            ws_tx,
+            gen: 0,
+            audio_inflight: Arc::new(AtomicUsize::new(0)),
+            video_inflight: Arc::new(AtomicUsize::new(0)),
+        };
+        (peer, cmd_rx)
+    }
+
+    #[tokio::test]
+    async fn udp_reader_fans_out_only_stun_from_unknown_sources() {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let server_addr = socket.local_addr().unwrap();
+        let (a, mut a_rx) = test_peer();
+        let (b, mut b_rx) = test_peer();
+        let peers: Peers = Arc::new(RwLock::new(HashMap::from([(pid(1), a), (pid(2), b)])));
+        let routes: RouteTable = Arc::new(DashMap::new());
+        tokio::spawn(udp_reader(socket, Arc::clone(&peers), Arc::clone(&routes)));
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.send_to(&[0x80; 64], server_addr).await.unwrap();
+        client.send_to(&stun_binding(), server_addr).await.unwrap();
+
+        for rx in [&mut a_rx, &mut b_rx] {
+            let cmd = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match cmd {
+                PeerCmd::UdpPacket { data, .. } => assert_eq!(data, stun_binding()),
+                _ => panic!("expected the STUN packet only"),
+            }
+        }
+
+        routes.insert(client.local_addr().unwrap(), pid(2));
+        client.send_to(&[0x80; 64], server_addr).await.unwrap();
+        let cmd = tokio::time::timeout(Duration::from_secs(1), b_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(cmd, PeerCmd::UdpPacket { .. }));
+        assert!(a_rx.try_recv().is_err());
     }
 
     // ── parse_mids_from_sdp ─────────────────────────────────────────
