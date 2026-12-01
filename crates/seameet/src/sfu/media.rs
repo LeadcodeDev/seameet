@@ -877,7 +877,7 @@ async fn drain_outputs(
                     let ssrc_raw: u32 = *pkt.header.ssrc;
                     let is_screen = !is_audio && (screen_ssrc == Some(ssrc_raw));
 
-                    if *rtp_rx_count <= 5 || *rtp_rx_count % 500 == 0 {
+                    if *rtp_rx_count <= 5 || (*rtp_rx_count).is_multiple_of(500) {
                         info!(
                             participant = %pid,
                             pt = *pkt.header.payload_type,
@@ -971,7 +971,7 @@ async fn drain_outputs(
                 }
                 Event::RawPacket(_) => {
                     *rtp_rx_count += 1;
-                    if *rtp_rx_count <= 20 || *rtp_rx_count % 1000 == 0 {
+                    if *rtp_rx_count <= 20 || (*rtp_rx_count).is_multiple_of(1000) {
                         info!(participant = %pid, total = *rtp_rx_count, "RawPacket (unknown SSRC?)");
                     }
                 }
@@ -1280,7 +1280,7 @@ fn write_forwarded_rtp(
     };
 
     *rtp_tx_count += 1;
-    if *rtp_tx_count <= 20 || *rtp_tx_count % 500 == 0 {
+    if *rtp_tx_count <= 20 || (*rtp_tx_count).is_multiple_of(500) {
         info!(
             source = %media.source_pid,
             ?mid, pt, seq = current_seq,

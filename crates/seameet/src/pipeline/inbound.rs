@@ -82,7 +82,7 @@ impl<D: Decoder<EncodedAudio, PcmFrame>> InboundPipeline<D> {
         }
 
         self.poll_count += 1;
-        if self.poll_count % STATS_LOG_INTERVAL == 0 {
+        if self.poll_count.is_multiple_of(STATS_LOG_INTERVAL) {
             let stats = self.jitter.stats();
             debug!(
                 received = stats.received,

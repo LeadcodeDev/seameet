@@ -34,13 +34,13 @@ impl Decoder<EncodedAudio, PcmFrame> for AudioPassthrough {
         let sample_rate = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
         let channels = u16::from_le_bytes([data[4], data[5]]);
         let sample_bytes = &data[6..];
-        if sample_bytes.len() % 4 != 0 {
+        if !sample_bytes.len().is_multiple_of(4) {
             return Err(SeaMeetError::Codec(
                 "AudioPassthrough: sample data not aligned to f32".into(),
             ));
         }
         let samples: Vec<f32> = sample_bytes
-            .chunks_exact(4)
+            .as_chunks::<4>().0.iter()
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
 
