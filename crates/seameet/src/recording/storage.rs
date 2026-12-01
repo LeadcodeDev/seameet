@@ -22,6 +22,7 @@ pub(crate) enum StorageJob {
 #[derive(Debug)]
 pub(crate) struct StorageFailure {
     pub reason: String,
+    pub manifest: Option<Box<Manifest>>,
 }
 
 impl StorageJob {
@@ -36,23 +37,17 @@ impl StorageJob {
     }
 }
 
-async fn put<S: RecordingSink>(
-    sink: &S,
-    key: &ObjectKey,
-    body: Bytes,
-) -> Result<(), StorageFailure> {
+async fn put<S: RecordingSink>(sink: &S, key: &ObjectKey, body: Bytes) -> Result<(), String> {
     put_with_retry(sink, key, body, STORAGE_RETRY_BUDGET)
         .await
-        .map_err(|error| StorageFailure {
-            reason: format!("{key}: {error}"),
-        })
+        .map_err(|error| format!("{key}: {error}"))
 }
 
 async fn store<S: RecordingSink>(
     sink: &S,
     manifest_key: &ObjectKey,
     job: StorageJob,
-) -> Result<Option<Manifest>, StorageFailure> {
+) -> Result<Option<Manifest>, String> {
     match job {
         StorageJob::Manifest(manifest) => put(sink, manifest_key, manifest).await?,
         StorageJob::Chunk {
@@ -68,12 +63,12 @@ async fn store<S: RecordingSink>(
     Ok(None)
 }
 
-pub(crate) async fn run_storage<S: RecordingSink>(
-    sink: Arc<S>,
-    manifest_key: ObjectKey,
-    mut jobs: mpsc::Receiver<StorageJob>,
-) -> Result<Option<Manifest>, StorageFailure> {
-    let mut pending: VecDeque<StorageJob> = VecDeque::new();
+async fn drive<S: RecordingSink>(
+    sink: &S,
+    manifest_key: &ObjectKey,
+    jobs: &mut mpsc::Receiver<StorageJob>,
+    pending: &mut VecDeque<StorageJob>,
+) -> Result<Option<Manifest>, String> {
     let mut buffered = 0;
     loop {
         let job = match pending.pop_front() {
@@ -86,7 +81,7 @@ pub(crate) async fn run_storage<S: RecordingSink>(
                 None => return Ok(None),
             },
         };
-        let stored = store(&*sink, &manifest_key, job);
+        let stored = store(sink, manifest_key, job);
         tokio::pin!(stored);
         let stored = loop {
             tokio::select! {
@@ -94,12 +89,10 @@ pub(crate) async fn run_storage<S: RecordingSink>(
                 stored = &mut stored => break stored,
                 Some(next) = jobs.recv() => {
                     buffered += next.len();
-                    if buffered > STORAGE_BUFFER_BYTES {
-                        return Err(StorageFailure {
-                            reason: "storage buffer full".to_owned(),
-                        });
-                    }
                     pending.push_back(next);
+                    if buffered > STORAGE_BUFFER_BYTES {
+                        return Err("storage buffer full".to_owned());
+                    }
                 }
             }
         };
@@ -109,6 +102,27 @@ pub(crate) async fn run_storage<S: RecordingSink>(
     }
 }
 
+pub(crate) async fn run_storage<S: RecordingSink>(
+    sink: Arc<S>,
+    manifest_key: ObjectKey,
+    mut jobs: mpsc::Receiver<StorageJob>,
+) -> Result<Option<Manifest>, StorageFailure> {
+    let mut pending = VecDeque::new();
+    let reason = match drive(&*sink, &manifest_key, &mut jobs, &mut pending).await {
+        Ok(stored) => return Ok(stored),
+        Err(reason) => reason,
+    };
+    jobs.close();
+    let manifest = pending
+        .into_iter()
+        .chain(std::iter::from_fn(|| jobs.try_recv().ok()))
+        .find_map(|job| match job {
+            StorageJob::Finish(manifest) => Some(manifest),
+            _ => None,
+        });
+    Err(StorageFailure { reason, manifest })
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -116,7 +130,8 @@ mod tests {
     use tokio::time::{sleep, Instant};
 
     use super::*;
-    use crate::recording::testing::MemorySink;
+    use crate::domain::RecordingId;
+    use crate::recording::testing::{recording_manifest, MemorySink};
 
     fn key(s: &str) -> ObjectKey {
         ObjectKey::new(s).unwrap()
@@ -207,5 +222,19 @@ mod tests {
         let failure = storage.await.unwrap().unwrap_err();
         assert_eq!(failure.reason, "storage buffer full");
         assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_finish_queued_behind_a_failed_write_is_handed_back() {
+        let sink = Arc::new(MemorySink::failing_after(0));
+        let (tx, rx) = mpsc::channel(4);
+        let storage = tokio::spawn(run_storage(Arc::clone(&sink), key("r/manifest.json"), rx));
+        tx.send(chunk(0, 16)).await.unwrap();
+        let manifest = recording_manifest(RecordingId::random());
+        tx.send(StorageJob::Finish(Box::new(manifest.clone())))
+            .await
+            .unwrap();
+        let failure = storage.await.unwrap().unwrap_err();
+        assert_eq!(failure.manifest.map(|m| *m), Some(manifest));
     }
 }
