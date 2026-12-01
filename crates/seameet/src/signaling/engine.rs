@@ -1021,8 +1021,13 @@ pub async fn run_connection<H: SignalingHooks>(
                 let sanitized_name = admission
                     .display_name
                     .as_deref()
-                    .or(display_name.as_deref())
-                    .map(|name| sanitize_display_name(name, max_name));
+                    .map(|name| sanitize_display_name(name, max_name))
+                    .filter(|name| !name.trim().is_empty())
+                    .or_else(|| {
+                        display_name
+                            .as_deref()
+                            .map(|name| sanitize_display_name(name, max_name))
+                    });
 
                 // ── Check room capacity ────────────────────────────────
                 {
@@ -1490,6 +1495,21 @@ mod tests {
             names.get(&a.to_string()).map(String::as_str),
             Some("Awen MILLE")
         );
+    }
+
+    #[tokio::test]
+    async fn empty_admission_name_falls_back_to_client_name() {
+        for blank in ["", "   ", "\u{0007}\u{0001}"] {
+            let state = Arc::new(RwLock::new(SignalingState::new()));
+            let a = ParticipantId::random();
+            let mut client = Client::connect(
+                &state,
+                FixedAdmission(Admission::identified(a).with_display_name(blank)),
+            );
+            client.join(a, Some("Bob"));
+            let status = client.room_status().await;
+            assert_eq!(entry(&status, a).display_name.as_deref(), Some("Bob"));
+        }
     }
 
     #[tokio::test]
