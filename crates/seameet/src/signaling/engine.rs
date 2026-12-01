@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::domain::{Admission, ParticipantId, Role};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::mpsc::{self, error::TrySendError};
-use tokio::sync::RwLock;
+use tokio::sync::{oneshot, RwLock};
 use tokio::time::{Instant, Sleep};
 use tracing::{info, warn};
 
@@ -275,6 +275,12 @@ impl Default for Room {
 
 // ── Signaling state ─────────────────────────────────────────────────────
 
+struct ConnectionClaim {
+    gen: u64,
+    sink: WsSink,
+    _superseded: oneshot::Sender<()>,
+}
+
 /// Shared signaling state: rooms indexed by name, with a reverse index
 /// from participant to their joined rooms for efficient disconnect cleanup.
 pub struct SignalingState {
@@ -286,7 +292,7 @@ pub struct SignalingState {
     /// Each WebSocket connection gets a unique generation from a static
     /// atomic counter; a stale disconnect can detect that a newer
     /// connection replaced it and skip cleanup.
-    connection_gens: HashMap<ParticipantId, u64>,
+    connection_gens: HashMap<ParticipantId, ConnectionClaim>,
     /// Server-wide flag exposed in every `RoomStatus` so clients know
     /// the SFU is going to kick non-E2EE peers. Set once at boot via
     /// `set_e2ee_required`.
@@ -389,14 +395,39 @@ impl SignalingState {
         affected
     }
 
-    /// Stores the connection generation for a participant.
-    pub fn set_connection_gen(&mut self, id: ParticipantId, gen: u64) {
-        self.connection_gens.insert(id, gen);
-    }
-
     /// Returns the current connection generation for a participant.
     pub fn connection_gen(&self, id: &ParticipantId) -> Option<u64> {
-        self.connection_gens.get(id).copied()
+        self.connection_gens.get(id).map(|claim| claim.gen)
+    }
+
+    fn claim_connection(
+        &mut self,
+        id: ParticipantId,
+        gen: u64,
+        sink: &WsSink,
+        anonymous: bool,
+        superseded: oneshot::Sender<()>,
+    ) -> bool {
+        let held_by_member = self
+            .connections
+            .get(&id)
+            .is_some_and(|(member_sink, _)| !member_sink.is_closed());
+        let held_by_claim = self
+            .connection_gens
+            .get(&id)
+            .is_some_and(|claim| claim.gen != gen && !claim.sink.is_closed());
+        if anonymous && (held_by_member || held_by_claim) {
+            return false;
+        }
+        self.connection_gens.insert(
+            id,
+            ConnectionClaim {
+                gen,
+                sink: sink.clone(),
+                _superseded: superseded,
+            },
+        );
+        true
     }
 
     /// Returns the room with the given name, if it exists.
@@ -690,6 +721,7 @@ async fn check_bound_to_connection(
     sdp: &SdpMessage,
     pid: ParticipantId,
     joined_room: &str,
+    gen: u64,
     state: &Arc<RwLock<SignalingState>>,
 ) -> Result<(), &'static str> {
     if sdp.sender() != Some(pid) {
@@ -698,8 +730,11 @@ async fn check_bound_to_connection(
     if sdp.room_id() != Some(joined_room) {
         return Err("room is not the connection's room");
     }
+    let st = state.read().await;
+    if st.connection_gen(&pid) != Some(gen) {
+        return Err("connection superseded");
+    }
     if let Some(target) = sdp.target() {
-        let st = state.read().await;
         let in_room = st.room(joined_room).is_some_and(|room| {
             room.get(&target).is_some()
                 || (matches!(sdp, SdpMessage::E2eeSenderKey { .. }) && room.has_app(&target))
@@ -1031,6 +1066,8 @@ pub async fn run_connection<H: SignalingHooks>(
     // the generation; the old connection's cleanup detects this and skips.
     static NEXT_CONN_GEN: AtomicU64 = AtomicU64::new(1);
     let my_gen = NEXT_CONN_GEN.fetch_add(1, Ordering::Relaxed);
+    let (superseded_tx, mut superseded_rx) = oneshot::channel::<()>();
+    let mut superseded_tx = Some(superseded_tx);
 
     // Deadline to receive an `e2ee_public_key` from this connection. Armed
     // after `Join` when `require_e2ee()` is true, disarmed when the key
@@ -1049,6 +1086,12 @@ pub async fn run_connection<H: SignalingHooks>(
                 break;
             }
             _ = tx.closed() => break,
+            _ = &mut superseded_rx, if participant_id.is_some() => {
+                warn!(participant = ?participant_id, "superseded by a newer connection");
+                send_error(&tx, 409, "superseded by a newer connection");
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                break;
+            }
             _ = async {
                 match e2ee_deadline.as_mut() {
                     Some(deadline) => deadline.await,
@@ -1181,12 +1224,23 @@ pub async fn run_connection<H: SignalingHooks>(
                     }
                 }
 
+                let claimed = match superseded_tx.take() {
+                    Some(superseded) => state.write().await.claim_connection(
+                        *participant,
+                        my_gen,
+                        &tx,
+                        admission.identity.is_none(),
+                        superseded,
+                    ),
+                    None => false,
+                };
+                if !claimed {
+                    warn!(participant = %participant, room = room_id, "anonymous join with a live id refused");
+                    send_error(&tx, 409, "participant id is taken");
+                    return;
+                }
                 participant_id = Some(*participant);
                 connection_role = admission.role;
-                // Register our generation before hooks/dispatch process the Join.
-                let mut st = state.write().await;
-                st.set_connection_gen(*participant, my_gen);
-                drop(st);
 
                 // Rebuild the Join message with the sanitized display name
                 let sanitized_sdp = SdpMessage::Join {
@@ -1249,7 +1303,9 @@ pub async fn run_connection<H: SignalingHooks>(
             continue;
         }
 
-        if let Err(reason) = check_bound_to_connection(&sdp, pid, &joined_room, &state).await {
+        if let Err(reason) =
+            check_bound_to_connection(&sdp, pid, &joined_room, my_gen, &state).await
+        {
             warn!(participant = %pid, kind = sdp.kind(), "dropped: {reason}");
             continue;
         }
@@ -1695,5 +1751,84 @@ pub(crate) mod tests {
             st.room("room").and_then(|r| r.get(&a)).map(|m| m.role),
             Some(Role::Host)
         );
+    }
+
+    async fn error_code(client: &mut Client) -> u16 {
+        loop {
+            if let SdpMessage::Error { code, .. } = client.next().await {
+                return code;
+            }
+        }
+    }
+
+    async fn closed(client: &mut Client) -> bool {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while client.output.recv().await.is_some() {}
+        })
+        .await
+        .is_ok()
+    }
+
+    #[tokio::test]
+    async fn anonymous_join_cannot_take_a_live_id() {
+        let state = Arc::new(RwLock::new(SignalingState::new()));
+        let a = ParticipantId::random();
+        let mut first = Client::connect(&state, NoopHooks);
+        first.join(a, Some("First"));
+        first.room_status().await;
+
+        let mut intruder = Client::connect(&state, NoopHooks);
+        intruder.join(a, Some("Intruder"));
+        assert_eq!(error_code(&mut intruder).await, 409);
+        assert!(closed(&mut intruder).await);
+
+        let b = ParticipantId::random();
+        let mut third = Client::connect(&state, NoopHooks);
+        third.join(b, None);
+        let names = third.ready().await;
+        assert_eq!(names.get(&a.to_string()).map(String::as_str), Some("First"));
+        let status = first.room_status().await;
+        assert!(status.iter().any(|p| p.id == b));
+    }
+
+    #[tokio::test]
+    async fn identified_rejoin_closes_the_old_connection() {
+        let state = Arc::new(RwLock::new(SignalingState::new()));
+        let a = ParticipantId::random();
+        let mut first = Client::connect(&state, FixedAdmission(Admission::identified(a)));
+        first.join(a, None);
+        first.room_status().await;
+
+        let mut second = Client::connect(&state, FixedAdmission(Admission::identified(a)));
+        second.join(a, None);
+        second.room_status().await;
+
+        assert_eq!(error_code(&mut first).await, 409);
+        assert!(closed(&mut first).await);
+        let st = state.read().await;
+        assert!(st.room("room").and_then(|r| r.get(&a)).is_some());
+    }
+
+    #[tokio::test]
+    async fn superseded_connection_cannot_send() {
+        let state = Arc::new(RwLock::new(SignalingState::new()));
+        let a = ParticipantId::random();
+        let (sink, _rx) = WsSink::channel(OUTBOUND_QUEUE_CAP);
+        let (superseded, _superseded_rx) = oneshot::channel();
+        {
+            let mut st = state.write().await;
+            assert!(st.claim_connection(a, 2, &sink, false, superseded));
+            st.join(a, "room", sink, None, Role::Member);
+        }
+        let msg = SdpMessage::MuteAudio {
+            from: a,
+            room_id: "room".to_owned(),
+        };
+        assert!(check_bound_to_connection(&msg, a, "room", 2, &state)
+            .await
+            .is_ok());
+        assert!(check_bound_to_connection(&msg, a, "room", 1, &state)
+            .await
+            .is_err());
     }
 }
