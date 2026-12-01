@@ -39,6 +39,9 @@ pub(crate) enum Command {
         room_id: String,
         id: RecordingId,
     },
+    Shutdown {
+        done: oneshot::Sender<()>,
+    },
 }
 
 struct Active {
@@ -51,6 +54,8 @@ struct Controller<S: RecordingSink> {
     active: HashMap<String, Active>,
     live: HashMap<RecordingId, String>,
     finalizing: HashSet<ObjectKey>,
+    closing: bool,
+    drained: Vec<oneshot::Sender<()>>,
 }
 
 pub(crate) async fn run<S: RecordingSink>(
@@ -67,6 +72,8 @@ pub(crate) async fn run<S: RecordingSink>(
         active: HashMap::new(),
         live: HashMap::new(),
         finalizing: HashSet::new(),
+        closing: false,
+        drained: Vec::new(),
     };
     loop {
         tokio::select! {
@@ -95,11 +102,36 @@ impl<S: RecordingSink> Controller<S> {
             Command::Finalize { key, reply } => self.finalize(key, reply),
             Command::Finalized { key } => {
                 self.finalizing.remove(&key);
+                self.notify_drained();
             }
             Command::Released { room_id, id } => self.release(&room_id, id),
             Command::Ended { room_id, id } => {
                 self.live.remove(&id);
                 self.release(&room_id, id);
+                self.notify_drained();
+            }
+            Command::Shutdown { done } => self.shutdown(done),
+        }
+    }
+
+    fn shutdown(&mut self, done: oneshot::Sender<()>) {
+        self.closing = true;
+        for active in self.active.values_mut() {
+            if let Some(stop) = active.stop.take() {
+                let _ = stop.send(StopRequest {
+                    reason: RecordingStopReason::Stopped,
+                    reply: None,
+                });
+            }
+        }
+        self.drained.push(done);
+        self.notify_drained();
+    }
+
+    fn notify_drained(&mut self) {
+        if self.closing && self.live.is_empty() && self.finalizing.is_empty() {
+            for done in self.drained.drain(..) {
+                let _ = done.send(());
             }
         }
     }
@@ -112,10 +144,16 @@ impl<S: RecordingSink> Controller<S> {
             ..
         } = request;
         let refused = match action {
-            RecordingAction::Start => self
-                .start(room_id, Requester::Host(by))
-                .err()
-                .map(|_| (409, "recording: already recording")),
+            RecordingAction::Start => {
+                self.start(room_id, Requester::Host(by))
+                    .err()
+                    .map(|(error, _)| match error {
+                        RecordingError::AlreadyRecording(_) => {
+                            (409, "recording: already recording")
+                        }
+                        _ => (503, "recording: the recorder has stopped"),
+                    })
+            }
             RecordingAction::Stop => self
                 .stop(&room_id, None)
                 .err()
@@ -145,6 +183,9 @@ impl<S: RecordingSink> Controller<S> {
         room_id: String,
         requester: Requester,
     ) -> Result<(), (RecordingError, Requester)> {
+        if self.closing {
+            return Err((RecordingError::Stopped, requester));
+        }
         if self.active.contains_key(&room_id) {
             return Err((RecordingError::AlreadyRecording(room_id), requester));
         }
@@ -194,6 +235,10 @@ impl<S: RecordingSink> Controller<S> {
             .find_map(|(id, room_id)| (manifest_key(*id) == key).then_some(room_id))
         {
             let _ = reply.send(Err(RecordingError::AlreadyRecording(room_id.clone())));
+            return;
+        }
+        if self.closing {
+            let _ = reply.send(Err(RecordingError::Stopped));
             return;
         }
         if !self.finalizing.insert(key.clone()) {

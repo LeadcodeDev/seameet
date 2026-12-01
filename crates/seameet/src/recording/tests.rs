@@ -457,6 +457,29 @@ async fn rust_api_starts_and_stops() {
 }
 
 #[tokio::test]
+async fn shutdown_finalises_active_recordings() {
+    let dir = TempDir::new().unwrap();
+    let server = recorded(&dir).await;
+    let recordings = server.recordings();
+    let mut a = Peer::join(&server).await;
+    let id = server.start_recording(ROOM).await.unwrap();
+    started(&mut a).await;
+
+    timeout(
+        Duration::from_secs(5),
+        server.run_until(std::future::ready(())),
+    )
+    .await
+    .expect("run_until did not return");
+
+    assert_eq!(manifest(dir.path(), id).status, ManifestStatus::Complete);
+    assert!(matches!(
+        recordings.start(ROOM).await,
+        Err(RecordingError::Stopped)
+    ));
+}
+
+#[tokio::test]
 async fn last_participant_leaving_stops_and_finalises() {
     let dir = TempDir::new().unwrap();
     let server = recorded(&dir).await;

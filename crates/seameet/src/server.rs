@@ -26,6 +26,8 @@ use crate::recording::{
 use crate::server_event::ServerEvent;
 use crate::server_stats::ServerStats;
 
+const DEFAULT_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
 // ── Closure type aliases ─────────────────────────────────────────────
 
 type AuthFn = Box<
@@ -83,17 +85,20 @@ pub struct ConnectionHandler {
 }
 
 impl ConnectionHandler {
-    /// Drives `conn` through the SFU flow. Returns when the connection ends,
-    /// or immediately once the server has been shut down.
+    /// Drives `conn` through the SFU flow. Returns when the connection ends.
+    /// Once the server shuts down the connection is sent an error, closed and
+    /// reported as disconnected.
     pub async fn handle(&self, conn: IncomingConnection) {
         if self.shutdown.is_shutdown() {
             return;
         }
-        let run = run_connection(conn, Arc::clone(&self.state), Arc::clone(&self.hooks));
-        tokio::select! {
-            _ = run => {}
-            _ = self.shutdown.wait() => {}
-        }
+        run_connection(
+            conn,
+            Arc::clone(&self.state),
+            Arc::clone(&self.hooks),
+            self.shutdown.wait(),
+        )
+        .await
     }
 }
 
@@ -331,6 +336,7 @@ pub struct SeaMeetServerBuilder {
     auth_timeout: std::time::Duration,
     listener: bool,
     max_connections: usize,
+    shutdown_grace: std::time::Duration,
     #[cfg(feature = "system-apps")]
     system_identity_key: Option<SystemIdentityKey>,
     #[cfg(feature = "recording")]
@@ -364,6 +370,7 @@ impl SeaMeetServerBuilder {
             auth_timeout: DEFAULT_AUTH_TIMEOUT,
             listener: true,
             max_connections: crate::signaling::ws_listener::DEFAULT_MAX_CONNECTIONS,
+            shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             #[cfg(feature = "system-apps")]
             system_identity_key: None,
             #[cfg(feature = "recording")]
@@ -382,6 +389,13 @@ impl SeaMeetServerBuilder {
     /// Default: 10 000.
     pub fn max_connections(mut self, max: usize) -> Self {
         self.max_connections = max;
+        self
+    }
+
+    /// How long shutdown waits for recordings to finalise and connections to
+    /// close before aborting what remains. Default: 5 s.
+    pub fn shutdown_grace(mut self, grace: std::time::Duration) -> Self {
+        self.shutdown_grace = grace;
         self
     }
 
@@ -670,6 +684,7 @@ impl SeaMeetServerBuilder {
             handler,
             connection_fn: self.connection_fn,
             shutdown,
+            shutdown_grace: self.shutdown_grace,
             event_tx,
             udp_port,
             room_control,
@@ -686,6 +701,7 @@ pub struct SeaMeetServer {
     handler: ConnectionHandler,
     connection_fn: Option<ConnectionFn>,
     shutdown: ShutdownHandle,
+    shutdown_grace: std::time::Duration,
     event_tx: broadcast::Sender<ServerEvent>,
     udp_port: u16,
     room_control: RoomControl,
@@ -797,8 +813,10 @@ impl SeaMeetServer {
     }
 
     /// Run the accept loop until `signal` completes or shutdown is requested.
-    /// On exit the listener is dropped, every connection task and the SFU
-    /// media tasks are aborted, and the UDP reader is stopped.
+    /// On exit the listener is dropped, recordings are stopped and finalised,
+    /// and every connection is closed with an error. Whatever is still running
+    /// after the shutdown grace period is aborted, then the SFU media tasks
+    /// and the UDP reader are stopped.
     pub async fn run_until<F: Future<Output = ()>>(mut self, signal: F) {
         let mut tasks: JoinSet<()> = JoinSet::new();
         tokio::pin!(signal);
@@ -830,6 +848,22 @@ impl SeaMeetServer {
             }
         }
         self.listener = None;
+        let connections = async {
+            self.shutdown.shutdown();
+            while tasks.join_next().await.is_some() {}
+        };
+        #[cfg(feature = "recording")]
+        let drain = async {
+            tokio::join!(self.recordings.shutdown(), connections);
+        };
+        #[cfg(not(feature = "recording"))]
+        let drain = connections;
+        if tokio::time::timeout(self.shutdown_grace, drain)
+            .await
+            .is_err()
+        {
+            tracing::warn!(grace = ?self.shutdown_grace, "shutdown grace period elapsed");
+        }
         self.shutdown.shutdown();
         tasks.abort_all();
         self.handler.hooks.inner.shutdown();
@@ -1132,6 +1166,70 @@ pub(crate) mod tests {
         tokio::time::timeout(Duration::from_secs(1), handler.handle(conn))
             .await
             .expect("handle ran after shutdown");
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_closes_connections_with_an_error_and_disconnects() {
+        let server = SeaMeetServer::builder()
+            .without_listener()
+            .udp_port(0)
+            .allow_unauthenticated_joins()
+            .build()
+            .await
+            .unwrap();
+        let mut events = server.events();
+        let handler = server.connection_handler();
+        let (conn, in_tx, mut out_rx) = mock_connection();
+        let task = tokio::spawn(async move { handler.handle(conn).await });
+        join_and_expect_ready(&in_tx, &mut out_rx).await;
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            server.run_until(std::future::ready(())),
+        )
+        .await
+        .expect("run_until did not return");
+
+        let mut closed_with = None;
+        while let Some(raw) = out_rx.recv().await {
+            if let Ok(SdpMessage::Error { code, message }) = serde_json::from_str(&raw) {
+                closed_with = Some((code, message));
+            }
+        }
+        assert_eq!(
+            closed_with,
+            Some((503, crate::signaling::engine::SERVER_SHUTDOWN.to_owned()))
+        );
+        task.await.unwrap();
+        let disconnected = std::iter::from_fn(|| events.try_recv().ok())
+            .any(|e| matches!(e, ServerEvent::PeerDisconnected { .. }));
+        assert!(disconnected);
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_aborts_connections_after_the_grace_period() {
+        let server = SeaMeetServer::builder()
+            .ws_addr("127.0.0.1:0")
+            .udp_port(0)
+            .allow_unauthenticated_joins()
+            .shutdown_grace(Duration::from_millis(100))
+            .on_connection(|_conn, _handler| std::future::pending())
+            .build()
+            .await
+            .unwrap();
+        let addr = server.ws_local_addr().unwrap();
+        let shutdown = server.shutdown_handle();
+        let run = tokio::spawn(server.run());
+        let _ws = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        shutdown.shutdown();
+        tokio::time::timeout(Duration::from_secs(1), run)
+            .await
+            .expect("run did not return")
+            .unwrap();
     }
 
     #[tokio::test]

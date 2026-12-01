@@ -1195,16 +1195,21 @@ pub async fn dispatch(
 
 // ── Connection lifecycle ────────────────────────────────────────────────
 
+pub(crate) const SERVER_SHUTDOWN: &str = "server shutting down";
+
 /// Runs the full lifecycle of a single connection through the signaling engine.
 ///
 /// This is the core loop: read → parse → hooks → dispatch → cleanup.
 /// It is transport-agnostic — the caller provides an [`IncomingConnection`]
 /// obtained from any [`TransportListener`](crate::signaling::transport::TransportListener).
-pub async fn run_connection<H: SignalingHooks>(
+/// When `stop` completes the connection is sent a 503 error and closed.
+pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
     conn: IncomingConnection,
     state: Arc<RwLock<SignalingState>>,
     hooks: Arc<H>,
+    stop: F,
 ) {
+    tokio::pin!(stop);
     let IncomingConnection {
         mut reader,
         writer: tx,
@@ -1239,6 +1244,11 @@ pub async fn run_connection<H: SignalingHooks>(
     loop {
         let msg = tokio::select! {
             biased;
+            _ = &mut stop => {
+                send_error(&tx, 503, SERVER_SHUTDOWN);
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                break;
+            }
             _ = &mut join_deadline, if participant_id.is_none() => {
                 warn!("no admitted join before the join timeout — disconnecting");
                 break;
@@ -1763,7 +1773,12 @@ pub(crate) mod tests {
                 writer,
                 writer_handle: None,
             };
-            tokio::spawn(run_connection(conn, Arc::clone(state), Arc::new(hooks)));
+            tokio::spawn(run_connection(
+                conn,
+                Arc::clone(state),
+                Arc::new(hooks),
+                std::future::pending(),
+            ));
             Self { input, output }
         }
 

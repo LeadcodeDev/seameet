@@ -1163,7 +1163,7 @@ mod tests {
 
             let state = Arc::clone(&self.state);
             let hooks = Arc::clone(&self.hooks);
-            let handle = tokio::spawn(run_connection(conn, state, hooks));
+            let handle = tokio::spawn(run_connection(conn, state, hooks, std::future::pending()));
 
             (
                 TestPeer {
