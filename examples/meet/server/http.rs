@@ -3,7 +3,7 @@ use std::sync::Arc;
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use seameet::{Admission, ParticipantId, Role};
 use serde::{Deserialize, Serialize};
@@ -92,6 +92,7 @@ pub struct ParticipantDto {
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/rooms/:room_id/participants", post(create_participant))
+        .route("/healthz", get(|| async { StatusCode::OK }))
         .layer(
             CorsLayer::new()
                 .allow_origin(AllowOrigin::list(state.allowed_origins.clone()))
@@ -279,5 +280,21 @@ mod tests {
         let admission = authorize_join(&auth, "r", None).unwrap();
         assert_eq!(admission.role, Role::Host);
         assert_eq!(admission.identity, None);
+    }
+
+    #[tokio::test]
+    async fn healthz_returns_ok() {
+        use tower::ServiceExt;
+        let app = router(AppState {
+            auth: Arc::new(Fixed(AuthOutcome::Rejected("no".to_owned()))),
+            allowed_origins: Vec::new(),
+        });
+        let request = axum::http::Request::builder()
+            .method(Method::GET)
+            .uri("/healthz")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 }
