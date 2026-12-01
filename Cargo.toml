@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/seameet", "examples/meet"]
 
 [workspace.package]
-rust-version = "1.75"
+rust-version = "1.89"
 
 [workspace.dependencies]
 tokio        = { version = "1", features = ["full"] }
