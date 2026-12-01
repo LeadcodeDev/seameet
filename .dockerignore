@@ -1,5 +1,7 @@
-target/
-node_modules/
-dist/
+**/target/
+**/node_modules/
+**/dist/
+**/*.local
+**/.env*
 .git/
-.DS_Store
+**/.DS_Store

@@ -403,12 +403,15 @@ The server listens on `ws://localhost:3001` (signaling) and UDP port `10000` (me
 ```bash
 # Build and run the SFU server
 docker build -f examples/meet/server/Dockerfile -t seameet-server .
-docker run -p 3001:3001 -p 10000:10000/udp seameet-server
+docker run -p 3001:3001 -p 3002:3002 -p 10000:10000/udp \
+  -e SEAMEET_ALLOWED_ORIGINS=http://localhost:8080 seameet-server
 
 # Build and run the frontend
-docker build -f examples/meet/frontend/Dockerfile -t seameet-frontend .
-docker run -p 5173:5173 seameet-frontend
+docker build -t seameet-frontend examples/meet/frontend
+docker run -p 8080:8080 seameet-frontend
 ```
+
+Both images run as a non-root user. The server image is built with the `s3` feature and checks `GET /healthz` on port 3002; recordings go to `/var/lib/meet/recordings` unless `SEAMEET_RECORDING_DIR` is set.
 
 Environment variables for the server:
 

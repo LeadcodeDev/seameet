@@ -1,6 +1,9 @@
-FROM node:22-alpine AS build
+# Build context: examples/meet/frontend
+# docker build -t seameet-frontend examples/meet/frontend
 
-RUN corepack enable
+FROM node:24.11.1-alpine3.22 AS build
+
+RUN corepack enable && corepack prepare pnpm@10.20.0 --activate
 
 WORKDIR /app
 
@@ -9,14 +12,14 @@ RUN pnpm install --frozen-lockfile
 
 COPY . .
 ARG VITE_ICE_SERVERS=
-RUN npm run build
+RUN pnpm run build
 
 # ---
 
-FROM nginx:alpine
+FROM nginxinc/nginx-unprivileged:1.29.3-alpine3.22
 
 COPY --from=build /app/dist /usr/share/nginx/html
 COPY nginx.conf /etc/nginx/conf.d/default.conf
 COPY security-headers.conf /etc/nginx/security-headers.conf
 
-EXPOSE 80
+EXPOSE 8080
