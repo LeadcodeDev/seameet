@@ -101,7 +101,7 @@ impl<H: SignalingHooks> SignalingHooks for ClosureHooks<H> {
         sdp: &SdpMessage,
         raw: &str,
         pid: ParticipantId,
-        self_tx: &tokio::sync::mpsc::UnboundedSender<String>,
+        self_tx: &seameet_signaling::engine::WsSink,
         state: &Arc<RwLock<SignalingState>>,
     ) -> bool {
         // Snapshot room existence before dispatch for Join messages.

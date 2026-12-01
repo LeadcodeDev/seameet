@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -6,11 +7,20 @@ use std::net::SocketAddr;
 
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, warn};
 
-use crate::transport::{ConnectionReader, IncomingConnection, TransportListener};
+use crate::transport::{
+    ConnectionReader, IncomingConnection, TransportListener, WsSink, OUTBOUND_QUEUE_CAP,
+};
+
+/// Largest WebSocket message or frame accepted from a client, in bytes.
+pub const MAX_MESSAGE_SIZE: usize = 64 * 1024;
+
+/// Default cap on simultaneously open WebSocket connections.
+pub const DEFAULT_MAX_CONNECTIONS: usize = 10_000;
 
 /// How long to wait for any frame before treating the connection as dead.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -36,17 +46,16 @@ where
         &mut self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + '_>> {
         Box::pin(async move {
+            let mut deadline = tokio::time::Instant::now() + self.idle_timeout;
             loop {
-                match tokio::time::timeout(self.idle_timeout, self.stream.next()).await {
-                    // Idle timeout expired — treat as dead connection.
+                match tokio::time::timeout_at(deadline, self.stream.next()).await {
                     Err(_elapsed) => return None,
-                    // Valid text frame.
                     Ok(Some(Ok(Message::Text(t)))) => return Some(t.to_string()),
-                    // Close frame or stream exhausted.
+                    Ok(Some(Ok(Message::Pong(_)))) => {
+                        deadline = tokio::time::Instant::now() + self.idle_timeout;
+                    }
                     Ok(Some(Ok(Message::Close(_)))) | Ok(None) => return None,
-                    // Ping / Pong / Binary — reset the idle timer and loop.
                     Ok(Some(Ok(_))) => continue,
-                    // Transport error.
                     Ok(Some(Err(_))) => return None,
                 }
             }
@@ -66,6 +75,7 @@ pub struct WsListener {
     listener: TcpListener,
     handshakes: JoinSet<Option<IncomingConnection>>,
     handshake_timeout: Duration,
+    connections: Arc<Semaphore>,
 }
 
 impl WsListener {
@@ -76,7 +86,14 @@ impl WsListener {
             listener,
             handshakes: JoinSet::new(),
             handshake_timeout: HANDSHAKE_TIMEOUT,
+            connections: Arc::new(Semaphore::new(DEFAULT_MAX_CONNECTIONS)),
         })
+    }
+
+    /// Caps the number of simultaneously open connections.
+    pub fn with_max_connections(mut self, max: usize) -> Self {
+        self.connections = Arc::new(Semaphore::new(max));
+        self
     }
 
     /// Returns the local address the listener is bound to.
@@ -85,12 +102,22 @@ impl WsListener {
     }
 }
 
+fn ws_config() -> WebSocketConfig {
+    WebSocketConfig {
+        max_message_size: Some(MAX_MESSAGE_SIZE),
+        max_frame_size: Some(MAX_MESSAGE_SIZE),
+        ..WebSocketConfig::default()
+    }
+}
+
 async fn handshake(
     stream: TcpStream,
     addr: SocketAddr,
     timeout: Duration,
+    permit: OwnedSemaphorePermit,
 ) -> Option<IncomingConnection> {
-    let ws = match tokio::time::timeout(timeout, tokio_tungstenite::accept_async(stream)).await {
+    let accept = tokio_tungstenite::accept_async_with_config(stream, Some(ws_config()));
+    let ws = match tokio::time::timeout(timeout, accept).await {
         Ok(Ok(ws)) => ws,
         Ok(Err(e)) => {
             warn!(%addr, "WebSocket handshake failed: {e}");
@@ -103,13 +130,14 @@ async fn handshake(
     };
 
     let (ws_sink, ws_stream) = ws.split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let (tx, mut rx) = WsSink::channel(OUTBOUND_QUEUE_CAP);
 
     // Writer task: pumps from the mpsc channel into the WS sink, and
     // periodically sends Ping frames so the read-side idle timer does
     // not expire on live-but-quiet connections.
     let mut sink = ws_sink;
     let writer_task = tokio::spawn(async move {
+        let _permit = permit;
         let mut ping = tokio::time::interval(PING_INTERVAL);
         ping.tick().await;
         loop {
@@ -136,7 +164,7 @@ async fn handshake(
             stream: ws_stream,
             idle_timeout: IDLE_TIMEOUT,
         }),
-        writer: tx,
+        writer: tx.with_overflow_abort(writer_task.abort_handle()),
         writer_handle: Some(writer_task.abort_handle()),
     })
 }
@@ -148,7 +176,17 @@ impl TransportListener for WsListener {
                 accepted = self.listener.accept() => match accepted {
                     Ok((stream, addr)) => {
                         debug!(%addr, "new TCP connection");
-                        self.handshakes.spawn(handshake(stream, addr, self.handshake_timeout));
+                        match Arc::clone(&self.connections).try_acquire_owned() {
+                            Ok(permit) => {
+                                self.handshakes.spawn(handshake(
+                                    stream,
+                                    addr,
+                                    self.handshake_timeout,
+                                    permit,
+                                ));
+                            }
+                            Err(_) => warn!(%addr, "connection limit reached, dropping connection"),
+                        }
                     }
                     Err(e) => warn!("TCP accept error: {e}"),
                 },
@@ -195,6 +233,85 @@ mod tests {
 
         // Keep client end alive so the socket isn't closed prematurely.
         let _ = client_ws;
+    }
+
+    #[tokio::test]
+    async fn oversized_text_frame_closes_reader() {
+        let (server_io, client_io) = tokio::io::duplex(256 * 1024);
+        let server_ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            server_io,
+            Role::Server,
+            Some(ws_config()),
+        )
+        .await;
+        let mut client_ws =
+            tokio_tungstenite::WebSocketStream::from_raw_socket(client_io, Role::Client, None)
+                .await;
+        let (_server_sink, server_stream) = server_ws.split();
+        let mut reader = WsReader {
+            stream: server_stream,
+            idle_timeout: Duration::from_secs(5),
+        };
+
+        client_ws
+            .send(Message::Text("x".repeat(MAX_MESSAGE_SIZE + 1)))
+            .await
+            .unwrap();
+        assert_eq!(reader.recv().await, None);
+    }
+
+    #[tokio::test]
+    async fn client_pings_do_not_keep_reader_alive() {
+        let (server_io, client_io) = tokio::io::duplex(4096);
+        let server_ws =
+            tokio_tungstenite::WebSocketStream::from_raw_socket(server_io, Role::Server, None)
+                .await;
+        let mut client_ws =
+            tokio_tungstenite::WebSocketStream::from_raw_socket(client_io, Role::Client, None)
+                .await;
+        let (_server_sink, server_stream) = server_ws.split();
+        let mut reader = WsReader {
+            stream: server_stream,
+            idle_timeout: Duration::from_millis(200),
+        };
+
+        let pinger = tokio::spawn(async move {
+            loop {
+                if client_ws.send(Message::Ping(Vec::new())).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        let started = tokio::time::Instant::now();
+        assert_eq!(reader.recv().await, None);
+        assert!(started.elapsed() < Duration::from_millis(400));
+        pinger.abort();
+    }
+
+    #[tokio::test]
+    async fn connection_cap_defers_second_handshake() {
+        let mut listener = WsListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .with_max_connections(1);
+        let addr = listener.local_addr().unwrap();
+
+        let first = tokio::spawn(async move {
+            tokio_tungstenite::connect_async(format!("ws://{addr}"))
+                .await
+                .map(|(ws, _)| ws)
+        });
+        let conn = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("first connection is accepted");
+        assert!(conn.is_some());
+        let _first_ws = first.await.unwrap().unwrap();
+
+        let second = tokio::spawn(async move { tokio_tungstenite::connect_async(format!("ws://{addr}")).await });
+        let result = tokio::time::timeout(Duration::from_millis(500), listener.accept()).await;
+        assert!(result.is_err(), "second connection gets no handshake");
+        second.abort();
     }
 
     #[tokio::test]
