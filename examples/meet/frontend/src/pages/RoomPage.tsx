@@ -10,8 +10,32 @@ import { useRoomSession } from '@/hooks/useRoomSession'
 import { getAuthToken } from '@/lib/auth'
 import { lobbyPath } from '@/lib/roomCode'
 
-function RoomContent() {
-  const navigate = useNavigate()
+function SessionExpired({ onRelogin }: { onRelogin: () => void }) {
+  return (
+    <div className="h-dvh flex items-center justify-center bg-background">
+      <div className="max-w-md w-full p-6 rounded-lg border bg-card text-card-foreground space-y-4 text-center">
+        <div className="text-lg font-medium text-destructive">
+          Session expirée
+        </div>
+        <div className="text-sm text-muted-foreground">
+          Votre jeton d'authentification a été refusé. Reconnectez-vous
+          pour rejoindre la room.
+        </div>
+        <div className="flex gap-2 justify-center">
+          <button
+            data-testid="btn-relogin"
+            className="px-4 py-2 rounded-md bg-primary text-primary-foreground hover:bg-primary/90"
+            onClick={onRelogin}
+          >
+            Reconnexion
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function RoomContent({ onSessionExpired }: { onSessionExpired: () => void }) {
   const {
     chatMessages,
     sendChatMessage,
@@ -22,41 +46,18 @@ function RoomContent() {
     fatalError,
     recordingNotice,
     dismissRecordingNotice,
-    leave,
   } = useCall()
   const [chatOpen, setChatOpen] = useState(false)
 
   const toggleChat = useCallback(() => setChatOpen(prev => !prev), [])
 
-  // Auth was rejected by the SFU's on_authenticate hook (e.g. an integrator
-  // wired a real IAM and the JWT is expired/invalid) — bounce back to the
-  // lobby so the user can re-auth with their IdP.
-  if (fatalError && fatalError.code === 401) {
-    return (
-      <div className="h-dvh flex items-center justify-center bg-background">
-        <div className="max-w-md w-full p-6 rounded-lg border bg-card text-card-foreground space-y-4 text-center">
-          <div className="text-lg font-medium text-destructive">
-            Session expirée
-          </div>
-          <div className="text-sm text-muted-foreground">
-            Votre jeton d'authentification a été refusé. Reconnectez-vous
-            pour rejoindre la room.
-          </div>
-          <div className="flex gap-2 justify-center">
-            <button
-              data-testid="btn-relogin"
-              className="px-4 py-2 rounded-md bg-primary text-primary-foreground hover:bg-primary/90"
-              onClick={() => {
-                leave()
-                navigate(lobbyPath(roomId))
-              }}
-            >
-              Reconnexion
-            </button>
-          </div>
-        </div>
-      </div>
-    )
+  const sessionExpired = fatalError?.code === 401
+  useEffect(() => {
+    if (sessionExpired) onSessionExpired()
+  }, [sessionExpired, onSessionExpired])
+
+  if (sessionExpired) {
+    return null
   }
 
   return (
@@ -197,6 +198,8 @@ export default function RoomPage() {
     | null
 
   const [authToken, setAuthToken] = useState<string | null>(null)
+  const [sessionExpired, setSessionExpired] = useState(false)
+  const endSession = useCallback(() => setSessionExpired(true), [])
   useEffect(() => {
     let cancelled = false
     getAuthToken().then((t) => {
@@ -223,6 +226,10 @@ export default function RoomPage() {
     return <Navigate to={lobbyPath(code)} replace />
   }
 
+  if (sessionExpired) {
+    return <SessionExpired onRelogin={() => navigate(lobbyPath(code))} />
+  }
+
   if (!authToken || status !== 'ready' || !session) {
     return (
       <SessionGate
@@ -245,7 +252,7 @@ export default function RoomPage() {
         initialVideoEnabled={lobbyState?.cameraOn}
         initialE2EEEnabled={true}
       >
-        <RoomContent />
+        <RoomContent onSessionExpired={endSession} />
       </CallProvider>
     </ErrorBoundary>
   )
