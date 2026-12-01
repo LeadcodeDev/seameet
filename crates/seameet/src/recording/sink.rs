@@ -2,7 +2,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use bytes::Bytes;
-use tokio::time::sleep;
+use tokio::time::{sleep, Instant};
 
 use super::key::ObjectKey;
 
@@ -61,30 +61,31 @@ pub enum SinkError {
     Backend(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
-pub(crate) const RETRY_DELAYS: [Duration; 3] = [
-    Duration::from_millis(250),
-    Duration::from_millis(500),
-    Duration::from_secs(1),
-];
+const FIRST_RETRY_DELAY: Duration = Duration::from_millis(250);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(8);
+pub(crate) const SHORT_RETRY_BUDGET: Duration = Duration::from_millis(1750);
 
 pub(crate) async fn put_with_retry<S: RecordingSink>(
     sink: &S,
     key: &ObjectKey,
     body: Bytes,
+    budget: Duration,
 ) -> Result<(), SinkError> {
-    for delay in RETRY_DELAYS {
+    let start = Instant::now();
+    let mut delay = FIRST_RETRY_DELAY;
+    loop {
         match sink.put(key, body.clone()).await {
-            Err(SinkError::Backend(_)) => sleep(delay).await,
+            Err(SinkError::Backend(_)) if start.elapsed() + delay <= budget => {
+                sleep(delay).await;
+                delay = (delay * 2).min(MAX_RETRY_DELAY);
+            }
             other => return other,
         }
     }
-    sink.put(key, body).await
 }
 
 #[cfg(test)]
 mod tests {
-    use tokio::time::Instant;
-
     use super::*;
     use crate::recording::testing::MemorySink;
 
@@ -96,7 +97,8 @@ mod tests {
     async fn put_with_retry_tries_four_times_then_fails() {
         let sink = MemorySink::failing_after(0);
         let start = Instant::now();
-        let result = put_with_retry(&sink, &key(), Bytes::from_static(b"x")).await;
+        let result =
+            put_with_retry(&sink, &key(), Bytes::from_static(b"x"), SHORT_RETRY_BUDGET).await;
         assert!(matches!(result, Err(SinkError::Backend(_))));
         assert_eq!(sink.ops().len(), 4);
         assert!(sink.ops().iter().all(|op| op.starts_with("put ")));
@@ -104,11 +106,22 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn put_with_retry_backs_off_until_the_budget() {
+        let sink = MemorySink::failing_after(0);
+        let start = Instant::now();
+        let budget = Duration::from_secs(60);
+        let result = put_with_retry(&sink, &key(), Bytes::from_static(b"x"), budget).await;
+        assert!(matches!(result, Err(SinkError::Backend(_))));
+        assert_eq!(sink.ops().len(), 12);
+        assert_eq!(start.elapsed(), Duration::from_millis(55_750));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn put_with_retry_recovers_on_the_third_attempt() {
         let sink = MemorySink::failing_after(0);
         let body = Bytes::from_static(b"x");
         let key = key();
-        let retry = put_with_retry(&sink, &key, body.clone());
+        let retry = put_with_retry(&sink, &key, body.clone(), SHORT_RETRY_BUDGET);
         let heal = async {
             sleep(Duration::from_millis(600)).await;
             sink.heal();

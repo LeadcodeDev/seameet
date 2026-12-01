@@ -14,9 +14,9 @@ use super::finalize::finalize;
 use super::ingest::{Decrypt, Ingest, IngestOutput, RecordingMeta};
 use super::key::{manifest_key, ObjectKey};
 use super::manifest::{Manifest, ManifestStatus, RecorderInfo};
-use super::sink::RecordingSink;
+use super::sink::{put_with_retry, RecordingSink};
 use super::storage::{run_storage, StorageFailure, StorageJob};
-use super::{RecordingError, ROSTER_TICK, STORAGE_QUEUE_CAP};
+use super::{RecordingError, ROSTER_TICK, STORAGE_QUEUE_CAP, STORAGE_RETRY_BUDGET};
 use crate::apps::{AttachError, AttachedApp, SystemApps};
 use crate::domain::{AppSpec, ParticipantId, RecordingId};
 use crate::server_event::ServerEvent;
@@ -217,7 +217,7 @@ async fn supervise<S: RecordingSink>(ctx: Arc<Context<S>>, recording: Recording)
             if let Some(reply) = reply {
                 let _ = reply.send(Ok(id));
             }
-            let failure = match storage.await {
+            let (failure, found) = match storage.await {
                 Ok(Ok(Some(mut manifest))) => {
                     manifest.stop_reason = Some(reason);
                     match finalize(&*ctx.sink, manifest, false).await {
@@ -236,15 +236,16 @@ async fn supervise<S: RecordingSink>(ctx: Arc<Context<S>>, recording: Recording)
                         }
                     }
                 }
-                Ok(Ok(None)) => WORKER_STOPPED.to_owned(),
-                Ok(Err(failure)) => failure.reason,
-                Err(join) => join.to_string(),
+                Ok(Ok(None)) => (WORKER_STOPPED.to_owned(), None),
+                Ok(Err(failure)) => (failure.reason, failure.manifest),
+                Err(join) => (join.to_string(), None),
             };
             ctx.state
                 .read()
                 .await
                 .notify_hosts(&room_id, 507, STORAGE_FAILED);
-            put_failed(ctx, id, leftover, reason, &failure).await;
+            let manifest = failed_manifest(found, leftover).await;
+            put_failed(&*ctx.sink, id, manifest, reason, &failure).await;
             failed(ctx, &room_id, id, failure);
         }
         Outcome::Fail(failure) => {
@@ -255,7 +256,8 @@ async fn supervise<S: RecordingSink>(ctx: Arc<Context<S>>, recording: Recording)
                 .read()
                 .await
                 .notify_hosts(&room_id, 507, STORAGE_FAILED);
-            put_failed(ctx, id, leftover, reason, &failure).await;
+            let manifest = leftover.await.ok();
+            put_failed(&*ctx.sink, id, manifest, reason, &failure).await;
             failed(ctx, &room_id, id, failure);
         }
     }
@@ -374,14 +376,24 @@ async fn released<S>(ctx: &Context<S>, room_id: &str, id: RecordingId) {
     let _ = ctx.commands.send(Command::Released { room_id, id }).await;
 }
 
-async fn put_failed<S: RecordingSink>(
-    ctx: &Context<S>,
-    id: RecordingId,
+async fn failed_manifest(
+    found: Option<Box<Manifest>>,
     leftover: oneshot::Receiver<Manifest>,
+) -> Option<Manifest> {
+    match found {
+        Some(manifest) => Some(*manifest),
+        None => leftover.await.ok(),
+    }
+}
+
+async fn put_failed<S: RecordingSink>(
+    sink: &S,
+    id: RecordingId,
+    manifest: Option<Manifest>,
     reason: RecordingStopReason,
     failure: &str,
 ) {
-    let Ok(mut manifest) = leftover.await else {
+    let Some(mut manifest) = manifest else {
         return;
     };
     manifest.status = ManifestStatus::Failed;
@@ -391,7 +403,7 @@ async fn put_failed<S: RecordingSink>(
     let Ok(json) = serde_json::to_vec(&manifest) else {
         return;
     };
-    if let Err(error) = ctx.sink.put(&key, Bytes::from(json)).await {
+    if let Err(error) = put_with_retry(sink, &key, Bytes::from(json), STORAGE_RETRY_BUDGET).await {
         warn!(%key, %error, "failed recording manifest could not be stored");
     }
 }
@@ -465,7 +477,37 @@ fn forward(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use tokio::time::sleep;
+
     use super::*;
+    use crate::recording::testing::{recording_manifest, MemorySink};
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_manifest_is_stored_once_the_sink_recovers() {
+        let sink = MemorySink::failing_after(0);
+        let id = RecordingId::random();
+        let manifest = Some(recording_manifest(id));
+        let put = put_failed(&sink, id, manifest, RecordingStopReason::Stopped, "down");
+        let heal = async {
+            sleep(Duration::from_secs(10)).await;
+            sink.heal();
+        };
+        tokio::join!(put, heal);
+        let stored = sink.object(manifest_key(id).as_str()).unwrap();
+        let stored: Manifest = serde_json::from_slice(&stored).unwrap();
+        assert_eq!(stored.status, ManifestStatus::Failed);
+        assert_eq!(stored.failure.as_deref(), Some("down"));
+    }
+
+    #[tokio::test]
+    async fn a_finish_held_by_storage_wins_over_the_leftover() {
+        let (_tx, leftover) = oneshot::channel();
+        let manifest = recording_manifest(RecordingId::random());
+        let found = failed_manifest(Some(Box::new(manifest.clone())), leftover).await;
+        assert_eq!(found, Some(manifest));
+    }
 
     #[test]
     fn host_errors_map_to_status_codes() {

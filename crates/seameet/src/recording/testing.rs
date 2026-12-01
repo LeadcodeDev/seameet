@@ -3,9 +3,12 @@ use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use bytes::{Bytes, BytesMut};
+use uuid::Uuid;
 
 use super::key::ObjectKey;
+use super::manifest::{Manifest, ManifestStatus, RecorderInfo};
 use super::sink::{RecordingSink, SinkError, SinkWriter};
+use crate::domain::{ParticipantId, RecordingId};
 
 #[derive(Default)]
 struct State {
@@ -143,6 +146,28 @@ impl SinkWriter for MemoryWriter {
 
     async fn abort(self) -> Result<(), SinkError> {
         Ok(())
+    }
+}
+
+pub(crate) fn recording_manifest(recording_id: RecordingId) -> Manifest {
+    Manifest {
+        version: 1,
+        recording_id,
+        room_id: "r".into(),
+        status: ManifestStatus::Recording,
+        started_at: "2025-12-01T12:00:00.000Z".into(),
+        ended_at: None,
+        duration_ms: 0,
+        stop_reason: None,
+        interrupted: false,
+        recorder: RecorderInfo {
+            app_id: ParticipantId::new(Uuid::from_u128(0xaa)),
+            fingerprint: "12345".into(),
+        },
+        failure: None,
+        dropped_packets: 0,
+        tracks: Vec::new(),
+        events: Vec::new(),
     }
 }
 

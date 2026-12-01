@@ -15,7 +15,7 @@ use super::manifest::{rfc3339_millis, Manifest, ManifestStatus, Segment, Track};
 use super::opus::{
     packet_samples, read_audio_packets, stream_serial, OggOpusWriter, FRAME_SAMPLES, SAMPLES_PER_MS,
 };
-use super::sink::{put_with_retry, RecordingSink, SinkError, SinkWriter};
+use super::sink::{put_with_retry, RecordingSink, SinkError, SinkWriter, SHORT_RETRY_BUDGET};
 
 const MANIFEST_SUFFIX: &str = "/manifest.json";
 const WRITE_BATCH: usize = 64 * 1024;
@@ -267,7 +267,13 @@ pub(crate) async fn finalize<S: RecordingSink>(
             .map(|start| rfc3339_millis(start + Duration::from_millis(manifest.duration_ms)));
     }
     let json = serde_json::to_vec(&manifest)?;
-    put_with_retry(sink, &manifest_key(id), Bytes::from(json)).await?;
+    put_with_retry(
+        sink,
+        &manifest_key(id),
+        Bytes::from(json),
+        SHORT_RETRY_BUDGET,
+    )
+    .await?;
     delete_parts(sink, &manifest).await;
     Ok(manifest)
 }
