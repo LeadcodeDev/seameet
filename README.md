@@ -246,8 +246,8 @@ We assume four kinds of adversary and design accordingly:
 |---|---|---|---|
 | External attacker | Join a room they don't own; flood the SFU. | `build()` refuses to start without an auth policy; `on_rate_check` hook available. | Implement `on_authenticate` (JWT, OAuth, …) and `on_rate_check`. Terminate TLS upstream. |
 | Malicious peer | Impersonate another participant, inject media frames. | E2EE AAD binds frames to a `sender_id` (cross-sender forgery fails). | Verify safety numbers out-of-band when the threat is real. |
-| Honest-but-curious SFU operator | Read media; build a social graph. | Media is E2EE (AES-256-GCM, ECDH P-256, HKDF ratchet). | Enable E2EE in the client. Understand metadata leakage (below). |
-| Compromised signaling / MITM | Substitute peers' E2EE public keys. | Safety numbers (SHA-256 of pinned public keys) computed client-side. | Surface safety numbers in your UI and require user verification for high-stakes calls. |
+| Honest-but-curious SFU operator | Read media; build a social graph. | Media is E2EE (AES-256-GCM, ECDH P-256, DH ratchet every 2 minutes). | Enable E2EE in the client. Understand metadata leakage (below). |
+| Compromised signaling / MITM | Substitute peers' E2EE public keys. | Each ECDH key is signed by a per-session ECDSA identity key; safety numbers (SHA-256 of both identity keys) are computed client-side and stay stable across rotations. | Surface safety numbers in your UI and require user verification for high-stakes calls. |
 
 ### What E2EE protects — and what it doesn't
 
@@ -263,24 +263,24 @@ We assume four kinds of adversary and design accordingly:
 ### Known limits to document to your users
 
 - **Insider impersonation.** All peers in a room share the same symmetric `senderKey` per participant. A peer who obtains another peer's key (e.g. via a compromised endpoint) can encrypt frames that pass MAC validation. There is no per-frame signing key today; this is a deliberate design choice we may revisit.
-- **Key rotation grace window.** When a peer leaves, the rotation is best-effort with a 5-second window during which in-flight frames remain decryptable.
+- **No rotation on leave.** A departing peer is not rotated out immediately: the DH ratchet every 2 minutes provides forward secrecy. At each rotation the new key is sent to every room member, media switches to it 1.5 s later, and the previous key is dropped 5 s after that.
 - **No rotation on join.** A joining peer cannot decrypt past frames (they never had the old key) but is not given a fresh key generation; rotation happens on the regular DH ratchet (every 2 minutes) instead.
-- **E2EE is opt-in in the demo.** The lobby toggle defaults to off so first-time users can troubleshoot media issues without crypto in the way; flip the default before shipping to end users.
+- **E2EE is forced on in the demo.** The lobby enables it for every participant and the example server calls `require_e2ee(true)`, which only checks that each participant announced a well-formed key: the SFU cannot see whether media is encrypted.
 
 ## Production checklist
 
 Use this list before exposing seameet to anyone outside your local machine.
 
 - [ ] **Authentication.** Implement `on_authenticate` to verify a real token (JWT, OAuth introspection, your session store). Treat `allow_unauthenticated_joins()` as `--dangerous-dev-mode`.
-- [ ] **Rate limiting.** Implement `on_rate_check`. The example uses an in-memory token bucket that does not survive restarts and does not coordinate across instances — wire it to Redis or your existing limiter in production.
+- [ ] **Rate limiting.** Implement `on_rate_check`. The example uses an in-memory fixed-window counter (200 messages per second per participant) that does not survive restarts and does not coordinate across instances — wire it to Redis or your existing limiter in production.
 - [ ] **TLS termination upstream.** seameet listens in plain `ws://`. Put nginx, Caddy, or your cloud load balancer in front and serve `wss://`. Forward the original client IP via `X-Forwarded-For` for your auth/rate-limit logic.
 - [ ] **CORS & origin validation.** Restrict the WebSocket Origin header at the reverse proxy.
-- [ ] **Bound the SDP / ICE size at the proxy.** seameet does not yet enforce a hard maximum on offer/answer payloads — cap WebSocket frame size in your proxy.
+- [ ] **Message size.** seameet rejects WebSocket messages over 64 KiB, caps chat content at 8 KiB and closes connections whose outbound queue overflows; cap request sizes at the proxy as well.
 - [ ] **Audit trail.** Subscribe to `server.events()` and ship the stream to your log aggregator. Track `AuthRejected`, `RateLimited`, `PeerConnected`, `RoomCreated`/`Destroyed` at minimum.
 - [ ] **Logging hygiene.** Set `RUST_LOG` to `info` or higher in production. Tokens may appear in `warn`-level logs when rejected; redact them in your log pipeline if you cannot lower the level.
-- [ ] **Public IP / NAT.** Set `PUBLIC_IP` if the host is behind NAT, or ICE will fail for some peers.
+- [ ] **Public IP / NAT.** Call `host_ip(...)` and, behind NAT, `public_ip(...)` on the builder, or ICE will fail for remote peers. The library reads no environment variable; the example maps `HOST_IP` and `PUBLIC_IP` to these calls.
 - [ ] **Resource ceilings.** seameet enforces per-room limits (`max_room_members`, `max_chat_history`); plan a global ceiling on the number of rooms at the application layer.
-- [ ] **E2EE on by default** for end-user-facing deployments. The example's lobby toggle ships off — flip it.
+- [ ] **E2EE on by default** for end-user-facing deployments, as the example does.
 - [ ] **Safety-number UX.** Decide whether your users need to verify safety numbers and surface them prominently if so.
 
 ## Demo app
@@ -290,9 +290,8 @@ A complete video-conferencing application lives in `examples/meet/` with a React
 ### Development
 
 ```bash
-# Start the SFU server (uses features = ["sfu", "tungstenite"])
-cd examples/meet/server
-cargo run
+# Start the SFU server (from the repository root)
+cargo run -p meet
 
 # In another terminal, start the frontend dev server
 cd examples/meet/frontend
@@ -352,5 +351,3 @@ seameet = { version = "0.1", features = ["sfu", "opus-ffi", "vp8-ffi"] }
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option.
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in seameet by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
-
-claude --resume "seameet-security-audit"

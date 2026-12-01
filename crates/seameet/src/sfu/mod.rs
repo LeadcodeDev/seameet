@@ -1,3 +1,11 @@
+//! Selective forwarding unit behind `SeaMeetServer`.
+//!
+//! One UDP socket serves every participant: `media::udp_reader` routes each
+//! datagram to the media task of the `Rtc` that accepts it, and each media
+//! task (`media::run_media`) forwards the RTP it receives to the other
+//! participants of its room, announcing per-source mids with `source_routed`.
+//! [`SfuServer`] implements the signaling hooks that create those tasks.
+
 pub mod media;
 
 pub use media::{PeerCmd, Peers, RouteTable, SfuPeer};
