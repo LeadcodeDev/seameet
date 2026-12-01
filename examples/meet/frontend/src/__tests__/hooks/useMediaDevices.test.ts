@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { renderHook, act } from '@testing-library/react'
 import { useMediaDevices } from '@/hooks/useMediaDevices'
+import { createMockStream } from '../mocks/mock-media'
 
 // ── Helpers ─────────────────────────────────────────────────────────────
 
@@ -106,6 +107,57 @@ describe('useMediaDevices', () => {
     expect(result.current.localStream).toBeNull()
 
     navigator.mediaDevices.getUserMedia = originalGUM
+  })
+
+  it('keeps the microphone when the camera is unavailable (#41)', async () => {
+    const originalGUM = navigator.mediaDevices.getUserMedia
+    navigator.mediaDevices.getUserMedia = vi.fn(async (c?: MediaStreamConstraints) => {
+      if (c?.video) throw new Error('NotFoundError')
+      return createMockStream(['audio']) as unknown as MediaStream
+    })
+
+    try {
+      const { result } = renderHook(() => useMediaDevices({ initialAudioEnabled: true, initialVideoEnabled: true }))
+      await flush()
+
+      expect(result.current.error).toBeNull()
+      expect(result.current.localStream?.getAudioTracks()).toHaveLength(1)
+      expect(result.current.localStream?.getVideoTracks()).toHaveLength(0)
+      expect(result.current.videoEnabled).toBe(false)
+      expect(result.current.audioEnabled).toBe(true)
+
+      let videoOn = true
+      await act(async () => {
+        videoOn = await result.current.toggleVideo()
+      })
+      expect(videoOn).toBe(false)
+      expect(result.current.videoEnabled).toBe(false)
+    } finally {
+      navigator.mediaDevices.getUserMedia = originalGUM
+    }
+  })
+
+  it('adds a camera track when video is turned on later (#41)', async () => {
+    const originalGUM = navigator.mediaDevices.getUserMedia
+    let cameraAvailable = false
+    navigator.mediaDevices.getUserMedia = vi.fn(async (c?: MediaStreamConstraints) => {
+      if (c?.video && !cameraAvailable) throw new Error('NotReadableError')
+      return createMockStream(c?.audio ? ['audio'] : ['video']) as unknown as MediaStream
+    })
+
+    try {
+      const { result } = renderHook(() => useMediaDevices())
+      await flush()
+      cameraAvailable = true
+
+      await act(async () => {
+        await result.current.toggleVideo()
+      })
+      expect(result.current.videoEnabled).toBe(true)
+      expect(result.current.localStream?.getVideoTracks()).toHaveLength(1)
+    } finally {
+      navigator.mediaDevices.getUserMedia = originalGUM
+    }
   })
 
   it('concurrent acquire returns same stream', async () => {
