@@ -8,8 +8,7 @@ name = "meet"
 path = "server/main.rs"
 
 [dependencies]
-seameet             = { path = "../../crates/seameet", features = ["tungstenite", "sfu"] }
-seameet-core        = { path = "../../crates/seameet-core" }
+seameet             = { path = "../../crates/seameet", features = ["sfu"] }
 tokio               = { workspace = true }
 tracing             = { workspace = true }
 tracing-subscriber  = { version = "0.3", features = ["env-filter"] }

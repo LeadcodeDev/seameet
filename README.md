@@ -33,17 +33,17 @@ seameet implements the SFU approach. The signaling layer (offer/answer, ICE, mut
 
 ## Architecture
 
-seameet is organized as a Cargo workspace of 7 crates, each with a single responsibility:
+seameet is a single crate organized in modules, each with a single responsibility:
 
-| Crate               | Role                                                                                                             |
+| Module              | Role                                                                                                             |
 | ------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| `seameet-core`      | Shared types, traits, and errors (`ParticipantId`, `TrackId`, `RoomEvent`, `Processor`, `Encoder`/`Decoder`)     |
-| `seameet-signaling` | WebSocket signaling engine — dispatches join, offer/answer, ICE candidates, mute/unmute, E2EE key exchange, chat |
-| `seameet-rtp`       | RTP/RTCP packet parsing and serialization                                                                        |
-| `seameet-codec`     | Audio/video codecs: Opus encoder/decoder, VP8 encoder/decoder, passthrough mode                                  |
-| `seameet-pipeline`  | Inbound/outbound media pipelines with composable `ProcessorChain`s, wraps `str0m` PeerConnections                |
-| `seameet-sfu`       | SFU server logic — receives streams and selectively forwards them to other peers                                 |
-| `seameet`           | Public facade crate — re-exports the full API behind feature flags                                               |
+| `seameet::domain`   | Shared types, traits, and errors (`ParticipantId`, `TrackId`, `RoomEvent`, `Processor`, `Encoder`/`Decoder`)     |
+| `seameet::signaling`| WebSocket signaling engine — dispatches join, offer/answer, ICE candidates, mute/unmute, E2EE key exchange, chat |
+| `seameet::rtp`      | RTP/RTCP packet parsing and serialization                                                                        |
+| `seameet::codec`    | Audio/video codecs: Opus encoder/decoder, VP8 encoder/decoder, passthrough mode                                  |
+| `seameet::pipeline` | Inbound/outbound media pipelines with composable `ProcessorChain`s, wraps `str0m` PeerConnections                |
+| `seameet::sfu`      | SFU server logic — receives streams and selectively forwards them to other peers (`sfu` feature)                 |
+| `seameet`           | Crate root — re-exports the public API and hosts the high-level `Room` facade                                    |
 
 ```
 ┌────────────────────────────────────────────────────────────────────┐
@@ -324,12 +324,12 @@ Environment variables for the server:
 
 ## Feature flags
 
-The `seameet` facade crate uses feature flags to keep the dependency tree lean:
+The `seameet` crate uses feature flags to keep the dependency tree lean:
 
 | Flag          | Default | What it enables                                       |
 | ------------- | ------- | ----------------------------------------------------- |
 | `tungstenite` | yes     | WebSocket signaling transport via `tokio-tungstenite` |
-| `sfu`         | no      | `SeaMeetServer` builder and the `seameet-sfu` crate   |
+| `sfu`         | no      | `SeaMeetServer` builder and the `seameet::sfu` module (implies `tungstenite`) |
 | `opus-ffi`    | no      | Native Opus encoder/decoder through FFI bindings      |
 | `vp8-ffi`     | no      | Native VP8 encoder/decoder through FFI bindings       |
 

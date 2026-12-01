@@ -3,7 +3,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
-use seameet_core::ParticipantId;
+use seameet::ParticipantId;
 use serde::Deserialize;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};

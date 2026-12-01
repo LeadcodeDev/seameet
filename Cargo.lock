@@ -849,7 +849,6 @@ dependencies = [
  "jsonwebtoken",
  "reqwest",
  "seameet",
- "seameet-core",
  "serde",
  "serde_json",
  "tokio",
@@ -1457,99 +1456,22 @@ dependencies = [
 name = "seameet"
 version = "0.1.0"
 dependencies = [
- "seameet-codec",
- "seameet-core",
- "seameet-pipeline",
- "seameet-rtp",
- "seameet-sfu",
- "seameet-signaling",
- "tokio",
- "tokio-stream",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "seameet-codec"
-version = "0.1.0"
-dependencies = [
  "audiopus",
- "seameet-core",
- "thiserror 1.0.69",
- "tracing",
- "vpx",
-]
-
-[[package]]
-name = "seameet-core"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror 1.0.69",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "seameet-pipeline"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "rand 0.8.5",
- "ringbuf",
- "seameet-codec",
- "seameet-core",
- "seameet-rtp",
- "str0m",
- "thiserror 1.0.69",
- "tokio",
- "tokio-stream",
- "tracing",
-]
-
-[[package]]
-name = "seameet-rtp"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "rand 0.8.5",
- "ringbuf",
- "seameet-core",
- "thiserror 1.0.69",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "seameet-sfu"
-version = "0.1.0"
-dependencies = [
  "bytes",
  "dashmap",
- "seameet-core",
- "seameet-signaling",
+ "futures-util",
+ "rand 0.8.5",
+ "ringbuf",
  "serde",
  "serde_json",
  "str0m",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "seameet-signaling"
-version = "0.1.0"
-dependencies = [
- "futures-util",
- "seameet-core",
- "serde",
- "serde_json",
  "thiserror 1.0.69",
  "tokio",
+ "tokio-stream",
  "tokio-tungstenite",
  "tracing",
  "uuid",
+ "vpx",
 ]
 
 [[package]]

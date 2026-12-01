@@ -1,15 +1,6 @@
 [workspace]
 resolver = "2"
-members = [
-    "crates/seameet-core",
-    "crates/seameet-signaling",
-    "crates/seameet-rtp",
-    "crates/seameet-codec",
-    "crates/seameet-pipeline",
-    "crates/seameet-sfu",
-    "crates/seameet",
-    "examples/meet",
-]
+members = ["crates/seameet", "examples/meet"]
 
 [workspace.package]
 rust-version = "1.75"

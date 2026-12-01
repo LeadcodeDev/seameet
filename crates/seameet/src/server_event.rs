@@ -1,4 +1,4 @@
-use seameet_core::ParticipantId;
+use crate::domain::ParticipantId;
 
 /// Events emitted by [`super::SeaMeetServer`] during its lifetime.
 ///

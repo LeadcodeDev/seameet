@@ -53,11 +53,19 @@
 //! # }
 //! ```
 
+pub mod codec;
+pub mod domain;
+pub mod pipeline;
 pub mod room;
+pub mod rtp;
+pub mod signaling;
+
+#[cfg(feature = "sfu")]
+pub mod sfu;
 
 // ── Core types ──────────────────────────────────────────────────────────
 
-pub use seameet_core::{
+pub use crate::domain::{
     EncodedAudio, EncodedVideo, ParticipantId, PcmFrame, RoomEvent, SeaMeetError, TrackDirection,
     TrackHandle, TrackId, VideoFrame, VideoTrackKind,
 };
@@ -65,41 +73,38 @@ pub use uuid::Uuid;
 
 // ── Traits ──────────────────────────────────────────────────────────────
 
-pub use seameet_core::{AudioSource, Decoder, Encoder, Processor, ProcessorHint, VideoSource};
+pub use crate::domain::{AudioSource, Decoder, Encoder, Processor, ProcessorHint, VideoSource};
 
 // ── Codec implementations ───────────────────────────────────────────────
 
-pub use seameet_codec::{
+pub use crate::codec::{
     AudioPassthrough, OpusDecoder, OpusEncoder, OpusEncoderConfig, Vp8Decoder, Vp8Encoder,
     Vp8EncoderConfig,
 };
-pub use seameet_core::Passthrough;
+pub use crate::domain::Passthrough;
 
 // ── Signaling ───────────────────────────────────────────────────────────
 
-pub use seameet_signaling::engine::{
+pub use crate::signaling::engine::{
     dispatch as signaling_dispatch, run_connection, NoopHooks, SignalingHooks, SignalingState,
     Room as SignalingRoom, Member, WsSink,
 };
-pub use seameet_signaling::transport::{ConnectionReader, IncomingConnection, TransportListener};
-pub use seameet_signaling::{SdpMessage, SignalingBackend};
+pub use crate::signaling::transport::{ConnectionReader, IncomingConnection, TransportListener};
+pub use crate::signaling::{SdpMessage, SignalingBackend};
 
 #[cfg(feature = "tungstenite")]
-pub use seameet_signaling::{WsSignaling, WsSignalingConfig};
+pub use crate::signaling::{WsSignaling, WsSignalingConfig};
 #[cfg(feature = "tungstenite")]
-pub use seameet_signaling::ws_listener::WsListener;
+pub use crate::signaling::ws_listener::WsListener;
 
 // ── Pipeline (low-level escape hatch) ───────────────────────────────────
 
-pub use seameet_pipeline::{
+pub use crate::pipeline::{
     InboundPipeline, MediaKind, Mid, OutboundPipeline, PeerCmd, PeerConnection, PeerEvent,
     ProcessorChain,
 };
 
 // ── SFU ───────────────────────────────────────────────────────────────
-
-#[cfg(feature = "sfu")]
-pub use seameet_sfu as sfu;
 
 #[cfg(feature = "sfu")]
 pub mod server;
