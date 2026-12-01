@@ -320,7 +320,8 @@ Environment variables for the server:
 | Variable             | Default                | Description                                                                                  |
 | -------------------- | ---------------------- | -------------------------------------------------------------------------------------------- |
 | `UDP_PORT`           | `10000`                | UDP port for RTP media                                                                       |
-| `PUBLIC_IP`          | auto-detect            | Public IP for ICE candidates (required behind NAT)                                           |
+| `PUBLIC_IP`          | unset                  | Public IP for ICE candidates (required behind NAT)                                           |
+| `HOST_IP`            | auto-detect            | Local IP advertised as the ICE host candidate. The example detects the outbound interface when unset; the library itself never does |
 | `SEAMEET_AUTH_TOKEN` | unset                  | Shared secret checked on `POST /rooms/:id/participants` and on the WebSocket `Join`. **If unset and no JWKS is configured, the server starts in OPEN mode.** |
 | `RUST_LOG`           | `meet=info,str0m=warn` | Log filter                                                                                   |
 

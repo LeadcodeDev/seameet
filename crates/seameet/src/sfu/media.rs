@@ -1333,16 +1333,6 @@ pub fn patch_sdp_directions(sdp: &str) -> String {
     result
 }
 
-pub async fn local_ip() -> std::net::IpAddr {
-    let socket = UdpSocket::bind("0.0.0.0:0")
-        .await
-        .expect("bind temp socket");
-    let _ = socket.connect("8.8.8.8:80").await;
-    socket
-        .local_addr()
-        .map(|a| a.ip())
-        .unwrap_or_else(|_| std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
-}
 
 #[cfg(test)]
 mod tests {

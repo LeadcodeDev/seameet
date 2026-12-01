@@ -250,6 +250,8 @@ impl<H: SignalingHooks> SignalingHooks for ClosureHooks<H> {
 pub struct SeaMeetServerBuilder {
     ws_addr: String,
     udp_port: u16,
+    udp_bind_ip: Option<IpAddr>,
+    host_ip: Option<IpAddr>,
     public_ip: Option<IpAddr>,
     bwe_kbps: Option<u32>,
     auth_fn: Option<AuthFn>,
@@ -271,6 +273,8 @@ impl SeaMeetServerBuilder {
         Self {
             ws_addr: "0.0.0.0:3001".to_owned(),
             udp_port: 10000,
+            udp_bind_ip: None,
+            host_ip: None,
             public_ip: None,
             bwe_kbps: None,
             auth_fn: None,
@@ -308,6 +312,21 @@ impl SeaMeetServerBuilder {
         self
     }
 
+    /// Address the UDP media socket binds to. Default: `0.0.0.0`.
+    pub fn udp_bind_ip(mut self, ip: IpAddr) -> Self {
+        self.udp_bind_ip = Some(ip);
+        self
+    }
+
+    /// Local address advertised as the ICE host candidate. Default: the
+    /// `udp_bind_ip` when it is a specific address, otherwise `127.0.0.1`.
+    pub fn host_ip(mut self, ip: IpAddr) -> Self {
+        self.host_ip = Some(ip);
+        self
+    }
+
+    /// Public address advertised as an extra ICE candidate, for a server
+    /// behind NAT. The library never reads it from the environment.
     pub fn public_ip(mut self, ip: IpAddr) -> Self {
         self.public_ip = Some(ip);
         self
@@ -435,11 +454,13 @@ impl SeaMeetServerBuilder {
             );
         }
 
+        let defaults = SfuConfig::default();
         let sfu_config = SfuConfig {
             udp_port: self.udp_port,
+            udp_bind_ip: self.udp_bind_ip.unwrap_or(defaults.udp_bind_ip),
+            host_ip: self.host_ip,
             public_ip: self.public_ip,
             bwe_kbps: self.bwe_kbps,
-            ..Default::default()
         };
 
         let sfu = SfuServer::new(sfu_config).await?;
