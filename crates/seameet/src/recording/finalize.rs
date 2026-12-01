@@ -350,6 +350,9 @@ pub(crate) async fn finalize_from_key<S: RecordingSink>(
         return Err(FinalizeError::NotAManifest(key.to_string()));
     }
     let manifest: Manifest = serde_json::from_slice(&sink.get(key).await?)?;
+    if manifest_key(manifest.recording_id) != *key {
+        return Err(FinalizeError::NotAManifest(key.to_string()));
+    }
     match manifest.status {
         ManifestStatus::Complete => {
             delete_parts(sink, &manifest).await;
@@ -839,6 +842,26 @@ mod tests {
             finalize_from_key(&sink, &key).await,
             Err(FinalizeError::NotAManifest(k)) if k == "r/parts/x.opus"
         ));
+    }
+
+    #[tokio::test]
+    async fn finalize_from_key_rejects_a_manifest_stored_under_another_id() {
+        let sink = MemorySink::default();
+        let victim = RecordingId::random();
+        let forged = RecordingId::random();
+        let m = two_speakers(&sink, victim).await;
+        let key = manifest_key(forged);
+        sink.put(&key, Bytes::from(serde_json::to_vec(&m).unwrap()))
+            .await
+            .unwrap();
+        let before = sink.ops().len();
+        assert!(matches!(
+            finalize_from_key(&sink, &key).await,
+            Err(FinalizeError::NotAManifest(k)) if k == key.as_str()
+        ));
+        assert_eq!(sink.ops().len(), before);
+        assert!(!parts(&sink, victim).is_empty());
+        assert!(sink.object(manifest_key(victim).as_str()).is_none());
     }
 
     #[tokio::test]
