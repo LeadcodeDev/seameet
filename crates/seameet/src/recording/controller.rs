@@ -4,9 +4,9 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
 use super::finalize::finalize_from_key;
-use super::key::{manifest_key, ObjectKey};
+use super::key::{manifest_key, recording_prefix, ObjectKey};
 use super::manifest::Manifest;
-use super::sink::RecordingSink;
+use super::sink::{RecordingSink, SinkError};
 use super::supervisor::{self, Context, Recording, Requester, StopRequest};
 use super::RecordingError;
 use crate::domain::{ParticipantId, RecordingId};
@@ -30,6 +30,13 @@ pub(crate) enum Command {
     },
     Finalized {
         key: ObjectKey,
+    },
+    List {
+        reply: Reply<Vec<Manifest>>,
+    },
+    Delete {
+        id: RecordingId,
+        reply: Reply<()>,
     },
     Released {
         room_id: String,
@@ -104,6 +111,13 @@ impl<S: RecordingSink> Controller<S> {
                 self.finalizing.remove(&key);
                 self.notify_drained();
             }
+            Command::List { reply } => {
+                let sink = Arc::clone(&self.ctx.sink);
+                tokio::spawn(async move {
+                    let _ = reply.send(list(&*sink).await.map_err(RecordingError::from));
+                });
+            }
+            Command::Delete { id, reply } => self.delete(id, reply),
             Command::Released { room_id, id } => self.release(&room_id, id),
             Command::Ended { room_id, id } => {
                 self.live.remove(&id);
@@ -228,23 +242,28 @@ impl<S: RecordingSink> Controller<S> {
             .map_err(|request| (not_recording(), request.reply))
     }
 
-    fn finalize(&mut self, key: ObjectKey, reply: Reply<Manifest>) {
-        if let Some(room_id) = self
+    fn claim<T>(&mut self, key: &ObjectKey, reply: Reply<T>) -> Option<Reply<T>> {
+        let refused = if let Some(room_id) = self
             .live
             .iter()
-            .find_map(|(id, room_id)| (manifest_key(*id) == key).then_some(room_id))
+            .find_map(|(id, room_id)| (manifest_key(*id) == *key).then_some(room_id))
         {
-            let _ = reply.send(Err(RecordingError::AlreadyRecording(room_id.clone())));
+            RecordingError::AlreadyRecording(room_id.clone())
+        } else if self.closing {
+            RecordingError::Stopped
+        } else if !self.finalizing.insert(key.clone()) {
+            RecordingError::Busy(key.clone())
+        } else {
+            return Some(reply);
+        };
+        let _ = reply.send(Err(refused));
+        None
+    }
+
+    fn finalize(&mut self, key: ObjectKey, reply: Reply<Manifest>) {
+        let Some(reply) = self.claim(&key, reply) else {
             return;
-        }
-        if self.closing {
-            let _ = reply.send(Err(RecordingError::Stopped));
-            return;
-        }
-        if !self.finalizing.insert(key.clone()) {
-            let _ = reply.send(Err(RecordingError::Busy(key)));
-            return;
-        }
+        };
         let sink = Arc::clone(&self.ctx.sink);
         let commands = self.ctx.commands.clone();
         let target = key.clone();
@@ -258,4 +277,43 @@ impl<S: RecordingSink> Controller<S> {
             let _ = reply.send(result);
         });
     }
+
+    fn delete(&mut self, id: RecordingId, reply: Reply<()>) {
+        let key = manifest_key(id);
+        let Some(reply) = self.claim(&key, reply) else {
+            return;
+        };
+        let sink = Arc::clone(&self.ctx.sink);
+        let commands = self.ctx.commands.clone();
+        tokio::spawn(async move {
+            let job = tokio::spawn(async move { sink.delete_prefix(&recording_prefix(id)).await });
+            let result = match job.await {
+                Ok(result) => result.map_err(RecordingError::from),
+                Err(_) => Err(RecordingError::Stopped),
+            };
+            let _ = commands.send(Command::Finalized { key }).await;
+            let _ = reply.send(result);
+        });
+    }
+}
+
+async fn list<S: RecordingSink>(sink: &S) -> Result<Vec<Manifest>, SinkError> {
+    let mut manifests = Vec::new();
+    for prefix in sink.list_prefixes().await? {
+        let Ok(key) = ObjectKey::new(&format!("{prefix}/manifest.json")) else {
+            continue;
+        };
+        let bytes = match sink.get(&key).await {
+            Ok(bytes) => bytes,
+            Err(SinkError::NotFound(_)) => continue,
+            Err(e) => return Err(e),
+        };
+        if let Ok(manifest) = serde_json::from_slice::<Manifest>(&bytes) {
+            if manifest_key(manifest.recording_id) == key {
+                manifests.push(manifest);
+            }
+        }
+    }
+    manifests.sort_by(|a, b| a.started_at.cmp(&b.started_at));
+    Ok(manifests)
 }

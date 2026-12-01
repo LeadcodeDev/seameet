@@ -27,6 +27,8 @@ pub trait RecordingSink: Send + Sync + 'static {
         key: &ObjectKey,
     ) -> impl Future<Output = Result<Self::Writer, SinkError>> + Send;
 
+    fn list_prefixes(&self) -> impl Future<Output = Result<Vec<ObjectKey>, SinkError>> + Send;
+
     /// Removes every object under `{prefix}/`; a missing prefix is `Ok`.
     fn delete_prefix(
         &self,

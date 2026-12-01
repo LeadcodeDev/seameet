@@ -67,8 +67,9 @@ pub enum RecordingError {
     /// The room is not being recorded.
     #[error("room {0} is not being recorded")]
     NotRecording(String),
-    /// Another finalisation of the recording at this manifest key is running.
-    #[error("recording {0} is already being finalised")]
+    /// Another finalisation or deletion of the recording at this manifest key
+    /// is running.
+    #[error("recording {0} is already being finalised or deleted")]
     Busy(ObjectKey),
     /// Storage failure.
     #[error(transparent)]
@@ -124,6 +125,14 @@ impl Recordings {
     pub async fn finalize(&self, manifest_key: &str) -> Result<Manifest, RecordingError> {
         let key = ObjectKey::new(manifest_key)?;
         self.request(|reply| Command::Finalize { key, reply }).await
+    }
+
+    pub async fn list(&self) -> Result<Vec<Manifest>, RecordingError> {
+        self.request(|reply| Command::List { reply }).await
+    }
+
+    pub async fn delete(&self, id: RecordingId) -> Result<(), RecordingError> {
+        self.request(|reply| Command::Delete { id, reply }).await
     }
 
     pub(crate) async fn shutdown(&self) {

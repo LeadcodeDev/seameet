@@ -141,6 +141,28 @@ impl RecordingSink for FsSink {
         })
     }
 
+    async fn list_prefixes(&self) -> Result<Vec<ObjectKey>, SinkError> {
+        let mut entries = match fs::read_dir(&self.root).await {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(backend(e)),
+        };
+        let mut prefixes = Vec::new();
+        while let Some(entry) = entries.next_entry().await.map_err(backend)? {
+            if !entry.file_type().await.map_err(backend)?.is_dir() {
+                continue;
+            }
+            if let Some(key) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| ObjectKey::new(name).ok())
+            {
+                prefixes.push(key);
+            }
+        }
+        Ok(prefixes)
+    }
+
     async fn delete_prefix(&self, prefix: &ObjectKey) -> Result<(), SinkError> {
         match fs::remove_dir_all(self.path(prefix)).await {
             Ok(()) => Ok(()),
@@ -218,6 +240,23 @@ mod tests {
         assert_eq!(sync_stop(&root, existing), dir.path());
         let existing = existing_ancestor(dir.path()).await.unwrap();
         assert_eq!(sync_stop(dir.path(), existing), dir.path());
+    }
+
+    #[tokio::test]
+    async fn lists_top_level_prefixes_only() {
+        let dir = TempDir::new().unwrap();
+        let sink = FsSink::new(dir.path().join("rec"));
+        assert!(sink.list_prefixes().await.unwrap().is_empty());
+        for key in ["a/manifest.json", "a/parts/p-0/00000.opus", "b/x", "top"] {
+            let key = ObjectKey::new(key).unwrap();
+            sink.put(&key, Bytes::from_static(b"x")).await.unwrap();
+        }
+        let mut listed = sink.list_prefixes().await.unwrap();
+        listed.sort();
+        assert_eq!(
+            listed,
+            [ObjectKey::new("a").unwrap(), ObjectKey::new("b").unwrap()]
+        );
     }
 
     #[tokio::test]
