@@ -1136,6 +1136,11 @@ pub async fn run_connection<H: SignalingHooks>(
             continue;
         }
 
+        if matches!(&sdp, SdpMessage::Leave { .. }) {
+            info!(participant = %pid, room = %joined_room, "leave: closing connection");
+            break;
+        }
+
         // Disarm the E2EE deadline as soon as we hear a public key from
         // this connection — the WS is bound to the participant, so any
         // `e2ee_public_key` arriving here originates from this peer.

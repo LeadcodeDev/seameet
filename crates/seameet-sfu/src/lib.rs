@@ -1514,6 +1514,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_explicit_leave_runs_disconnect_cleanup() {
+        let ctx = TestCtx::new().await;
+        let (mut a, _ha) = ctx.connect_peer();
+        let (mut b, _hb) = ctx.connect_peer();
+        join_and_register(&ctx, &mut a, pid(1), "r").await;
+        join_and_register(&ctx, &mut b, pid(2), "r").await;
+        b.drain().await;
+
+        a.send(&SdpMessage::Leave {
+            participant: pid(1),
+            room_id: "r".into(),
+        });
+
+        let remaining = loop {
+            if let SdpMessage::RoomStatus { participants, .. } = b.recv().await {
+                break participants;
+            }
+        };
+        assert_eq!(remaining.iter().map(|p| p.id).collect::<Vec<_>>(), vec![pid(2)]);
+
+        let rooms = ctx.hooks.rooms.read().await;
+        let peers = rooms.get("r").expect("room kept for B").peers.read().await;
+        assert!(!peers.contains_key(&pid(1)));
+        drop(peers);
+        drop(rooms);
+        assert!(!ctx.hooks.all_peers.read().await.contains_key(&pid(1)));
+        assert!(!ctx.hooks.sessions.read().await.contains_key(&pid(1)));
+    }
+
+    #[tokio::test]
+    async fn test_last_participant_leave_removes_room() {
+        let ctx = TestCtx::new().await;
+        let (mut a, _ha) = ctx.connect_peer();
+        join_and_register(&ctx, &mut a, pid(1), "r").await;
+
+        a.send(&SdpMessage::Leave {
+            participant: pid(1),
+            room_id: "r".into(),
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        assert!(!ctx.hooks.rooms.read().await.contains_key("r"));
+        assert!(ctx.state.read().await.room("r").is_none());
+    }
+
+    #[tokio::test]
     async fn test_last_peer_leaves_room_cleaned_up() {
         let ctx = TestCtx::new().await;
         let (mut a, _ha) = ctx.connect_peer();
