@@ -72,6 +72,9 @@ pub struct SourceSlot {
     audio_tx_seq: u64,
     video_tx_seq: u64,
     screen_tx_seq: u64,
+    audio_seq_offset: Option<i64>,
+    video_seq_offset: Option<i64>,
+    screen_seq_offset: Option<i64>,
     audio_pt: u8,
     video_pt: u8,
 }
@@ -604,6 +607,7 @@ pub async fn run_media(
                         if let Some(slot) = source_slots.get_mut(&source_pid) {
                             if slot.screen_mid.is_some() {
                                 slot.screen_mid = None;
+                                slot.screen_seq_offset = None;
                                 info!(source = %source_pid, "cleared screen_mid on source screen-share stop");
                             }
                         }
@@ -1153,11 +1157,39 @@ fn get_or_create_slot<'a>(
             audio_tx_seq: audio_seq,
             video_tx_seq: video_seq,
             screen_tx_seq: 0,
+            audio_seq_offset: None,
+            video_seq_offset: None,
+            screen_seq_offset: None,
             audio_pt: own_audio_pt,
             video_pt: own_video_pt,
         },
     );
     source_slots.get_mut(&source_pid)
+}
+
+/// Source sequence jump beyond which the mapping is re-based, e.g. when the
+/// source restarted its stream.
+const MAX_SEQ_JUMP: i64 = 3000;
+
+/// Maps a source sequence number onto the receiver's stream with a fixed
+/// offset, so gaps and reordering from the source stay visible downstream.
+/// `next` is one past the highest number written so far on this stream.
+fn map_seq(src: u64, next: &mut u64, offset: &mut Option<i64>) -> u64 {
+    let src = src as i64;
+    let expected = *next as i64;
+    let current = match *offset {
+        Some(o) if (src + o - expected).abs() <= MAX_SEQ_JUMP => o,
+        _ => {
+            let o = expected - src;
+            *offset = Some(o);
+            o
+        }
+    };
+    let out = (src + current).max(0) as u64;
+    if out >= *next {
+        *next = out + 1;
+    }
+    out
 }
 
 fn write_forwarded_rtp(
@@ -1182,17 +1214,16 @@ fn write_forwarded_rtp(
         return;
     };
 
-    let (mid, seq, pt) = if media.is_audio {
-        (slot.audio_mid, &mut slot.audio_tx_seq, slot.audio_pt)
+    let (mid, next_seq, offset, pt) = if media.is_audio {
+        (slot.audio_mid, &mut slot.audio_tx_seq, &mut slot.audio_seq_offset, slot.audio_pt)
     } else if media.is_screen {
         let Some(screen_mid) = slot.screen_mid else { return };
-        (screen_mid, &mut slot.screen_tx_seq, slot.video_pt)
+        (screen_mid, &mut slot.screen_tx_seq, &mut slot.screen_seq_offset, slot.video_pt)
     } else {
-        (slot.video_mid, &mut slot.video_tx_seq, slot.video_pt)
+        (slot.video_mid, &mut slot.video_tx_seq, &mut slot.video_seq_offset, slot.video_pt)
     };
 
-    let current_seq = *seq;
-    *seq += 1;
+    let current_seq = map_seq(media.seq_no, next_seq, offset);
 
     let mut api = rtc.direct_api();
     let Some(stream_tx) = api.stream_tx_by_mid(mid, None) else {
@@ -1369,6 +1400,26 @@ mod tests {
         slots.clear();
         announce_slots(&slots, &mut announced, &ws_tx, "r");
         assert!(announced.is_empty());
+    }
+
+    #[test]
+    fn map_seq_keeps_source_gaps_and_order() {
+        let mut next = 100;
+        let mut offset = None;
+        assert_eq!(map_seq(5000, &mut next, &mut offset), 100);
+        assert_eq!(map_seq(5001, &mut next, &mut offset), 101);
+        assert_eq!(map_seq(5004, &mut next, &mut offset), 104, "a gap stays a gap");
+        assert_eq!(map_seq(5002, &mut next, &mut offset), 102, "a late packet keeps its place");
+        assert_eq!(next, 105);
+    }
+
+    #[test]
+    fn map_seq_rebases_after_a_large_jump() {
+        let mut next = 0;
+        let mut offset = None;
+        map_seq(10, &mut next, &mut offset);
+        assert_eq!(map_seq(60_000, &mut next, &mut offset), 1);
+        assert_eq!(map_seq(60_001, &mut next, &mut offset), 2);
     }
 
     #[test]
