@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -34,6 +34,8 @@ pub(crate) const CHUNK_SAMPLES: u64 = 2_880_000;
 pub(crate) const CHUNK_MAX_AGE: Duration = Duration::from_secs(60);
 pub(crate) const UNDECRYPTABLE_AFTER: Duration = Duration::from_secs(10);
 pub(crate) const RESYNC_MS: i64 = 1_000;
+pub(crate) const SEGMENT_CAP: usize = 10;
+pub(crate) const SEGMENT_WINDOW: Duration = Duration::from_secs(60);
 
 const TOKEN_COST: u64 = 1_000;
 const TOKEN_CAP: u64 = 5_000;
@@ -139,6 +141,49 @@ impl DecryptGuard {
     }
 }
 
+struct SegmentLimit {
+    started: VecDeque<Instant>,
+    refused: u64,
+    warned_at: Option<Instant>,
+}
+
+impl SegmentLimit {
+    fn new() -> Self {
+        Self {
+            started: VecDeque::new(),
+            refused: 0,
+            warned_at: None,
+        }
+    }
+
+    fn admit(&mut self, participant: ParticipantId, at: Instant) -> bool {
+        while self
+            .started
+            .front()
+            .is_some_and(|first| at.saturating_duration_since(*first) >= SEGMENT_WINDOW)
+        {
+            self.started.pop_front();
+        }
+        if self.started.len() < SEGMENT_CAP {
+            self.started.push_back(at);
+            return true;
+        }
+        self.refused += 1;
+        let due = self
+            .warned_at
+            .is_none_or(|last| at.saturating_duration_since(last) >= WARN_EVERY);
+        if due {
+            warn!(
+                %participant,
+                refused = self.refused,
+                "too many new recording segments, packets discarded"
+            );
+            self.warned_at = Some(at);
+        }
+        false
+    }
+}
+
 struct OpenChunk {
     writer: OggOpusWriter,
     opened_at: Instant,
@@ -170,6 +215,7 @@ struct TrackState {
     first_decrypted_ms: Option<u64>,
     warned: bool,
     guard: DecryptGuard,
+    limit: SegmentLimit,
     packets: u64,
     discarded: u64,
     segments: Vec<Segment>,
@@ -192,6 +238,7 @@ impl TrackState {
             first_decrypted_ms: None,
             warned: false,
             guard: DecryptGuard::new(),
+            limit: SegmentLimit::new(),
             packets: 0,
             discarded: 0,
             segments: Vec::new(),
@@ -345,6 +392,10 @@ impl TrackState {
             _ => true,
         };
         if restart {
+            if !self.limit.admit(self.pid, at) {
+                self.discarded += 1;
+                return;
+            }
             self.start_segment(id, packet.ssrc, t, at, closed);
         }
         let Some(seg) = self.segment.as_mut() else {
@@ -1134,6 +1185,36 @@ mod tests {
         assert_eq!(t.discarded_packets, 0);
         assert_eq!(t.segments.len(), 2);
         assert_eq!(t.segments[1].start_ms, 40);
+    }
+
+    #[test]
+    fn segment_flood_is_capped_per_track() {
+        let mut f = Fixture::new(false);
+        f.roster(
+            0,
+            vec![member(a(), false, false), member(b(), false, false)],
+        );
+        for i in 0..200u32 {
+            let at = u64::from(i) * 20;
+            f.pkt(a(), 1, i.wrapping_mul(10_000_000), at, opus(i as u8));
+            f.pkt(b(), 2, i * 960, at, opus(i as u8));
+        }
+        f.pkt(a(), 1, 7, 61_000, opus(0));
+        let (m, out) = f.finish(62_000);
+        let flooded = track(&m, a());
+        assert_eq!(flooded.segments.len(), SEGMENT_CAP + 1);
+        assert_eq!(flooded.packets, SEGMENT_CAP as u64 + 1);
+        assert_eq!(flooded.discarded_packets, 200 - SEGMENT_CAP as u64);
+        let honest = track(&m, b());
+        assert_eq!(honest.segments.len(), 1);
+        assert_eq!(honest.packets, 200);
+        assert_eq!(honest.discarded_packets, 0);
+        let audio: Vec<Vec<u8>> = chunks(&out)
+            .into_iter()
+            .filter(|(k, _)| k.contains(&b().to_string()))
+            .flat_map(|(_, packets)| packets)
+            .collect();
+        assert_eq!(audio, (0..200u8).map(opus).collect::<Vec<_>>());
     }
 
     #[test]
