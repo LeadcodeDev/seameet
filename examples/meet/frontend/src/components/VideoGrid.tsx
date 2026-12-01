@@ -19,6 +19,7 @@ export function VideoGrid() {
     participantId,
     verificationStatus,
     localRole,
+    localDisplayName,
   } = useCall()
 
   const peers = useMemo(() => Array.from(remotePeers.values()), [remotePeers])
@@ -48,7 +49,7 @@ export function VideoGrid() {
       {/* Local video */}
       <VideoTile
         stream={localStream}
-        name={displayName}
+        name={localDisplayName ?? displayName}
         isLocal
         audioEnabled={audioEnabled}
         videoEnabled={videoEnabled}

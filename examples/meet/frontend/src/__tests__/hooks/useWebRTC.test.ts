@@ -162,6 +162,19 @@ describe('useWebRTC', () => {
     expect(result.current.remotePeers.get('peer-d')?.role).toBe('member')
   })
 
+  it('room_status sets local display name from server', async () => {
+    const { result } = renderWebRTC()
+    await join(result)
+
+    await send(result, {
+      type: 'room_status',
+      room_id: 'room-1',
+      participants: [{ ...part('p1'), display_name: 'Awen MILLE' }],
+    })
+
+    expect(result.current.localDisplayName).toBe('Awen MILLE')
+  })
+
   it('room_status removes peer no longer present', async () => {
     const { result } = renderWebRTC()
 

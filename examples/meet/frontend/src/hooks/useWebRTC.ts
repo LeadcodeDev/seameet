@@ -59,6 +59,7 @@ export interface UseWebRTCOptions {
 export interface UseWebRTCReturn {
   remotePeers: Map<string, RemotePeer>
   localRole: 'host' | 'member'
+  localDisplayName: string | null
   connectionState: RTCPeerConnectionState
   handleMessage: (msg: SignalingMessage) => void
   startScreenShare: (screenStream: MediaStream) => Promise<void>
@@ -80,6 +81,7 @@ export function useWebRTC({
   const remotePeersRef = useRef<Map<string, RemotePeer>>(new Map())
   const [remotePeers, setRemotePeers] = useState<Map<string, RemotePeer>>(new Map())
   const [localRole, setLocalRole] = useState<'host' | 'member'>('member')
+  const [localDisplayName, setLocalDisplayName] = useState<string | null>(null)
   const [connectionState, setConnectionState] = useState<RTCPeerConnectionState>('new')
 
   const renegotiatingRef = useRef(false)
@@ -244,7 +246,9 @@ export function useWebRTC({
   }>) => {
     lastParticipantsRef.current = participants
     const myId = participantIdRef.current
-    setLocalRole(participants.find(p => p.id === myId)?.role ?? 'member')
+    const self = participants.find(p => p.id === myId)
+    setLocalRole(self?.role ?? 'member')
+    setLocalDisplayName(self?.display_name ?? null)
     const remote = participants.filter(p => p.id !== myId)
     const desired = new Set(remote.map(p => p.id))
 
@@ -901,6 +905,7 @@ export function useWebRTC({
   return {
     remotePeers,
     localRole,
+    localDisplayName,
     connectionState,
     handleMessage,
     startScreenShare,
