@@ -5,11 +5,11 @@ use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use hkdf::Hkdf;
 use p256::elliptic_curve::subtle::ConstantTimeEq;
 use sha2::Sha256;
-use tokio::sync::mpsc;
 use uuid::fmt::Hyphenated;
 use zeroize::Zeroizing;
 
 use super::key_exchange::SenderKey;
+use super::quota::{Attributed, QuotaReceiver};
 use crate::domain::ParticipantId;
 
 const HKDF_SALT: [u8; 16] = [0; 16];
@@ -34,10 +34,19 @@ pub(crate) enum KeyEvent {
     },
 }
 
+impl Attributed for KeyEvent {
+    fn sender(&self) -> Option<ParticipantId> {
+        match self {
+            Self::Install { from, .. } => Some(*from),
+            Self::Forget { .. } => None,
+        }
+    }
+}
+
 /// Per-sender E2EE frame decryptor fed with sender keys by the room.
 pub struct FrameDecryptor {
     senders: HashMap<ParticipantId, Vec<Chain>>,
-    updates: mpsc::Receiver<KeyEvent>,
+    updates: QuotaReceiver<KeyEvent>,
 }
 
 /// Reason an E2EE frame could not be decrypted.
@@ -61,7 +70,7 @@ pub enum FrameError {
 }
 
 impl FrameDecryptor {
-    pub(crate) fn new(updates: mpsc::Receiver<KeyEvent>) -> Self {
+    pub(crate) fn new(updates: QuotaReceiver<KeyEvent>) -> Self {
         Self {
             senders: HashMap::new(),
             updates,
@@ -352,9 +361,9 @@ mod tests {
     use super::*;
     use crate::apps::fixture::{b64d, hex, interop, INTEROP};
     use crate::apps::key_exchange::AppEcdhKey;
+    use crate::apps::quota::{channel, QuotaSender as Sender};
     use p256::PublicKey;
     use serde::Deserialize;
-    use tokio::sync::mpsc::{channel, Sender};
     use uuid::Uuid;
 
     const A: usize = 0;
@@ -422,7 +431,7 @@ mod tests {
     }
 
     fn decryptor() -> (Sender<KeyEvent>, FrameDecryptor) {
-        let (tx, rx) = channel(64);
+        let (tx, rx) = channel(64, 64);
         (tx, FrameDecryptor::new(rx))
     }
 

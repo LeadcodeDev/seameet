@@ -1,4 +1,6 @@
 #[cfg(feature = "system-apps")]
+use crate::apps::quota::{Attributed, QuotaSender, Refused};
+#[cfg(feature = "system-apps")]
 use crate::domain::AppSpec;
 use crate::domain::ParticipantId;
 #[cfg(feature = "system-apps")]
@@ -6,12 +8,12 @@ use crate::signaling::engine::{Room, SignalingState};
 #[cfg(feature = "system-apps")]
 use crate::signaling::message::{AppStatus, SdpMessage};
 #[cfg(feature = "system-apps")]
-use tokio::sync::mpsc;
-#[cfg(feature = "system-apps")]
 use tracing::{debug, warn};
 
 #[cfg(feature = "system-apps")]
 pub(crate) const APP_INBOX_CAP: usize = 1024;
+#[cfg(feature = "system-apps")]
+pub(crate) const APP_INBOX_PER_SENDER: usize = 32;
 
 #[cfg_attr(not(feature = "system-apps"), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,16 +57,28 @@ impl AppSignal {
 }
 
 #[cfg(feature = "system-apps")]
+impl Attributed for AppSignal {
+    fn sender(&self) -> Option<ParticipantId> {
+        match self {
+            Self::PublicKey { from, .. }
+            | Self::SenderKey { from, .. }
+            | Self::KeyRotation { from, .. } => Some(*from),
+            Self::ParticipantLeft { .. } => None,
+        }
+    }
+}
+
+#[cfg(feature = "system-apps")]
 #[derive(Debug)]
 pub(crate) struct AppMember {
     id: ParticipantId,
     spec: AppSpec,
-    inbox: mpsc::Sender<AppSignal>,
+    inbox: QuotaSender<AppSignal>,
 }
 
 #[cfg(feature = "system-apps")]
 impl AppMember {
-    pub(crate) fn new(id: ParticipantId, spec: AppSpec, inbox: mpsc::Sender<AppSignal>) -> Self {
+    pub(crate) fn new(id: ParticipantId, spec: AppSpec, inbox: QuotaSender<AppSignal>) -> Self {
         Self { id, spec, inbox }
     }
 
@@ -79,10 +93,13 @@ impl AppMember {
     fn deliver(&self, signal: AppSignal) {
         match self.inbox.try_send(signal) {
             Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(signal)) => {
+            Err(Refused::OverQuota(signal)) => {
+                warn!(app = %self.id, kind = signal.kind(), from = ?signal.sender(), "sender over app inbox quota, signal dropped");
+            }
+            Err(Refused::Full(signal)) => {
                 warn!(app = %self.id, kind = signal.kind(), "app inbox full, signal dropped");
             }
-            Err(mpsc::error::TrySendError::Closed(signal)) => {
+            Err(Refused::Closed(signal)) => {
                 debug!(app = %self.id, kind = signal.kind(), "app inbox closed, signal dropped");
             }
         }
@@ -204,6 +221,7 @@ impl Room {
 #[cfg(all(test, feature = "system-apps"))]
 mod tests {
     use super::*;
+    use crate::apps::quota::{self, QuotaReceiver};
     use crate::domain::{AppSpec, ParticipantId, Role};
     use crate::signaling::engine::tests::Client;
     use crate::signaling::engine::{dispatch, NoopHooks, SignalingHooks, SignalingState, WsSink};
@@ -307,9 +325,9 @@ mod tests {
     async fn attach(
         state: &Arc<RwLock<SignalingState>>,
         capacity: usize,
-    ) -> (ParticipantId, mpsc::Receiver<AppSignal>) {
+    ) -> (ParticipantId, QuotaReceiver<AppSignal>) {
         let id = ParticipantId::random();
-        let (tx, rx) = mpsc::channel(capacity);
+        let (tx, rx) = quota::channel(capacity, APP_INBOX_PER_SENDER);
         state
             .write()
             .await
@@ -318,7 +336,7 @@ mod tests {
         (id, rx)
     }
 
-    async fn signal(inbox: &mut mpsc::Receiver<AppSignal>) -> Option<AppSignal> {
+    async fn signal(inbox: &mut QuotaReceiver<AppSignal>) -> Option<AppSignal> {
         tokio::time::timeout(Duration::from_secs(2), inbox.recv())
             .await
             .expect("inbox timeout")
@@ -376,7 +394,7 @@ mod tests {
     #[tokio::test]
     async fn attach_requires_a_room_with_participants() {
         let mut state = SignalingState::new();
-        let (tx, _rx) = mpsc::channel(APP_INBOX_CAP);
+        let (tx, _rx) = quota::channel(APP_INBOX_CAP, APP_INBOX_PER_SENDER);
         let result = state.attach_app("nope", AppMember::new(ParticipantId::random(), spec(), tx));
         assert_eq!(result, Err(AttachError::RoomNotFound("nope".into())));
     }
@@ -654,5 +672,62 @@ mod tests {
         }
         assert!(inbox.try_recv().is_ok());
         assert!(inbox.try_recv().is_err());
+    }
+    async fn member(
+        state: &Arc<RwLock<SignalingState>>,
+    ) -> (ParticipantId, WsSink, mpsc::Receiver<String>) {
+        let pid = ParticipantId::random();
+        let (tx, rx) = WsSink::channel(OUTBOUND_QUEUE_CAP);
+        let join = SdpMessage::Join {
+            participant: pid,
+            room_id: ROOM.into(),
+            display_name: None,
+            token: None,
+        };
+        let raw = serde_json::to_string(&join).expect("ser");
+        dispatch(&join, &raw, pid, Role::Member, &tx, state, 0, 25).await;
+        (pid, tx, rx)
+    }
+
+    async fn dispatch_key(
+        state: &Arc<RwLock<SignalingState>>,
+        from: (ParticipantId, &WsSink),
+        app_id: ParticipantId,
+        key_id: u32,
+    ) {
+        let key = SdpMessage::E2eeSenderKey {
+            from: from.0,
+            to: app_id,
+            room_id: ROOM.into(),
+            encrypted_key: "x".into(),
+            key_id,
+        };
+        let raw = serde_json::to_string(&key).expect("ser");
+        dispatch(&key, &raw, from.0, Role::Member, from.1, state, 0, 25).await;
+    }
+
+    #[tokio::test]
+    async fn one_sender_cannot_use_up_the_inbox() {
+        let state = Arc::new(RwLock::new(SignalingState::new()));
+        let (noisy, noisy_tx, _noisy_rx) = member(&state).await;
+        let (quiet, quiet_tx, _quiet_rx) = member(&state).await;
+        let (app_id, mut inbox) = attach(&state, APP_INBOX_CAP).await;
+        for key_id in 0..u32::try_from(APP_INBOX_CAP).expect("cap") {
+            dispatch_key(&state, (noisy, &noisy_tx), app_id, key_id).await;
+        }
+        dispatch_key(&state, (quiet, &quiet_tx), app_id, 7).await;
+        let mut from_noisy = 0;
+        let mut quiet_seen = false;
+        while let Ok(signal) = inbox.try_recv() {
+            match signal {
+                AppSignal::SenderKey { from, .. } if from == noisy => from_noisy += 1,
+                AppSignal::SenderKey {
+                    from, key_id: 7, ..
+                } if from == quiet => quiet_seen = true,
+                _ => {}
+            }
+        }
+        assert!(quiet_seen);
+        assert!(from_noisy < APP_INBOX_CAP / 2, "{from_noisy}");
     }
 }
