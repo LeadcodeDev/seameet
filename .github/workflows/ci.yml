@@ -44,15 +44,15 @@ jobs:
         run: cargo fmt --all -- --check
       - name: clippy
         if: matrix.task == 'clippy'
-        run: cargo clippy --workspace --all-targets --locked --features seameet/room,seameet/system-apps -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked --features seameet/room,seameet/recording -- -D warnings
       - name: test
         if: matrix.task == 'test'
-        run: cargo test --workspace --locked --features seameet/room,seameet/system-apps
+        run: cargo test --workspace --locked --features seameet/room,seameet/recording
       - name: doc
         if: matrix.task == 'doc'
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc -p seameet --no-deps --locked --features sfu,room,system-apps
+        run: cargo doc -p seameet --no-deps --locked --features sfu,room,recording
 
   features:
     name: features (${{ matrix.flags }})
@@ -67,6 +67,7 @@ jobs:
           - --no-default-features --features room
           - --features sfu,room
           - --no-default-features --features system-apps
+          - --no-default-features --features recording
           - --features opus-ffi
     steps:
       - uses: actions/checkout@v4
@@ -94,7 +95,7 @@ jobs:
         with:
           shared-key: rust-msrv
           cache-on-failure: true
-      - run: cargo check -p seameet --locked --features sfu,room,system-apps
+      - run: cargo check -p seameet --locked --features sfu,room,recording
 
   package:
     name: package

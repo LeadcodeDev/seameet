@@ -37,6 +37,7 @@
 //! - `sfu`: `SeaMeetServer` and the signaling engine. Implies `tungstenite`.
 //! - `opus-ffi`: native Opus codec through FFI for the `room` API.
 //! - `system-apps`: in-process apps attached to a room. Implies `sfu`.
+//! - `recording`: per-speaker room recording. Implies `system-apps`.
 //! - `room`: experimental in-process `Room` API. It does not carry media to
 //!   remote browsers yet.
 
@@ -47,6 +48,8 @@ mod codec;
 mod domain;
 #[cfg(feature = "room")]
 pub mod pipeline;
+#[cfg(feature = "recording")]
+pub mod recording;
 #[cfg(feature = "room")]
 mod room;
 #[cfg(feature = "room")]
