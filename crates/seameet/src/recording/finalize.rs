@@ -7,7 +7,7 @@ use std::io;
 use std::ops::Range;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use tracing::warn;
 
 use super::key::{manifest_key, parts_prefix, track_key, ObjectKey};
@@ -18,6 +18,7 @@ use super::opus::{
 use super::sink::{put_with_retry, RecordingSink, SinkError, SinkWriter};
 
 const MANIFEST_SUFFIX: &str = "/manifest.json";
+const WRITE_BATCH: usize = 64 * 1024;
 
 /// Failure while finalising a recording.
 #[derive(Debug, thiserror::Error)]
@@ -58,34 +59,60 @@ fn io_error(error: io::Error) -> SinkError {
     SinkError::Backend(Box::new(error))
 }
 
-async fn flush<W: SinkWriter>(writer: &mut W, ogg: &mut OggOpusWriter) -> Result<(), SinkError> {
-    let bytes = ogg.take_bytes();
-    if bytes.is_empty() {
-        return Ok(());
-    }
-    writer.write(Bytes::from(bytes)).await
-}
-
-async fn push<W: SinkWriter>(
+async fn write_batches<W: SinkWriter>(
     writer: &mut W,
-    ogg: &mut OggOpusWriter,
-    packet: &[u8],
-    samples: u32,
+    pending: &mut BytesMut,
+    min: usize,
 ) -> Result<(), SinkError> {
-    ogg.push(packet, samples).map_err(io_error)?;
-    flush(writer, ogg).await
-}
-
-async fn silence<W: SinkWriter>(
-    writer: &mut W,
-    ogg: &mut OggOpusWriter,
-    frames: u64,
-) -> Result<(), SinkError> {
-    for _ in 0..frames {
-        ogg.push_silence(1).map_err(io_error)?;
-        flush(writer, ogg).await?;
+    while !pending.is_empty() && pending.len() >= min {
+        let len = pending.len().min(WRITE_BATCH);
+        writer.write(pending.split_to(len).freeze()).await?;
     }
     Ok(())
+}
+
+struct Output<'w, W> {
+    writer: &'w mut W,
+    ogg: OggOpusWriter,
+    pending: BytesMut,
+}
+
+impl<'w, W: SinkWriter> Output<'w, W> {
+    fn new(writer: &'w mut W, ogg: OggOpusWriter) -> Self {
+        Self {
+            writer,
+            ogg,
+            pending: BytesMut::new(),
+        }
+    }
+
+    async fn flush(&mut self) -> Result<(), SinkError> {
+        self.pending.extend_from_slice(&self.ogg.take_bytes());
+        write_batches(self.writer, &mut self.pending, WRITE_BATCH).await
+    }
+
+    async fn push(&mut self, packet: &[u8], samples: u32) -> Result<(), SinkError> {
+        self.ogg.push(packet, samples).map_err(io_error)?;
+        self.flush().await
+    }
+
+    async fn silence(&mut self, frames: u64) -> Result<(), SinkError> {
+        for _ in 0..frames {
+            self.ogg.push_silence(1).map_err(io_error)?;
+            self.flush().await?;
+        }
+        Ok(())
+    }
+
+    async fn finish(self) -> Result<(), SinkError> {
+        let Self {
+            writer,
+            ogg,
+            mut pending,
+        } = self;
+        pending.extend_from_slice(&ogg.finish().map_err(io_error)?);
+        write_batches(writer, &mut pending, 1).await
+    }
 }
 
 async fn load<S: RecordingSink>(
@@ -110,12 +137,11 @@ async fn load<S: RecordingSink>(
 }
 
 async fn place<W: SinkWriter>(
-    writer: &mut W,
-    ogg: &mut OggOpusWriter,
+    out: &mut Output<'_, W>,
     track: &Track,
     segment: &Segment,
 ) -> Result<(), SinkError> {
-    let cursor = ogg.granule();
+    let cursor = out.ogg.granule();
     let target = frame_floor(segment.start_ms);
     if target < cursor {
         warn!(
@@ -125,7 +151,7 @@ async fn place<W: SinkWriter>(
             "recording segment overlaps the previous one, appended after it"
         );
     }
-    silence(writer, ogg, gap_frames(cursor, target)).await
+    out.silence(gap_frames(cursor, target)).await
 }
 
 async fn write_track<S: RecordingSink>(
@@ -134,38 +160,40 @@ async fn write_track<S: RecordingSink>(
     track: &Track,
     total: u64,
 ) -> Result<u64, SinkError> {
-    let mut ogg = OggOpusWriter::new(stream_serial(track.participant_id));
+    let mut out = Output::new(
+        writer,
+        OggOpusWriter::new(stream_serial(track.participant_id)),
+    );
     let mut lost_ms = 0;
     for segment in &track.segments {
-        place(writer, &mut ogg, track, segment).await?;
+        place(&mut out, track, segment).await?;
         for chunk in &segment.chunks {
             match load(sink, &chunk.key).await? {
                 Some(packets) => {
                     for packet in &packets {
                         if let Some(samples) = packet_samples(packet) {
-                            push(writer, &mut ogg, packet, samples).await?;
+                            out.push(packet, samples).await?;
                         }
                     }
                 }
                 None => {
-                    silence(writer, &mut ogg, chunk.samples / FRAME_SAMPLES).await?;
+                    out.silence(chunk.samples / FRAME_SAMPLES).await?;
                     lost_ms += chunk.samples / SAMPLES_PER_MS;
                 }
             }
         }
     }
-    let cursor = ogg.granule();
-    silence(writer, &mut ogg, gap_frames(cursor, total)).await?;
-    if ogg.granule() != total {
+    let cursor = out.ogg.granule();
+    out.silence(gap_frames(cursor, total)).await?;
+    if out.ogg.granule() != total {
         warn!(
             participant = %track.participant_id,
-            granule = ogg.granule(),
+            granule = out.ogg.granule(),
             total,
             "recording track does not end on the shared total"
         );
     }
-    let tail = ogg.finish().map_err(io_error)?;
-    writer.write(Bytes::from(tail)).await?;
+    out.finish().await?;
     Ok(lost_ms)
 }
 
@@ -815,6 +843,13 @@ mod tests {
             "{}",
             sink.max_write_len()
         );
+        let len = file(&sink, rid, a()).len();
+        assert!(len > 1024 * 1024, "{len}");
+        assert!(
+            sink.write_count() <= len / (64 * 1024) + 1,
+            "{} writes for {len} bytes",
+            sink.write_count()
+        );
     }
 
     #[derive(Clone)]
@@ -937,7 +972,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_write_aborts_the_file_and_keeps_the_recording() {
-        let sink = Faulty::new(3, false);
+        let sink = Faulty::new(0, false);
         let rid = RecordingId::random();
         let m = two_speakers(&sink.inner, rid).await;
         let key = stored_manifest(&sink.inner, &m).await;

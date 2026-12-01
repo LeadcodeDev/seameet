@@ -13,6 +13,7 @@ struct State {
     ops: Vec<String>,
     fail_after: Option<usize>,
     max_write: usize,
+    writes: usize,
 }
 
 #[derive(Clone, Default)]
@@ -72,6 +73,10 @@ impl MemorySink {
     pub(crate) fn max_write_len(&self) -> usize {
         lock(&self.state).max_write
     }
+
+    pub(crate) fn write_count(&self) -> usize {
+        lock(&self.state).writes
+    }
 }
 
 pub(crate) struct MemoryWriter {
@@ -123,6 +128,7 @@ impl SinkWriter for MemoryWriter {
     async fn write(&mut self, chunk: Bytes) -> Result<(), SinkError> {
         let mut state = lock(&self.state);
         state.max_write = state.max_write.max(chunk.len());
+        state.writes += 1;
         drop(state);
         self.buf.extend_from_slice(&chunk);
         Ok(())
