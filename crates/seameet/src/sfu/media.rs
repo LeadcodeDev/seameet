@@ -146,6 +146,30 @@ const SOURCE_KEYFRAME_RETRY_PERIOD: Duration = Duration::from_millis(250);
 const SOURCE_KEYFRAME_RETRY_WINDOW: Duration = Duration::from_secs(3);
 const PLI_BURST_DELAYS_MS: [u64; 5] = [0, 200, 500, 1000, 2000];
 
+const KEYFRAME_MIN_INTERVAL: Duration = Duration::from_millis(500);
+
+fn keyframe_due(last: &mut Option<Instant>, now: Instant) -> bool {
+    if last.is_some_and(|at| now.duration_since(at) < KEYFRAME_MIN_INTERVAL) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
+fn request_source_keyframe(
+    peers: &HashMap<ParticipantId, SfuPeer>,
+    slots: &HashMap<ParticipantId, SourceSlot>,
+    mid: Mid,
+) {
+    let source = slots
+        .iter()
+        .find(|(_, slot)| slot.video_mid == mid || slot.screen_mid == Some(mid))
+        .map(|(source, _)| source);
+    if let Some(peer) = source.and_then(|source| peers.get(source)) {
+        let _ = peer.cmd_tx.send(PeerCmd::RequestKeyframe);
+    }
+}
+
 fn periodic(period: Duration) -> tokio::time::Interval {
     let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -387,6 +411,8 @@ pub async fn run_media(
     let mut ice_connected = false;
     let mut connected_at: Option<Instant> = None;
     let mut post_connect_pli_count: u32 = 0;
+    let mut last_remote_keyframe: Option<Instant> = None;
+    let mut keyframe_mids: Vec<Mid> = Vec::new();
 
     let mut source_slots: HashMap<ParticipantId, SourceSlot> = HashMap::new();
     let mut safety_pli_tick = periodic(SAFETY_PLI_PERIOD);
@@ -444,6 +470,7 @@ pub async fn run_media(
             &muted_peers,
             &mut rtp_rx_count,
             &mut new_media,
+            &mut keyframe_mids,
             &mut ice_connected,
             &mut path,
             &ws_tx,
@@ -452,6 +479,13 @@ pub async fn run_media(
             &tap,
         )
         .await;
+
+        if !keyframe_mids.is_empty() {
+            let p = peers.read().await;
+            for mid in keyframe_mids.drain(..) {
+                request_source_keyframe(&p, &source_slots, mid);
+            }
+        }
 
         // Process newly discovered media lines.
         for (mid, kind) in &new_media {
@@ -644,6 +678,9 @@ pub async fn run_media(
                         }
                     }
                     Some(PeerCmd::RequestKeyframe) => {
+                        if !keyframe_due(&mut last_remote_keyframe, Instant::now()) {
+                            continue;
+                        }
                         if let Some(mid) = own_video_mid {
                             let mut api = rtc.direct_api();
                             if let Some(rx) = api.stream_rx_by_mid(mid, None) {
@@ -1008,6 +1045,7 @@ async fn drain_outputs(
     _muted_peers: &std::collections::HashSet<ParticipantId>,
     rtp_rx_count: &mut u64,
     new_media: &mut Vec<(Mid, MediaKind)>,
+    keyframe_mids: &mut Vec<Mid>,
     ice_connected: &mut bool,
     path: &mut PathWatch,
     ws_tx: &WsSink,
@@ -1127,13 +1165,8 @@ async fn drain_outputs(
                         }
                     }
                 }
-                Event::KeyframeRequest(_) => {
-                    let p = peers.read().await;
-                    for (id, peer) in p.iter() {
-                        if id != pid {
-                            let _ = peer.cmd_tx.send(PeerCmd::RequestKeyframe);
-                        }
-                    }
+                Event::KeyframeRequest(req) => {
+                    keyframe_mids.push(req.mid);
                 }
                 Event::IceConnectionStateChange(state) => {
                     debug!(participant = %pid, ?state, "ICE state");
@@ -1690,6 +1723,58 @@ mod tests {
 
         path.observe(IceConnectionState::Completed, t0 + Duration::from_secs(76));
         assert!(!path.is_dead(t0 + Duration::from_secs(200)));
+    }
+
+    #[test]
+    fn keyframe_request_reaches_only_the_mapped_source() {
+        let all_mids = vec![
+            (mid("0"), MediaKind::Audio),
+            (mid("1"), MediaKind::Video),
+            (mid("2"), MediaKind::Audio),
+            (mid("3"), MediaKind::Video),
+            (mid("4"), MediaKind::Audio),
+            (mid("5"), MediaKind::Video),
+        ];
+        let mut slots = HashMap::new();
+        for source in [pid(2), pid(3)] {
+            get_or_create_slot(
+                source,
+                &mut slots,
+                &all_mids,
+                Some(mid("0")),
+                Some(mid("1")),
+                None,
+                111,
+                96,
+                &no_watermarks(),
+                false,
+            );
+        }
+        let (own, mut own_rx) = test_peer("own");
+        let (a, mut a_rx) = test_peer("a");
+        let (b, mut b_rx) = test_peer("b");
+        let peers = HashMap::from([(pid(1), own), (pid(2), a), (pid(3), b)]);
+
+        request_source_keyframe(&peers, &slots, slots[&pid(3)].video_mid);
+        request_source_keyframe(&peers, &slots, slots[&pid(3)].audio_mid);
+        request_source_keyframe(&peers, &slots, mid("9"));
+
+        assert_eq!(keyframe_requests(&mut own_rx), 0);
+        assert_eq!(keyframe_requests(&mut a_rx), 0);
+        assert_eq!(keyframe_requests(&mut b_rx), 1);
+    }
+
+    #[test]
+    fn keyframe_is_due_at_most_once_per_interval() {
+        let t0 = Instant::now();
+        let mut last = None;
+        assert!(keyframe_due(&mut last, t0));
+        assert!(!keyframe_due(&mut last, t0 + Duration::from_millis(100)));
+        assert!(!keyframe_due(
+            &mut last,
+            t0 + KEYFRAME_MIN_INTERVAL - Duration::from_millis(1)
+        ));
+        assert!(keyframe_due(&mut last, t0 + KEYFRAME_MIN_INTERVAL));
     }
 
     #[tokio::test]
