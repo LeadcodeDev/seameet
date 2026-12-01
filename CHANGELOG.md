@@ -10,8 +10,14 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 - seameet is published as a single crate. The former `seameet-core`,
   `-signaling`, `-rtp`, `-codec`, `-pipeline` and `-sfu` crates are modules,
-  and the optional parts are the `tungstenite`, `sfu`, `opus-ffi` and
-  `vp8-ffi` features.
+  and the optional parts are the `tungstenite`, `sfu`, `room` and
+  `opus-ffi` features.
+
+### Removed
+
+- The `vp8-ffi` feature. Its encoder and decoder returned "not yet
+  implemented", and its `vpx` 0.3 dependency needs nightly Rust and pulls a
+  build dependency with a security advisory.
 - A connection joins exactly one room. Sender, room and addressee of every
   message are taken from the connection.
 - `WsSink` is a bounded queue; a full queue closes the connection.

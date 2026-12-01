@@ -35,7 +35,7 @@
 //!
 //! - `tungstenite` (default): WebSocket signaling transport.
 //! - `sfu`: `SeaMeetServer` and the signaling engine. Implies `tungstenite`.
-//! - `opus-ffi`, `vp8-ffi`: native codecs through FFI for the `room` API.
+//! - `opus-ffi`: native Opus codec through FFI for the `room` API.
 //! - `room`: experimental in-process `Room` API. It does not carry media to
 //!   remote browsers yet.
 
