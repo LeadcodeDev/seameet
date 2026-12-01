@@ -17,6 +17,7 @@ import {
   E2EE_HEADER_LENGTH,
   TRAILER_LENGTH,
   REPLAY_WINDOW_SIZE,
+  sealFrame,
   type ChainEntry,
   type ReplayWindow,
 } from '@/workers/e2ee-crypto'
@@ -635,5 +636,17 @@ describe('e2ee-worker decryptFrame KID mismatch', () => {
     const evt = notReadyEvents[0]
     expect(evt.operation).toBe('decrypt')
     expect(evt.participantId).toBe(senderId)
+  })
+})
+
+describe('sealFrame', () => {
+  it('sealFrame output matches the documented layout', async () => {
+    const entry = await initChainEntry(await generateRawKey(), 257)
+    const payload = new Uint8Array(40).map((_, i) => i)
+    const out = await sealFrame(entry, 'sender', 300, new Uint8Array(0), payload)
+    expect(out.length).toBe(5 + payload.length + 16 + 1)
+    expect(out[0]).toBe(257 & 0xff)
+    expect(new DataView(out.buffer, out.byteOffset).getUint32(1)).toBe(300)
+    expect(out[out.length - 1]).toBe(0)
   })
 })

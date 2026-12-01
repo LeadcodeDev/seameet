@@ -224,6 +224,40 @@ export function buildAAD(senderId: string, codecHeader: Uint8Array, e2eeHeader: 
   return aad
 }
 
+export async function sealFrame(
+  entry: ChainEntry,
+  senderId: string,
+  ctr: number,
+  codecHeader: Uint8Array,
+  payload: Uint8Array,
+): Promise<Uint8Array> {
+  const messageKey = await getEncryptionKey(entry)
+  const iv = computeNonce(entry.baseSalt, ctr)
+
+  const e2eeHeader = new Uint8Array(E2EE_HEADER_LENGTH)
+  e2eeHeader[0] = entry.keyId & 0xff
+  new DataView(e2eeHeader.buffer).setUint32(HEADER_KID_LENGTH, ctr)
+
+  const aad = buildAAD(senderId, codecHeader, e2eeHeader)
+
+  const ciphertext = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv: iv as Uint8Array<ArrayBuffer>, additionalData: aad as Uint8Array<ArrayBuffer>, tagLength: GCM_TAG_LENGTH },
+    messageKey,
+    payload as Uint8Array<ArrayBuffer>,
+  )
+
+  const ciphertextBytes = new Uint8Array(ciphertext)
+  const output = new Uint8Array(codecHeader.length + E2EE_HEADER_LENGTH + ciphertextBytes.byteLength + TRAILER_LENGTH)
+
+  let offset = 0
+  output.set(codecHeader, offset); offset += codecHeader.length
+  output.set(e2eeHeader, offset); offset += E2EE_HEADER_LENGTH
+  output.set(ciphertextBytes, offset); offset += ciphertextBytes.byteLength
+  output[offset] = codecHeader.length & 0x7f
+
+  return output
+}
+
 // ── Codec Header Detection ──────────────────────────────────────────────
 
 export function getVP8UnencryptedBytes(data: ArrayBuffer): number {

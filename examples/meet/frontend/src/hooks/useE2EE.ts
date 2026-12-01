@@ -1,6 +1,24 @@
 import { useRef, useEffect, useCallback, useState } from 'react'
 import type { UseSignalingReturn } from '@/hooks/useSignaling'
 import type { SignalingMessage } from '@/types'
+import {
+  generateSenderKey,
+  generateECDHKeyPair,
+  deriveSharedSecret,
+  exportPublicKey,
+  importPublicKey,
+  encryptSenderKey,
+  decryptSenderKey,
+  publicKeySigningPayload,
+  verifySignedPublicKey,
+  computeSafetyNumber,
+  toBase64,
+  fromBase64,
+  IDENTITY_KEY_PARAMS,
+  IDENTITY_SIGN_PARAMS,
+} from '@/lib/e2ee-keys'
+
+export { publicKeySigningPayload } from '@/lib/e2ee-keys'
 
 // ── Constants ──────────────────────────────────────────────────────────
 
@@ -67,145 +85,6 @@ export interface UseE2EEReturn {
    * decrypt yet. The UI should render a "waiting for E2EE" overlay accordingly.
    */
   e2eeNotReady: { local: boolean; peers: Set<string> }
-}
-
-// ── Helpers ────────────────────────────────────────────────────────────
-
-async function generateSenderKey(): Promise<ArrayBuffer> {
-  const key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt'])
-  return crypto.subtle.exportKey('raw', key)
-}
-
-async function generateECDHKeyPair(): Promise<CryptoKeyPair> {
-  return crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveKey', 'deriveBits'])
-}
-
-async function deriveSharedSecret(privateKey: CryptoKey, publicKey: CryptoKey): Promise<CryptoKey> {
-  return crypto.subtle.deriveKey(
-    { name: 'ECDH', public: publicKey },
-    privateKey,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt', 'decrypt'],
-  )
-}
-
-async function exportPublicKey(key: CryptoKey): Promise<string> {
-  const raw = await crypto.subtle.exportKey('raw', key)
-  return btoa(String.fromCharCode(...new Uint8Array(raw)))
-}
-
-async function importPublicKey(base64: string): Promise<CryptoKey> {
-  const binary = atob(base64)
-  const bytes = new Uint8Array(binary.length)
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
-  return crypto.subtle.importKey('raw', bytes, { name: 'ECDH', namedCurve: 'P-256' }, true, [])
-}
-
-async function encryptSenderKey(sharedSecret: CryptoKey, senderKeyRaw: ArrayBuffer): Promise<string> {
-  const iv = crypto.getRandomValues(new Uint8Array(12))
-  const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, tagLength: 128 }, sharedSecret, senderKeyRaw)
-  // Pack: [iv 12 bytes] [ciphertext]
-  const packed = new Uint8Array(12 + ciphertext.byteLength)
-  packed.set(iv, 0)
-  packed.set(new Uint8Array(ciphertext), 12)
-  return btoa(String.fromCharCode(...packed))
-}
-
-async function decryptSenderKey(sharedSecret: CryptoKey, encryptedBase64: string): Promise<ArrayBuffer> {
-  const binary = atob(encryptedBase64)
-  const packed = new Uint8Array(binary.length)
-  for (let i = 0; i < binary.length; i++) packed[i] = binary.charCodeAt(i)
-  const iv = packed.slice(0, 12)
-  const ciphertext = packed.slice(12)
-  return crypto.subtle.decrypt({ name: 'AES-GCM', iv, tagLength: 128 }, sharedSecret, ciphertext)
-}
-
-const IDENTITY_KEY_PARAMS = { name: 'ECDSA', namedCurve: 'P-256' } as const
-const IDENTITY_SIGN_PARAMS = { name: 'ECDSA', hash: 'SHA-256' } as const
-
-function toBase64(bytes: ArrayBuffer | Uint8Array): string {
-  return btoa(String.fromCharCode(...new Uint8Array(bytes)))
-}
-
-function fromBase64(value: string): Uint8Array<ArrayBuffer> {
-  const binary = atob(value)
-  const bytes = new Uint8Array(binary.length)
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
-  return bytes
-}
-
-/** Bytes an identity key signs: the ephemeral ECDH public key, then the sender id. */
-export function publicKeySigningPayload(publicKeyBase64: string, from: string): Uint8Array<ArrayBuffer> {
-  const key = fromBase64(publicKeyBase64)
-  const id = new TextEncoder().encode(from)
-  const payload = new Uint8Array(key.length + id.length)
-  payload.set(key, 0)
-  payload.set(id, key.length)
-  return payload
-}
-
-async function verifySignedPublicKey(
-  identityKeyBase64: string,
-  signatureBase64: string,
-  publicKeyBase64: string,
-  from: string,
-): Promise<boolean> {
-  try {
-    const identityKey = await crypto.subtle.importKey(
-      'raw', fromBase64(identityKeyBase64), IDENTITY_KEY_PARAMS, false, ['verify'],
-    )
-    return await crypto.subtle.verify(
-      IDENTITY_SIGN_PARAMS, identityKey, fromBase64(signatureBase64),
-      publicKeySigningPayload(publicKeyBase64, from),
-    )
-  } catch {
-    return false
-  }
-}
-
-/**
- * Compute a safety number from two per-session identity keys.
- * The fingerprint is a SHA-256 hash of the sorted concatenation of both raw keys,
- * displayed as groups of 5 digits (similar to Signal's Safety Numbers). It does
- * not change when the ephemeral ECDH keys rotate.
- */
-async function computeSafetyNumber(localRaw: Uint8Array<ArrayBuffer>, remoteRaw: Uint8Array<ArrayBuffer>): Promise<string> {
-
-  // Sort keys lexicographically so both sides compute the same fingerprint
-  let first: Uint8Array, second: Uint8Array
-  const cmp = compareBytes(localRaw, remoteRaw)
-  if (cmp <= 0) {
-    first = localRaw; second = remoteRaw
-  } else {
-    first = remoteRaw; second = localRaw
-  }
-
-  const combined = new Uint8Array(first.length + second.length)
-  combined.set(first, 0)
-  combined.set(second, first.length)
-
-  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', combined))
-
-  // Format as groups of 5 digits (12 groups = 60 digits, from 32 bytes)
-  let digits = ''
-  for (let i = 0; i < hash.length; i++) {
-    digits += hash[i].toString(10).padStart(3, '0')
-  }
-  // Take 60 digits, format as 12 groups of 5
-  const groups: string[] = []
-  for (let i = 0; i < 60; i += 5) {
-    groups.push(digits.slice(i, i + 5))
-  }
-  return groups.join(' ')
-}
-
-function compareBytes(a: Uint8Array, b: Uint8Array): number {
-  const len = Math.min(a.length, b.length)
-  for (let i = 0; i < len; i++) {
-    if (a[i] !== b[i]) return a[i] - b[i]
-  }
-  return a.length - b.length
 }
 
 // ── Hook ───────────────────────────────────────────────────────────────
