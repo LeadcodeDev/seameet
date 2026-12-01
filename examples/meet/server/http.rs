@@ -5,7 +5,7 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
-use seameet::ParticipantId;
+use seameet::{Admission, ParticipantId, Role};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tower_http::cors::{AllowOrigin, CorsLayer};
@@ -35,9 +35,13 @@ pub enum AuthOutcome {
     /// Stable identity provided by the integrator (e.g. derived from JWT sub).
     /// Reserved for integrators wiring a real IdP — not used by the
     /// `OpenAuth` / `SharedSecretAuth` providers shipped with this example.
-    Authenticated(ParticipantId),
+    Authenticated {
+        identity: ParticipantId,
+        display_name: Option<String>,
+        role: Role,
+    },
     /// Anonymous join accepted; server generates a fresh ParticipantId.
-    Anonymous,
+    Anonymous { role: Role },
     /// Refused. The reason is returned to the caller as `401 Unauthorized`.
     Rejected(String),
 }
@@ -137,8 +141,8 @@ async fn create_participant(
         .auth
         .authorize(bearer, &room_id, display_name.as_deref());
     let pid = match outcome {
-        AuthOutcome::Authenticated(pid) => pid,
-        AuthOutcome::Anonymous => ParticipantId::new(Uuid::new_v4()),
+        AuthOutcome::Authenticated { identity, .. } => identity,
+        AuthOutcome::Anonymous { .. } => ParticipantId::new(Uuid::new_v4()),
         AuthOutcome::Rejected(reason) => {
             warn!(room = %room_id, reason = %reason, "auth rejected");
             return error(StatusCode::UNAUTHORIZED, "unauthorized", &reason);
@@ -159,16 +163,27 @@ async fn create_participant(
 
 /// Authorizes a WebSocket `join` with the same provider as the HTTP route.
 ///
-/// Returns the identity the token proves, if any; the server then refuses a
-/// `join` that claims another participant id.
+/// Returns the admission the token earns: the identity it proves (the server
+/// then refuses a `join` that claims another participant id), its role and
+/// its display name.
 pub fn authorize_join(
     auth: &dyn AuthProvider,
     room_id: &str,
     token: Option<&str>,
-) -> Result<Option<ParticipantId>, String> {
+) -> Result<Admission, String> {
     match auth.authorize(token.filter(|t| !t.is_empty()), room_id, None) {
-        AuthOutcome::Authenticated(identity) => Ok(Some(identity)),
-        AuthOutcome::Anonymous => Ok(None),
+        AuthOutcome::Authenticated {
+            identity,
+            display_name,
+            role,
+        } => {
+            let admission = Admission::identified(identity).with_role(role);
+            Ok(match display_name {
+                Some(name) => admission.with_display_name(name),
+                None => admission,
+            })
+        }
+        AuthOutcome::Anonymous { role } => Ok(Admission::anonymous().with_role(role)),
         AuthOutcome::Rejected(reason) => Err(reason),
     }
 }
@@ -195,8 +210,14 @@ mod tests {
 
     #[test]
     fn join_with_token_returns_its_identity() {
-        let auth = Fixed(AuthOutcome::Authenticated(pid(1)));
-        assert_eq!(authorize_join(&auth, "r", Some("t")), Ok(Some(pid(1))));
+        let auth = Fixed(AuthOutcome::Authenticated {
+            identity: pid(1),
+            display_name: None,
+            role: Role::Member,
+        });
+        let admission = authorize_join(&auth, "r", Some("t")).unwrap();
+        assert_eq!(admission.identity, Some(pid(1)));
+        assert_eq!(admission.role, Role::Member);
     }
 
     #[test]
@@ -211,7 +232,7 @@ mod tests {
     async fn cors_origin_header(origin: &str) -> Option<HeaderValue> {
         use tower::ServiceExt;
         let app = router(AppState {
-            auth: Arc::new(Fixed(AuthOutcome::Anonymous)),
+            auth: Arc::new(Fixed(AuthOutcome::Anonymous { role: Role::Member })),
             allowed_origins: parse_allowed_origins("https://meet.example.com"),
         });
         let request = axum::http::Request::builder()
@@ -246,7 +267,17 @@ mod tests {
 
     #[test]
     fn anonymous_join_is_accepted() {
-        let auth = Fixed(AuthOutcome::Anonymous);
-        assert_eq!(authorize_join(&auth, "r", None), Ok(None));
+        let auth = Fixed(AuthOutcome::Anonymous { role: Role::Member });
+        let admission = authorize_join(&auth, "r", None).unwrap();
+        assert_eq!(admission.identity, None);
+        assert_eq!(admission.role, Role::Member);
+    }
+
+    #[test]
+    fn open_auth_join_is_host() {
+        let auth = Fixed(AuthOutcome::Anonymous { role: Role::Host });
+        let admission = authorize_join(&auth, "r", None).unwrap();
+        assert_eq!(admission.role, Role::Host);
+        assert_eq!(admission.identity, None);
     }
 }

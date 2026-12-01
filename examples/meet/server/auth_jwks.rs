@@ -3,7 +3,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
-use seameet::ParticipantId;
+use seameet::{ParticipantId, Role};
 use serde::Deserialize;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
@@ -47,6 +47,18 @@ struct Jwk {
 #[derive(Debug, Deserialize)]
 struct OidcClaims {
     sub: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    seameet_role: Option<Role>,
+    #[serde(default)]
+    seameet_room: Option<String>,
+}
+
+struct Validated {
+    identity: ParticipantId,
+    display_name: Option<String>,
+    role: Role,
 }
 
 /// Minimal JWKS-backed `AuthProvider`. Validates RS256 JWTs against keys
@@ -133,7 +145,7 @@ impl JwksAuth {
         }
     }
 
-    fn validate(&self, bearer: &str) -> Result<ParticipantId, String> {
+    fn validate(&self, bearer: &str, room_id: &str) -> Result<Validated, String> {
         let header = decode_header(bearer).map_err(|e| format!("bad token header: {e}"))?;
         let Some(kid) = header.kid else {
             return Err("token missing kid".to_owned());
@@ -156,8 +168,16 @@ impl JwksAuth {
 
         let data = decode::<OidcClaims>(bearer, key, &validation)
             .map_err(|e| format!("token rejected: {e}"))?;
-        let pid = map_sub_to_pid(self.config.pid_namespace, &data.claims.sub);
-        Ok(pid)
+        let claims = data.claims;
+        let role = match (claims.seameet_role, claims.seameet_room.as_deref()) {
+            (Some(Role::Host), Some(room)) if room == room_id => Role::Host,
+            _ => Role::Member,
+        };
+        Ok(Validated {
+            identity: map_sub_to_pid(self.config.pid_namespace, &claims.sub),
+            display_name: claims.name,
+            role,
+        })
     }
 }
 
@@ -165,14 +185,18 @@ impl AuthProvider for JwksAuth {
     fn authorize(
         &self,
         bearer: Option<&str>,
-        _room_id: &str,
+        room_id: &str,
         _display_name: Option<&str>,
     ) -> AuthOutcome {
         let Some(token) = bearer else {
             return AuthOutcome::Rejected("missing token".to_owned());
         };
-        match self.validate(token) {
-            Ok(pid) => AuthOutcome::Authenticated(pid),
+        match self.validate(token, room_id) {
+            Ok(v) => AuthOutcome::Authenticated {
+                identity: v.identity,
+                display_name: v.display_name,
+                role: v.role,
+            },
             Err(reason) => AuthOutcome::Rejected(reason),
         }
     }
@@ -223,13 +247,19 @@ mod tests {
     const TEST_N: &str = "vhIBPBbz6qoNX-uAOqL8Oommo0q2lCKz7snvAEdw3bboaMHON_PhY_7eFwEuNqvTm7SulaiR4rli-GcKQ3m5N5WimTULubDul3k15FVuxSJCQb7-_oUome3DI_ciT9j5qF8mW3WBKtQahjlV5WcfsCtvvxuBAPeHTDZ2GbA1TgpQCCrROIeZmVXDpsCcAFgWNBwrk_gcWb0vGMPDuiXaSQpD341k-5H8iZXBXCm7jqu6bgjhPbx7MgfurdfvFd1YQqGjsyp_7bYt4wKQnNXLEg0-Sk7CoofGzmomIGR10ltdh7gAZkFdQyVk0gvFV9-casVXpI3HHl7dylgJfhhCzw";
     const TEST_E: &str = "AQAB";
 
-    #[derive(Serialize)]
+    #[derive(Serialize, Default)]
     struct Claims<'a> {
         iss: &'a str,
         aud: &'a str,
         sub: &'a str,
         exp: u64,
         iat: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        seameet_role: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        seameet_room: Option<&'a str>,
     }
 
     fn now() -> u64 {
@@ -271,11 +301,12 @@ mod tests {
             sub: "user-42",
             exp: now() + 60,
             iat: now(),
+            ..Default::default()
         });
 
         let outcome = auth.authorize(Some(&token), "any-room", None);
         match outcome {
-            AuthOutcome::Authenticated(pid) => {
+            AuthOutcome::Authenticated { identity: pid, .. } => {
                 let expected = map_sub_to_pid(DEFAULT_PID_NAMESPACE, "user-42");
                 assert_eq!(pid, expected);
             }
@@ -294,6 +325,7 @@ mod tests {
             sub: "user-42",
             exp: now() - 600,
             iat: now() - 1200,
+            ..Default::default()
         });
         assert!(matches!(
             auth.authorize(Some(&token), "any-room", None),
@@ -310,6 +342,7 @@ mod tests {
             sub: "user-42",
             exp: now() + 60,
             iat: now(),
+            ..Default::default()
         });
         assert!(matches!(
             auth.authorize(Some(&token), "any-room", None),
@@ -326,6 +359,7 @@ mod tests {
             sub: "user-42",
             exp: now() + 60,
             iat: now(),
+            ..Default::default()
         });
         assert!(matches!(
             auth.authorize(Some(&token), "any-room", None),
@@ -342,6 +376,7 @@ mod tests {
             sub: "user-42",
             exp: now() + 60,
             iat: now(),
+            ..Default::default()
         });
         assert!(matches!(
             auth.authorize(Some(&token), "any-room", None),
@@ -422,10 +457,75 @@ mod tests {
             sub: "user-42",
             exp: now() + 60,
             iat: now(),
+            ..Default::default()
         });
         assert!(matches!(
             auth.authorize(Some(&token), "any-room", None),
-            AuthOutcome::Authenticated(_)
+            AuthOutcome::Authenticated { .. }
+        ));
+    }
+
+    fn claims_token(name: Option<&str>, role: Option<&str>, room: Option<&str>) -> String {
+        mint(Claims {
+            iss: "https://idp.example.com/",
+            aud: "seameet",
+            sub: "user-42",
+            exp: now() + 60,
+            iat: now(),
+            name,
+            seameet_role: role,
+            seameet_room: room,
+        })
+    }
+
+    #[tokio::test]
+    async fn host_claim_for_this_room_admits_host() {
+        let auth = auth_with_pem_key();
+        let token = claims_token(None, Some("host"), Some("r1"));
+        assert!(matches!(
+            auth.authorize(Some(&token), "r1", None),
+            AuthOutcome::Authenticated {
+                role: Role::Host,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn host_claim_for_other_room_admits_member() {
+        let auth = auth_with_pem_key();
+        let token = claims_token(None, Some("host"), Some("r2"));
+        assert!(matches!(
+            auth.authorize(Some(&token), "r1", None),
+            AuthOutcome::Authenticated {
+                role: Role::Member,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn name_claim_becomes_display_name() {
+        let auth = auth_with_pem_key();
+        let token = claims_token(Some("Awen MILLE"), None, None);
+        match auth.authorize(Some(&token), "r1", None) {
+            AuthOutcome::Authenticated { display_name, .. } => {
+                assert_eq!(display_name.as_deref(), Some("Awen MILLE"));
+            }
+            other => panic!("expected Authenticated, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn token_without_role_claims_is_member() {
+        let auth = auth_with_pem_key();
+        let token = claims_token(None, None, None);
+        assert!(matches!(
+            auth.authorize(Some(&token), "r1", None),
+            AuthOutcome::Authenticated {
+                role: Role::Member,
+                ..
+            }
         ));
     }
 }
