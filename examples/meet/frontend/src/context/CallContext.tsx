@@ -11,6 +11,8 @@ import { reduceRecording, isRecordingNotice, type RecordingState } from '@/lib/r
 import { pushRecentSpeaker } from '@/lib/roomMode'
 import { useVerification, type VerificationStatus } from '@/hooks/useVerification'
 
+const FATAL_ERROR_CODES = new Set([401, 403])
+
 interface CallContextValue {
   participantId: string
   displayName: string
@@ -172,7 +174,7 @@ export function CallProvider({ participantId, displayName, roomId, authToken, in
       }
       if (msg.type === 'error') {
         console.warn(`[CallContext] signaling error ${msg.code}: ${msg.message}`)
-        setFatalError({ code: msg.code, message: msg.message })
+        if (FATAL_ERROR_CODES.has(msg.code)) setFatalError({ code: msg.code, message: msg.message })
         webrtcHandlerRef.current(msg)
         return
       }
@@ -361,6 +363,18 @@ export function CallProvider({ participantId, displayName, roomId, authToken, in
   }, [connectedApps, e2ee])
 
   const handleSendChatMessage = useCallback((content: string) => {
+    if (signaling.state !== 'open') {
+      const ts = Date.now()
+      setChatMessages(prev => [...prev, {
+        id: `__system-${ts}`,
+        from: '__system',
+        displayName: 'system',
+        content: 'Message non envoyé : connexion perdue.',
+        timestamp: ts,
+        system: true,
+      }])
+      return
+    }
     if (e2eeRef.current.enabled) {
       e2eeRef.current.encryptChat(content).then((result) => {
         if (result) {
