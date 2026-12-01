@@ -74,7 +74,12 @@ impl RoomServer {
                 while let Some(conn) = listener.accept().await {
                     let state = Arc::clone(&state);
                     let hooks = Arc::clone(&hooks);
-                    tokio::spawn(crate::signaling::engine::run_connection(conn, state, hooks));
+                    tokio::spawn(crate::signaling::engine::run_connection(
+                        conn,
+                        state,
+                        hooks,
+                        std::future::pending(),
+                    ));
                 }
                 info!("RoomServer listener closed");
             })
@@ -84,7 +89,12 @@ impl RoomServer {
                 while let Some(conn) = listener.accept().await {
                     let state = Arc::clone(&state);
                     let hooks = Arc::clone(&hooks);
-                    tokio::spawn(crate::signaling::engine::run_connection(conn, state, hooks));
+                    tokio::spawn(crate::signaling::engine::run_connection(
+                        conn,
+                        state,
+                        hooks,
+                        std::future::pending(),
+                    ));
                 }
                 info!("RoomServer listener closed");
             })

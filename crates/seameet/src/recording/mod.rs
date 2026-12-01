@@ -124,6 +124,16 @@ impl Recordings {
         self.request(|reply| Command::Finalize { key, reply }).await
     }
 
+    pub(crate) async fn shutdown(&self) {
+        let Some(commands) = self.commands.as_ref() else {
+            return;
+        };
+        let (done, drained) = oneshot::channel();
+        if commands.send(Command::Shutdown { done }).await.is_ok() {
+            let _ = drained.await;
+        }
+    }
+
     async fn request<T>(
         &self,
         command: impl FnOnce(Reply<T>) -> Command,

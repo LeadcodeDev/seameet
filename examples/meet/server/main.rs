@@ -271,9 +271,32 @@ async fn main() {
     });
 
     // ── Run SFU until shutdown ─────────────────────────────────────────
-    server.run().await;
+    server.run_until(shutdown_signal()).await;
 
     http_handle.abort();
+}
+
+async fn shutdown_signal() {
+    let interrupt = tokio::signal::ctrl_c();
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut stream) => {
+                stream.recv().await;
+            }
+            Err(error) => {
+                warn!(%error, "SIGTERM handler not installed");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = interrupt => {}
+        _ = terminate => {}
+    }
+    info!("shutting down");
 }
 
 #[cfg(all(test, feature = "s3"))]
