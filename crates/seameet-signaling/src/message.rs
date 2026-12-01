@@ -346,6 +346,50 @@ impl SdpMessage {
             Self::Error { .. } => "error",
         }
     }
+
+    /// The participant a client message claims to come from.
+    ///
+    /// `None` for variants only the server sends.
+    pub fn sender(&self) -> Option<ParticipantId> {
+        match self {
+            Self::Join { participant, .. } | Self::Leave { participant, .. } => Some(*participant),
+            Self::Offer { from, .. }
+            | Self::Answer { from, .. }
+            | Self::IceCandidate { from, .. }
+            | Self::ScreenShareStarted { from, .. }
+            | Self::ScreenShareStopped { from, .. }
+            | Self::MuteAudio { from, .. }
+            | Self::UnmuteAudio { from, .. }
+            | Self::MuteVideo { from, .. }
+            | Self::UnmuteVideo { from, .. }
+            | Self::VideoConfigChanged { from, .. }
+            | Self::RequestKeyframe { from, .. }
+            | Self::E2eePublicKey { from, .. }
+            | Self::E2eeSenderKey { from, .. }
+            | Self::E2eeKeyRotation { from, .. }
+            | Self::ChatMessage { from, .. } => Some(*from),
+            Self::Ready { .. }
+            | Self::PeerJoined { .. }
+            | Self::PeerLeft { .. }
+            | Self::RequestRenegotiation { .. }
+            | Self::RoomStatus { .. }
+            | Self::ActiveSpeaker { .. }
+            | Self::ScreenShareRouted { .. }
+            | Self::Error { .. } => None,
+        }
+    }
+
+    /// The participant a client message is addressed to, if any.
+    pub fn target(&self) -> Option<ParticipantId> {
+        match self {
+            Self::Offer { to, .. } => *to,
+            Self::Answer { to, .. }
+            | Self::IceCandidate { to, .. }
+            | Self::E2eeSenderKey { to, .. } => Some(*to),
+            Self::RequestKeyframe { target, .. } => Some(*target),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
