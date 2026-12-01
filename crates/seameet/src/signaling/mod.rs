@@ -3,20 +3,22 @@
 //! Provides transport-agnostic signaling for SDP offer/answer exchange,
 //! ICE candidate forwarding, and room management.
 //!
-//! The core types ([`engine`], [`transport`], [`message`]) are always
-//! available. WebSocket adapters are gated behind the `tungstenite` feature flag
-//! (enabled by default).
+//! The wire messages ([`message`]) are always available. The WebSocket
+//! client needs `tungstenite`; the engine, transport and listener used by the
+//! server need `sfu`.
 
+#[cfg(feature = "sfu")]
 pub mod engine;
 pub mod message;
 pub mod traits;
+#[cfg(feature = "sfu")]
 pub mod transport;
 
-#[cfg(feature = "tungstenite")]
-pub mod room_server;
+#[cfg(all(test, feature = "sfu"))]
+mod room_server;
 #[cfg(feature = "tungstenite")]
 pub mod ws;
-#[cfg(feature = "tungstenite")]
+#[cfg(feature = "sfu")]
 pub mod ws_listener;
 
 pub use message::SdpMessage;
@@ -25,7 +27,7 @@ pub use traits::SignalingBackend;
 #[cfg(feature = "tungstenite")]
 pub use ws::{WsSignaling, WsSignalingConfig};
 
-#[cfg(all(test, feature = "tungstenite"))]
+#[cfg(all(test, feature = "sfu"))]
 mod tests {
     use super::*;
     use crate::domain::ParticipantId;

@@ -51,16 +51,6 @@ pub struct Member {
 }
 
 impl Member {
-    /// Creates a new member.
-    pub fn new(id: ParticipantId, sink: WsSink) -> Self {
-        Self {
-            id,
-            sink,
-            display_name: None,
-            media_state: MemberMediaState::default(),
-        }
-    }
-
     /// Creates a new member with a display name.
     pub fn with_display_name(id: ParticipantId, sink: WsSink, display_name: Option<String>) -> Self {
         Self {
@@ -74,11 +64,6 @@ impl Member {
     /// Sends a serialized message to this member. Returns `true` on success.
     pub fn send(&self, msg: &str) -> bool {
         self.sink.send(msg.to_owned())
-    }
-
-    /// Returns a clone of the underlying sink.
-    pub fn sink(&self) -> WsSink {
-        self.sink.clone()
     }
 }
 
@@ -131,11 +116,6 @@ impl Room {
         self.members.is_empty()
     }
 
-    /// Returns `true` if the room has no members.
-    pub fn is_empty(&self) -> bool {
-        self.members.is_empty()
-    }
-
     /// Returns the member with the given id, if present.
     pub fn get(&self, id: &ParticipantId) -> Option<&Member> {
         self.members.get(id)
@@ -147,13 +127,6 @@ impl Room {
             if member.id != *exclude {
                 member.send(msg);
             }
-        }
-    }
-
-    /// Sends a message to a specific member by id.
-    pub fn send_to(&self, id: &ParticipantId, msg: &str) {
-        if let Some(member) = self.members.get(id) {
-            member.send(msg);
         }
     }
 
@@ -532,8 +505,10 @@ pub trait SignalingHooks: Send + Sync + 'static {
 }
 
 /// No-op hooks for a plain signaling relay server.
+#[cfg(test)]
 pub struct NoopHooks;
 
+#[cfg(test)]
 impl SignalingHooks for NoopHooks {
     async fn on_message(
         &self,
@@ -555,12 +530,14 @@ impl SignalingHooks for NoopHooks {
     }
 }
 
+#[cfg(test)]
 /// `NoopHooks` variant that enforces an E2EE handshake deadline.
 /// Used by [`RoomServer::require_e2ee`](crate::signaling::room_server::RoomServer::require_e2ee).
 pub struct E2eeNoopHooks {
     pub timeout: std::time::Duration,
 }
 
+#[cfg(test)]
 impl SignalingHooks for E2eeNoopHooks {
     async fn on_message(
         &self,

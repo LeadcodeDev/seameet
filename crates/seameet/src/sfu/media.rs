@@ -53,7 +53,6 @@ pub enum PeerCmd {
 }
 
 pub struct ForwardedMedia {
-    pub pt: u8,
     pub seq_no: u64,
     pub time: u32,
     pub marker: bool,
@@ -913,7 +912,6 @@ async fn drain_outputs(
                             };
                             if try_reserve_media_slot(counter, cap) {
                                 let _ = peer.cmd_tx.send(PeerCmd::Media(ForwardedMedia {
-                                    pt: *pkt.header.payload_type,
                                     seq_no: (*pkt.seq_no).into(),
                                     time: pkt.header.timestamp,
                                     marker: pkt.header.marker,
@@ -2248,7 +2246,6 @@ a=mid:3\r\n";
 
         let source = pid(42);
         let media = ForwardedMedia {
-            pt: video_pt,
             seq_no: 1,
             time: 90000,
             marker: true,
@@ -2293,7 +2290,6 @@ a=mid:3\r\n";
 
         // Send audio packet.
         let audio_media = ForwardedMedia {
-            pt: audio_pt,
             seq_no: 1,
             time: 48000,
             marker: false,
@@ -2313,7 +2309,6 @@ a=mid:3\r\n";
 
         // Send video packet.
         let video_media = ForwardedMedia {
-            pt: video_pt,
             seq_no: 1,
             time: 90000,
             marker: true,
@@ -2351,7 +2346,7 @@ a=mid:3\r\n";
 
         // Source 1 sends video.
         let m1 = ForwardedMedia {
-            pt: video_pt, seq_no: 1, time: 90000, marker: true,
+            seq_no: 1, time: 90000, marker: true,
             payload: Bytes::from(vec![0u8; 100]), is_audio: false, is_screen: false,
             source_pid: source1, wallclock: Instant::now(),
         ext_vals: Arc::new(ExtensionValues::default()),
@@ -2365,7 +2360,7 @@ a=mid:3\r\n";
 
         // Source 2 sends video.
         let m2 = ForwardedMedia {
-            pt: video_pt, seq_no: 1, time: 90000, marker: true,
+            seq_no: 1, time: 90000, marker: true,
             payload: Bytes::from(vec![0u8; 100]), is_audio: false, is_screen: false,
             source_pid: source2, wallclock: Instant::now(),
         ext_vals: Arc::new(ExtensionValues::default()),
@@ -2398,7 +2393,7 @@ a=mid:3\r\n";
 
         for i in 0..5 {
             let media = ForwardedMedia {
-                pt: video_pt, seq_no: i, time: 90000 + i as u32 * 3000,
+                seq_no: i, time: 90000 + i as u32 * 3000,
                 marker: false, payload: Bytes::from(vec![0u8; 100]),
                 is_audio: false, is_screen: false,
                 source_pid: source, wallclock: Instant::now(),
@@ -2429,7 +2424,7 @@ a=mid:3\r\n";
         let mut rtp_tx_count: u64 = 0;
 
         let media = ForwardedMedia {
-            pt: video_pt, seq_no: 1, time: 90000, marker: true,
+            seq_no: 1, time: 90000, marker: true,
             payload: Bytes::from(vec![0u8; 100]), is_audio: false, is_screen: false,
             source_pid: pid(42), wallclock: Instant::now(),
         ext_vals: Arc::new(ExtensionValues::default()),
@@ -2522,7 +2517,7 @@ a=mid:3\r\n";
 
         // User2 sends video → slot created.
         let media = ForwardedMedia {
-            pt: video_pt, seq_no: 1, time: 90000, marker: true,
+            seq_no: 1, time: 90000, marker: true,
             payload: Bytes::from(vec![0u8; 100]), is_audio: false, is_screen: false,
             source_pid: user2, wallclock: Instant::now(),
         ext_vals: Arc::new(ExtensionValues::default()),
@@ -2543,7 +2538,7 @@ a=mid:3\r\n";
 
         // User2 reconnects → sends video again.
         let media2 = ForwardedMedia {
-            pt: video_pt, seq_no: 1, time: 90000, marker: true,
+            seq_no: 1, time: 90000, marker: true,
             payload: Bytes::from(vec![0u8; 100]), is_audio: false, is_screen: false,
             source_pid: user2, wallclock: Instant::now(),
         ext_vals: Arc::new(ExtensionValues::default()),
@@ -2582,7 +2577,7 @@ a=mid:3\r\n";
         // User2 sends 10 video packets.
         for i in 0..10 {
             let media = ForwardedMedia {
-                pt: video_pt, seq_no: i, time: 90000 + i as u32 * 3000,
+                seq_no: i, time: 90000 + i as u32 * 3000,
                 marker: false, payload: Bytes::from(vec![0u8; 100]),
                 is_audio: false, is_screen: false,
                 source_pid: user2, wallclock: Instant::now(),
@@ -2604,7 +2599,7 @@ a=mid:3\r\n";
 
         // User2 reconnects and sends 1 packet.
         let media = ForwardedMedia {
-            pt: video_pt, seq_no: 1, time: 90000, marker: true,
+            seq_no: 1, time: 90000, marker: true,
             payload: Bytes::from(vec![0u8; 100]), is_audio: false, is_screen: false,
             source_pid: user2, wallclock: Instant::now(),
         ext_vals: Arc::new(ExtensionValues::default()),
@@ -2641,7 +2636,7 @@ a=mid:3\r\n";
         // Both sources send video.
         for source in [user2, user3] {
             let media = ForwardedMedia {
-                pt: video_pt, seq_no: 1, time: 90000, marker: true,
+                seq_no: 1, time: 90000, marker: true,
                 payload: Bytes::from(vec![0u8; 100]), is_audio: false, is_screen: false,
                 source_pid: source, wallclock: Instant::now(),
             ext_vals: Arc::new(ExtensionValues::default()),
@@ -2661,7 +2656,7 @@ a=mid:3\r\n";
 
         // User3 still forwards fine.
         let media = ForwardedMedia {
-            pt: video_pt, seq_no: 2, time: 93000, marker: false,
+            seq_no: 2, time: 93000, marker: false,
             payload: Bytes::from(vec![0u8; 100]), is_audio: false, is_screen: false,
             source_pid: user3, wallclock: Instant::now(),
         ext_vals: Arc::new(ExtensionValues::default()),

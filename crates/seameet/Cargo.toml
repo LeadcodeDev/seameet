@@ -19,8 +19,8 @@ sfu         = ["tungstenite", "dep:dashmap", "dep:str0m", "dep:bytes"]
 # Experimental: in-process `Room` with its own media pipeline. It does not
 # carry media to remote browsers yet; use `SeaMeetServer` (feature `sfu`).
 room        = ["dep:str0m", "dep:rand", "dep:bytes", "dep:tokio-stream"]
-opus-ffi    = ["dep:audiopus"]
-vp8-ffi     = ["dep:vpx"]
+opus-ffi    = ["room", "dep:audiopus"]
+vp8-ffi     = ["room", "dep:vpx"]
 
 [dependencies]
 tokio             = { version = "1", features = ["rt", "net", "sync", "time", "macros"] }

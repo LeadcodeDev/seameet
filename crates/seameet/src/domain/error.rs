@@ -2,6 +2,7 @@ use crate::domain::participant::ParticipantId;
 
 /// All errors that can occur within the SeaMeet system.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum SeaMeetError {
     /// An I/O error occurred.
     #[error(transparent)]
@@ -27,9 +28,6 @@ pub enum SeaMeetError {
     #[error("participant not found: {0}")]
     ParticipantNotFound(ParticipantId),
 }
-
-/// Convenience alias used throughout the crate.
-pub type Result<T> = std::result::Result<T, SeaMeetError>;
 
 #[cfg(test)]
 mod tests {

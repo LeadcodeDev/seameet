@@ -6,6 +6,7 @@ use crate::domain::ParticipantId;
 /// [`tokio::sync::broadcast`], so lagged receivers simply miss events — the
 /// server is never blocked.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum ServerEvent {
     PeerConnected {
         participant: ParticipantId,
