@@ -12,11 +12,7 @@ use super::{STORAGE_BUFFER_BYTES, STORAGE_RETRY_BUDGET};
 
 pub(crate) enum StorageJob {
     Manifest(Bytes),
-    Chunk {
-        key: ObjectKey,
-        bytes: Bytes,
-        manifest: Bytes,
-    },
+    Chunk { key: ObjectKey, bytes: Bytes },
     Finish(Box<Manifest>),
 }
 
@@ -30,9 +26,7 @@ impl StorageJob {
     fn len(&self) -> usize {
         match self {
             StorageJob::Manifest(manifest) => manifest.len(),
-            StorageJob::Chunk {
-                bytes, manifest, ..
-            } => bytes.len() + manifest.len(),
+            StorageJob::Chunk { bytes, .. } => bytes.len(),
             StorageJob::Finish(_) => 0,
         }
     }
@@ -54,14 +48,7 @@ async fn store<S: RecordingSink>(
 ) -> Result<Option<Manifest>, String> {
     match job {
         StorageJob::Manifest(manifest) => put(sink, manifest_key, manifest).await?,
-        StorageJob::Chunk {
-            key,
-            bytes,
-            manifest,
-        } => {
-            put(sink, &key, bytes).await?;
-            put(sink, manifest_key, manifest).await?;
-        }
+        StorageJob::Chunk { key, bytes } => put(sink, &key, bytes).await?,
         StorageJob::Finish(manifest) => return Ok(Some(*manifest)),
     }
     Ok(None)
@@ -148,10 +135,12 @@ mod tests {
         tx.send(StorageJob::Chunk {
             key: key("r/parts/p-0/00000.opus"),
             bytes: Bytes::from_static(b"chunk"),
-            manifest: Bytes::from_static(b"manifest"),
         })
         .await
         .unwrap();
+        tx.send(StorageJob::Manifest(Bytes::from_static(b"manifest")))
+            .await
+            .unwrap();
         drop(tx);
         let result = run_storage(Arc::clone(&sink), key("r/manifest.json"), rx).await;
         assert!(matches!(result, Ok(None)));
@@ -172,7 +161,6 @@ mod tests {
         StorageJob::Chunk {
             key: key(&format!("r/parts/p-0/{i:05}.opus")),
             bytes: Bytes::from(vec![0; len]),
-            manifest: Bytes::from_static(b"manifest"),
         }
     }
 
@@ -184,6 +172,9 @@ mod tests {
         for i in 0..8 {
             tx.send(chunk(i, 16)).await.unwrap();
         }
+        tx.send(StorageJob::Manifest(Bytes::from_static(b"manifest")))
+            .await
+            .unwrap();
         sleep(Duration::from_secs(3)).await;
         sink.heal();
         drop(tx);

@@ -785,15 +785,13 @@ mod tests {
         let key = manifest_key(rid);
         let mut stored = 0;
         for output in rec.out {
-            if let IngestOutput::Chunk {
-                key: chunk,
-                bytes,
-                manifest,
-            } = output
-            {
-                sink.put(&chunk, bytes).await.unwrap();
-                sink.put(&key, manifest).await.unwrap();
-                stored += 1;
+            match output {
+                IngestOutput::Chunk { key: chunk, bytes } => {
+                    sink.put(&chunk, bytes).await.unwrap();
+                    stored += 1;
+                }
+                IngestOutput::Manifest(manifest) => sink.put(&key, manifest).await.unwrap(),
+                IngestOutput::Undecryptable { .. } => {}
             }
         }
         assert_eq!(stored, 2);

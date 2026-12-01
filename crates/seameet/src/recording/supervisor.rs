@@ -484,16 +484,11 @@ fn forward(
 ) {
     for output in out.drain(..) {
         match output {
-            IngestOutput::Chunk {
-                key,
-                bytes,
-                manifest,
-            } => {
-                let _ = jobs.blocking_send(StorageJob::Chunk {
-                    key,
-                    bytes,
-                    manifest,
-                });
+            IngestOutput::Chunk { key, bytes } => {
+                let _ = jobs.blocking_send(StorageJob::Chunk { key, bytes });
+            }
+            IngestOutput::Manifest(manifest) => {
+                let _ = jobs.blocking_send(StorageJob::Manifest(manifest));
             }
             IngestOutput::Undecryptable {
                 participant,
