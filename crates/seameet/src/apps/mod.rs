@@ -1,8 +1,10 @@
 //! End-to-end encryption identity for system apps attached to a room.
 
+mod frame;
 mod identity;
 mod key_exchange;
 
+pub use frame::{FrameDecryptor, FrameError};
 pub use identity::{Fingerprint, SystemIdentityKey};
 pub use key_exchange::KeyError;
 
