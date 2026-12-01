@@ -96,7 +96,10 @@ export class MockRTCPeerConnection {
   onnegotiationneeded: (() => void) | null = null
   onicecandidateerror: ((ev: Event) => void) | null = null
 
-  constructor(_config?: RTCConfiguration) {
+  config: RTCConfiguration | undefined
+
+  constructor(config?: RTCConfiguration) {
+    this.config = config
     MockRTCPeerConnection.instances.push(this)
   }
 

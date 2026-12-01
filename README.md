@@ -354,6 +354,12 @@ Use this list before exposing seameet to anyone outside your local machine.
 - [ ] **E2EE on by default** for end-user-facing deployments, as the example does.
 - [ ] **Safety-number UX.** Decide whether your users need to verify safety numbers and surface them prominently if so.
 
+## Deployment limits
+
+- **Media is UDP only.** The SFU opens a single UDP port for RTP/RTCP and offers no TCP or TLS fallback. Clients on networks that block outbound UDP cannot send or receive media.
+- **One process holds all state.** Rooms, participants, chat history and recordings in progress live in the memory of one server process. You cannot spread a room across instances, and a restart ends every call.
+- **No ICE server by default.** The demo frontend contacts no STUN or TURN server unless you set `VITE_ICE_SERVERS`, so client addresses are not sent to a third party.
+
 ## Demo app
 
 A complete video-conferencing application lives in `examples/meet/` with a React + TypeScript frontend and the Rust SFU server.
@@ -394,6 +400,12 @@ Environment variables for the server:
 | `SEAMEET_AUTH_TOKEN` | unset                  | Shared secret checked on `POST /rooms/:id/participants` and on the WebSocket `Join`. **If unset and no JWKS is configured, the server starts in OPEN mode.** |
 | `SEAMEET_ALLOWED_ORIGINS` | local dev origins | Comma-separated browser origins allowed by CORS on the HTTP API (ports 3000 and 5173 on localhost by default) |
 | `RUST_LOG`           | `meet=info,str0m=warn` | Log filter                                                                                   |
+
+Build-time variables for the frontend (read by Vite, passed as `--build-arg` to the Docker build):
+
+| Variable           | Default | Description |
+| ------------------ | ------- | ----------- |
+| `VITE_ICE_SERVERS` | empty   | JSON array of `RTCIceServer` entries, e.g. `[{"urls":"turn:turn.example.com:3478","username":"u","credential":"c"}]`. Empty means no STUN or TURN server. The value is shipped in the bundle, so any credential in it is public |
 
 ## Feature flags
 
