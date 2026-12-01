@@ -817,10 +817,7 @@ impl SignalingHooks for SfuServer {
         for (room_id, _) in affected_rooms {
             let room_peers = {
                 let rooms = self.rooms.read().await;
-                rooms.get(room_id).map(|r| {
-                    r.speakers.forget(&pid);
-                    Arc::clone(&r.peers)
-                })
+                rooms.get(room_id).map(|r| Arc::clone(&r.peers))
             };
             if let Some(room_peers) = room_peers {
                 let screen_stopped = SdpMessage::ScreenShareStopped {

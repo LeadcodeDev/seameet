@@ -27,11 +27,12 @@ impl RoomSpeakers {
         *level = SMOOTHING * loudness + (1.0 - SMOOTHING) * *level;
     }
 
-    pub(crate) fn forget(&self, pid: &ParticipantId) {
-        self.levels.remove(pid);
-    }
-
-    fn elect(&self, current: &mut Option<ParticipantId>) -> Option<(ParticipantId, u8)> {
+    fn elect(
+        &self,
+        current: &mut Option<ParticipantId>,
+        is_member: impl Fn(&ParticipantId) -> bool,
+    ) -> Option<(ParticipantId, u8)> {
+        self.levels.retain(|pid, _| is_member(pid));
         if current.is_some_and(|pid| !self.levels.contains_key(&pid)) {
             *current = None;
         }
@@ -63,7 +64,9 @@ pub(crate) async fn run_election(
         let (Some(speakers), Some(peers)) = (speakers.upgrade(), peers.upgrade()) else {
             return;
         };
-        let Some((speaker, level)) = speakers.elect(&mut current) else {
+        let members = peers.read().await;
+        let Some((speaker, level)) = speakers.elect(&mut current, |pid| members.contains_key(pid))
+        else {
             continue;
         };
         let msg = SdpMessage::ActiveSpeaker {
@@ -74,7 +77,7 @@ pub(crate) async fn run_election(
         let Ok(json) = serde_json::to_string(&msg) else {
             continue;
         };
-        for peer in peers.read().await.values() {
+        for peer in members.values() {
             let _ = peer.ws_tx.send(json.clone());
         }
     }
@@ -95,6 +98,10 @@ mod tests {
         ParticipantId::new(uuid::Uuid::from_u128(n))
     }
 
+    fn anyone(_: &ParticipantId) -> bool {
+        true
+    }
+
     fn speak(speakers: &RoomSpeakers, loud: ParticipantId, quiet: &[ParticipantId]) {
         for _ in 0..20 {
             speakers.record(loud, LOUD);
@@ -111,11 +118,11 @@ mod tests {
         let mut current = None;
 
         speak(&speakers, a, &[b]);
-        assert_eq!(speakers.elect(&mut current).map(|e| e.0), Some(a));
+        assert_eq!(speakers.elect(&mut current, anyone).map(|e| e.0), Some(a));
         speak(&speakers, b, &[a]);
-        assert_eq!(speakers.elect(&mut current).map(|e| e.0), Some(b));
+        assert_eq!(speakers.elect(&mut current, anyone).map(|e| e.0), Some(b));
         speak(&speakers, a, &[b]);
-        assert_eq!(speakers.elect(&mut current).map(|e| e.0), Some(a));
+        assert_eq!(speakers.elect(&mut current, anyone).map(|e| e.0), Some(a));
     }
 
     #[test]
@@ -125,12 +132,12 @@ mod tests {
         let mut current = None;
 
         speak(&speakers, a, &[b]);
-        assert!(speakers.elect(&mut current).is_some());
+        assert!(speakers.elect(&mut current, anyone).is_some());
         for _ in 0..20 {
             speakers.record(a, SILENT);
             speakers.record(b, SILENT);
         }
-        assert_eq!(speakers.elect(&mut current), None);
+        assert_eq!(speakers.elect(&mut current, anyone), None);
         assert_eq!(current, Some(a));
     }
 
@@ -141,9 +148,9 @@ mod tests {
         let mut current = None;
 
         speak(&speakers, a, &[]);
-        assert!(speakers.elect(&mut current).is_some());
+        assert!(speakers.elect(&mut current, anyone).is_some());
         speak(&speakers, a, &[]);
-        assert_eq!(speakers.elect(&mut current), None);
+        assert_eq!(speakers.elect(&mut current, anyone), None);
     }
 
     #[test]
@@ -153,11 +160,24 @@ mod tests {
         let mut current = None;
 
         speak(&speakers, a, &[]);
-        assert!(speakers.elect(&mut current).is_some());
-        speakers.forget(&a);
-        assert_eq!(speakers.elect(&mut current), None);
+        assert!(speakers.elect(&mut current, anyone).is_some());
+        assert_eq!(speakers.elect(&mut current, |pid| *pid != a), None);
+        assert_eq!(current, None);
         speak(&speakers, a, &[]);
-        assert_eq!(speakers.elect(&mut current).map(|e| e.0), Some(a));
+        assert_eq!(speakers.elect(&mut current, anyone).map(|e| e.0), Some(a));
+    }
+
+    #[test]
+    fn late_level_from_a_departed_peer_is_never_elected() {
+        let speakers = RoomSpeakers::default();
+        let (a, b) = (pid(1), pid(2));
+        let mut current = None;
+        let present = |pid: &ParticipantId| *pid == a;
+
+        speak(&speakers, b, &[a]);
+        assert_eq!(speakers.elect(&mut current, present), None);
+        assert!(!speakers.levels.contains_key(&b));
+        assert_eq!(current, None);
     }
 
     #[test]
@@ -167,7 +187,7 @@ mod tests {
         for _ in 0..20 {
             speakers.record(pid(1), SILENT);
         }
-        assert_eq!(speakers.elect(&mut current), None);
+        assert_eq!(speakers.elect(&mut current, anyone), None);
     }
 
     fn peer() -> (SfuPeer, mpsc::Receiver<String>) {
