@@ -18,9 +18,9 @@
 //! let server = SeaMeetServer::builder()
 //!     .ws_addr("0.0.0.0:3001")
 //!     .udp_port(10000)
-//!     .on_authenticate(|_pid, _room, token| async move {
-//!         match token {
-//!             Some(t) if t == "secret" => Ok(()),
+//!     .on_authenticate(|_room, token| async move {
+//!         match token.as_deref() {
+//!             Some("secret") => Ok(None),
 //!             _ => Err("invalid token".to_owned()),
 //!         }
 //!     })
