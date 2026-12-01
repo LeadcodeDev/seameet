@@ -24,7 +24,7 @@ Mesh (P2P)                        MCU                             SFU
  Each uploads N-1 times.    Server decodes, mixes           Each uploads once.
  No server needed, but      into one stream, and            Server only routes
  collapses above 3-4        re-encodes. Very high           packets — no transcoding.
- participants.              CPU cost on server.             Scales well.
+ participants.              CPU cost on server.             See Load test.
 ```
 
 The SFU model is the sweet spot for real-time conferencing: it removes the upload bottleneck from clients (each stream is sent only once) while keeping server costs low (no transcoding). The server can also make smart forwarding decisions like only relaying the active speaker in high resolution.
@@ -337,6 +337,26 @@ We assume four kinds of adversary and design accordingly:
 - **No rotation on leave.** A departing peer is not rotated out immediately: the DH ratchet every 2 minutes provides forward secrecy. At each rotation the new key is sent to every room member, media switches to it 1.5 s later, and the previous key is dropped 5 s after that.
 - **No rotation on join.** A joining peer cannot decrypt past frames (they never had the old key) but is not given a fresh key generation; rotation happens on the regular DH ratchet (every 2 minutes) instead.
 - **E2EE is forced on in the demo.** The lobby enables it for every participant and the example server calls `require_e2ee(true)`, which only checks that each participant announced a well-formed key: the SFU cannot see whether media is encrypted.
+
+## Load test
+
+`crates/seameet/tests/load.rs` starts a `SeaMeetServer`, joins N synthetic participants to one room through its `ConnectionHandler`, and has each one send media over real UDP (ICE, DTLS, SRTP): 50 audio packets of 120 bytes and 30 video frames of 3 × 1100 bytes per second. After a 2 s warm-up it reads `SeaMeetServer::stats()` and prints packets received, forwarded and delivered per second, plus drops and send errors.
+
+```bash
+SEAMEET_LOAD_PARTICIPANTS=8 SEAMEET_LOAD_SECS=10 \
+  cargo test -p seameet --features sfu --release --test load -- --ignored --nocapture
+```
+
+Measured on an Apple M2 Max (12 cores), release build, 10 s window. The synthetic participants run in the same process as the server, so these numbers are a lower bound for the server alone.
+
+| Participants | Received/s | Forwarded/s | Delivered/s | Dropped |
+| ------------ | ---------- | ----------- | ----------- | ------- |
+| 8            | 1 127      | 7 886       | 7 886       | 0       |
+| 16           | 2 243      | 33 557      | 33 419      | 838     |
+| 24           | 2 561      | 58 169      | 55 069      | 7 344   |
+| 32           | 1 943      | 60 196      | 57 174      | 270     |
+
+Forwarding saturates around 60 000 packets per second in this setup: from 24 participants the senders no longer reach their nominal rate (140 packets per second each) and the server starts dropping packets at its per-receiver queues. With 48 participants not every participant completes ICE within 60 s.
 
 ## Production checklist
 
