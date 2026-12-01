@@ -21,6 +21,8 @@ sfu         = ["tungstenite", "dep:dashmap", "dep:str0m", "dep:bytes"]
 room        = ["dep:str0m", "dep:rand", "dep:bytes", "dep:tokio-stream"]
 opus-ffi    = ["room", "dep:audiopus"]
 system-apps = ["sfu", "dep:p256", "dep:hkdf", "dep:sha2", "dep:aes-gcm", "dep:base64", "dep:zeroize"]
+recording   = ["system-apps", "dep:ogg", "tokio/fs"]
+recording-s3 = ["recording", "dep:object_store"]
 
 [dependencies]
 tokio             = { version = "1", features = ["rt", "net", "sync", "time", "macros"] }
@@ -43,7 +45,10 @@ sha2              = { version = "0.11", default-features = false, optional = tru
 aes-gcm           = { version = "0.11", default-features = false, features = ["aes", "alloc", "zeroize"], optional = true }
 base64            = { version = "0.22", optional = true }
 zeroize           = { version = "1", optional = true }
+ogg               = { version = "0.9.2", optional = true }
+object_store      = { version = "0.14.2", default-features = false, features = ["aws"], optional = true }
 
 [dev-dependencies]
-tokio        = { workspace = true }
+tokio        = { workspace = true, features = ["test-util"] }
 tokio-stream = { workspace = true }
+tempfile     = "3"

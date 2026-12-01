@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, screen, fireEvent } from '@testing-library/react'
+import { render, screen, fireEvent, cleanup } from '@testing-library/react'
 import { ControlBar } from '@/components/ControlBar'
 import React from 'react'
 
@@ -10,6 +10,8 @@ const mockToggleAudio = vi.fn()
 const mockToggleVideo = vi.fn()
 const mockStartScreenShare = vi.fn()
 const mockStopScreenShare = vi.fn()
+const mockStartRecording = vi.fn()
+const mockStopRecording = vi.fn()
 
 let callValues: Record<string, unknown>
 
@@ -53,6 +55,10 @@ function setCallValues(overrides: Record<string, unknown> = {}) {
     leave: mockLeave,
     roomId: 'test-room',
     e2eeEnabled: false,
+    localRole: 'host',
+    recording: null,
+    startRecording: mockStartRecording,
+    stopRecording: mockStopRecording,
     ...overrides,
   }
 }
@@ -101,5 +107,29 @@ describe('ControlBar', () => {
     expect(screen.getByTestId('btn-toggle-camera')).toBeDefined()
     expect(screen.getByTestId('btn-leave')).toBeDefined()
     expect(screen.getByTestId('btn-screen-share')).toBeDefined()
+  })
+
+  it('record button is shown to hosts only', () => {
+    setCallValues({ localRole: 'member' })
+    render(<ControlBar />)
+    expect(screen.queryByTestId('btn-record')).toBeNull()
+  })
+
+  it('record button starts and stops', () => {
+    render(<ControlBar />)
+    const idle = screen.getByTestId('btn-record')
+    expect(idle.getAttribute('data-recording')).toBe('off')
+    expect(idle.getAttribute('aria-label')).toBe('Start recording')
+    fireEvent.click(idle)
+    expect(mockStartRecording).toHaveBeenCalledOnce()
+    cleanup()
+
+    setCallValues({ recording: { recordingId: 'r1', startedAtMs: 0 } })
+    render(<ControlBar />)
+    const active = screen.getByTestId('btn-record')
+    expect(active.getAttribute('data-recording')).toBe('on')
+    expect(active.getAttribute('aria-label')).toBe('Stop recording')
+    fireEvent.click(active)
+    expect(mockStopRecording).toHaveBeenCalledOnce()
   })
 })

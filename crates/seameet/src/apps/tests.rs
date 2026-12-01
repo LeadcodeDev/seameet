@@ -17,18 +17,22 @@ use crate::signaling::apps::KeyAnnouncement;
 use crate::signaling::engine::{dispatch, SignalingState, WsSink};
 use crate::signaling::SdpMessage;
 
-const ROOM: &str = "r";
-const OPUS: &[u8] = b"opus payload";
+pub(crate) const ROOM: &str = "r";
+pub(crate) const OPUS: &[u8] = b"opus payload";
 
-struct Peer {
-    client: TestClient,
+pub(crate) struct Peer {
+    pub(crate) client: TestClient,
     input: mpsc::UnboundedSender<String>,
     output: mpsc::Receiver<String>,
-    seen: Vec<SdpMessage>,
+    pub(crate) seen: Vec<SdpMessage>,
 }
 
 impl Peer {
-    async fn join(server: &SeaMeetServer) -> Self {
+    pub(crate) async fn join(server: &SeaMeetServer) -> Self {
+        Self::join_with(server, None).await
+    }
+
+    pub(crate) async fn join_with(server: &SeaMeetServer, token: Option<&str>) -> Self {
         let handler = server.connection_handler();
         let (conn, input, output) = mock_connection();
         tokio::spawn(async move { handler.handle(conn).await });
@@ -42,28 +46,28 @@ impl Peer {
             participant: peer.id(),
             room_id: ROOM.into(),
             display_name: None,
-            token: None,
+            token: token.map(str::to_owned),
         });
         peer.until(|m| matches!(m, SdpMessage::Ready { .. }).then_some(()))
             .await;
         peer
     }
 
-    fn id(&self) -> ParticipantId {
+    pub(crate) fn id(&self) -> ParticipantId {
         self.client.id
     }
 
-    fn send(&self, msg: &SdpMessage) {
+    pub(crate) fn send(&self, msg: &SdpMessage) {
         self.input
             .send(serde_json::to_string(msg).unwrap())
             .unwrap();
     }
 
-    fn announce(&self) {
+    pub(crate) fn announce(&self) {
         self.send(&self.client.announce(ROOM));
     }
 
-    async fn next(&mut self) -> SdpMessage {
+    pub(crate) async fn next(&mut self) -> SdpMessage {
         loop {
             let raw = timeout(Duration::from_secs(2), self.output.recv())
                 .await
@@ -76,7 +80,7 @@ impl Peer {
         }
     }
 
-    async fn until<T>(&mut self, mut f: impl FnMut(&SdpMessage) -> Option<T>) -> T {
+    pub(crate) async fn until<T>(&mut self, mut f: impl FnMut(&SdpMessage) -> Option<T>) -> T {
         loop {
             if let Some(found) = f(&self.next().await) {
                 return found;
@@ -84,11 +88,11 @@ impl Peer {
         }
     }
 
-    async fn app_key(&mut self, app: ParticipantId) -> KeyAnnouncement {
+    pub(crate) async fn app_key(&mut self, app: ParticipantId) -> KeyAnnouncement {
         self.until(|m| app_announcement(m, app)).await
     }
 
-    async fn flush(&mut self) {
+    pub(crate) async fn flush(&mut self) {
         let id = self.id();
         self.send(&SdpMessage::MuteAudio {
             from: id,
@@ -105,7 +109,7 @@ impl Peer {
     }
 }
 
-fn app_announcement(msg: &SdpMessage, app: ParticipantId) -> Option<KeyAnnouncement> {
+pub(crate) fn app_announcement(msg: &SdpMessage, app: ParticipantId) -> Option<KeyAnnouncement> {
     match msg {
         SdpMessage::E2eePublicKey {
             from,
@@ -122,7 +126,7 @@ fn app_announcement(msg: &SdpMessage, app: ParticipantId) -> Option<KeyAnnouncem
     }
 }
 
-async fn server(
+pub(crate) async fn server(
     configure: impl FnOnce(SeaMeetServerBuilder) -> SeaMeetServerBuilder,
 ) -> SeaMeetServer {
     configure(

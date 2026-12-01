@@ -14,6 +14,12 @@ use tokio::task::JoinSet;
 
 #[cfg(feature = "system-apps")]
 use crate::apps::{Fingerprint, SystemApps, SystemIdentityKey};
+#[cfg(feature = "recording")]
+use crate::domain::RecordingId;
+#[cfg(feature = "recording")]
+use crate::recording::{
+    self, Manifest, RecorderDeps, RecorderFactory, RecordingError, RecordingSink, Recordings,
+};
 use crate::server_event::ServerEvent;
 
 // ── Closure type aliases ─────────────────────────────────────────────
@@ -268,6 +274,8 @@ pub struct SeaMeetServerBuilder {
     max_connections: usize,
     #[cfg(feature = "system-apps")]
     system_identity_key: Option<SystemIdentityKey>,
+    #[cfg(feature = "recording")]
+    recorder: Option<RecorderFactory>,
 }
 
 impl SeaMeetServerBuilder {
@@ -294,6 +302,8 @@ impl SeaMeetServerBuilder {
             max_connections: crate::signaling::ws_listener::DEFAULT_MAX_CONNECTIONS,
             #[cfg(feature = "system-apps")]
             system_identity_key: None,
+            #[cfg(feature = "recording")]
+            recorder: None,
         }
     }
 
@@ -459,6 +469,16 @@ impl SeaMeetServerBuilder {
         self
     }
 
+    /// Stores recordings in `sink` and enables host `start_recording` /
+    /// `stop_recording` requests. Without a sink, recording requests are
+    /// answered with 501 and [`SeaMeetServer::start_recording`] returns
+    /// [`RecordingError::NoSink`].
+    #[cfg(feature = "recording")]
+    pub fn recording_sink<S: RecordingSink>(mut self, sink: S) -> Self {
+        self.recorder = Some(Box::new(move |deps| recording::spawn(sink, deps)));
+        self
+    }
+
     // ── Build ────────────────────────────────────────────────────────
 
     pub async fn build(self) -> Result<SeaMeetServer, SeaMeetError> {
@@ -489,6 +509,8 @@ impl SeaMeetServerBuilder {
         };
 
         let sfu = SfuServer::new(sfu_config).await?;
+        #[cfg(feature = "recording")]
+        let taps = sfu.taps();
         let state = sfu.signaling_state();
         if self.require_e2ee {
             state.write().await.set_e2ee_required(true);
@@ -527,6 +549,18 @@ impl SeaMeetServerBuilder {
                 .unwrap_or_else(SystemIdentityKey::generate),
         );
 
+        #[cfg(feature = "recording")]
+        let recordings = {
+            let deps = RecorderDeps {
+                state: Arc::clone(&state),
+                apps: system_apps.clone(),
+                taps,
+                events: event_tx.clone(),
+            };
+            self.recorder
+                .map_or_else(Recordings::disabled, |factory| factory(deps))
+        };
+
         let shutdown = ShutdownHandle::new();
         let handler = ConnectionHandler {
             hooks,
@@ -543,6 +577,8 @@ impl SeaMeetServerBuilder {
             udp_port,
             #[cfg(feature = "system-apps")]
             system_apps,
+            #[cfg(feature = "recording")]
+            recordings,
         })
     }
 }
@@ -556,6 +592,8 @@ pub struct SeaMeetServer {
     udp_port: u16,
     #[cfg(feature = "system-apps")]
     system_apps: SystemApps,
+    #[cfg(feature = "recording")]
+    recordings: Recordings,
 }
 
 impl SeaMeetServer {
@@ -595,6 +633,33 @@ impl SeaMeetServer {
     #[cfg(feature = "system-apps")]
     pub fn system_identity_fingerprint(&self) -> Fingerprint {
         self.system_apps.fingerprint()
+    }
+
+    /// A handle that starts and stops recordings. It stays usable after
+    /// [`Self::run`] has consumed the server. Without a recording sink every
+    /// call returns [`RecordingError::NoSink`].
+    #[cfg(feature = "recording")]
+    pub fn recordings(&self) -> Recordings {
+        self.recordings.clone()
+    }
+
+    /// Starts recording `room_id`. See [`Recordings::start`].
+    #[cfg(feature = "recording")]
+    pub async fn start_recording(&self, room_id: &str) -> Result<RecordingId, RecordingError> {
+        self.recordings.start(room_id).await
+    }
+
+    /// Stops recording `room_id`. See [`Recordings::stop`].
+    #[cfg(feature = "recording")]
+    pub async fn stop_recording(&self, room_id: &str) -> Result<RecordingId, RecordingError> {
+        self.recordings.stop(room_id).await
+    }
+
+    /// Finalises the recording whose manifest is at `manifest_key`. See
+    /// [`Recordings::finalize`].
+    #[cfg(feature = "recording")]
+    pub async fn finalize_recording(&self, manifest_key: &str) -> Result<Manifest, RecordingError> {
+        self.recordings.finalize(manifest_key).await
     }
 
     /// A handle that stops [`Self::run`] / [`Self::run_until`].

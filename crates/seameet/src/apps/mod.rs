@@ -6,9 +6,9 @@ mod identity;
 mod key_exchange;
 mod runtime;
 #[cfg(test)]
-mod test_client;
+pub(crate) mod test_client;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::sync::Arc;
 
@@ -17,6 +17,8 @@ use tokio::task::JoinHandle;
 
 pub use crate::signaling::apps::AttachError;
 pub use frame::{FrameDecryptor, FrameError};
+#[cfg(all(test, feature = "recording"))]
+pub(crate) use identity::verify_announcement;
 pub use identity::{Fingerprint, SystemIdentityKey};
 pub use key_exchange::KeyError;
 

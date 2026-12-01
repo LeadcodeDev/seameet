@@ -22,6 +22,8 @@ export default defineConfig({
       timeout: 120_000,
       env: {
         HTTP_ADDR: '0.0.0.0:3002',
+        HOST_IP: '127.0.0.1',
+        SEAMEET_RECORDING_DIR: 'target/e2e-recordings',
       },
     },
     {

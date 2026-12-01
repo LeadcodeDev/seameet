@@ -1,0 +1,216 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use tokio::sync::{mpsc, oneshot};
+
+use super::finalize::finalize_from_key;
+use super::key::{manifest_key, ObjectKey};
+use super::manifest::Manifest;
+use super::sink::RecordingSink;
+use super::supervisor::{self, Context, Recording, Requester, StopRequest};
+use super::RecordingError;
+use crate::domain::{ParticipantId, RecordingId};
+use crate::signaling::message::RecordingStopReason;
+use crate::signaling::recording::{RecordingAction, RecordingRequest};
+
+pub(crate) type Reply<T> = oneshot::Sender<Result<T, RecordingError>>;
+
+pub(crate) enum Command {
+    Start {
+        room_id: String,
+        reply: Reply<RecordingId>,
+    },
+    Stop {
+        room_id: String,
+        reply: Reply<RecordingId>,
+    },
+    Finalize {
+        key: ObjectKey,
+        reply: Reply<Manifest>,
+    },
+    Finalized {
+        key: ObjectKey,
+    },
+    Released {
+        room_id: String,
+        id: RecordingId,
+    },
+    Ended {
+        room_id: String,
+        id: RecordingId,
+    },
+}
+
+struct Active {
+    id: RecordingId,
+    stop: Option<oneshot::Sender<StopRequest>>,
+}
+
+struct Controller<S: RecordingSink> {
+    ctx: Arc<Context<S>>,
+    active: HashMap<String, Active>,
+    live: HashMap<RecordingId, String>,
+    finalizing: HashSet<ObjectKey>,
+}
+
+pub(crate) async fn run<S: RecordingSink>(
+    ctx: Arc<Context<S>>,
+    mut commands: mpsc::Receiver<Command>,
+    mut requests: mpsc::Receiver<RecordingRequest>,
+    pending: Option<mpsc::Sender<RecordingRequest>>,
+) {
+    if let Some(tx) = pending {
+        ctx.state.write().await.set_recording_requests(tx);
+    }
+    let mut controller = Controller {
+        ctx,
+        active: HashMap::new(),
+        live: HashMap::new(),
+        finalizing: HashSet::new(),
+    };
+    loop {
+        tokio::select! {
+            Some(command) = commands.recv() => controller.on_command(command),
+            Some(request) = requests.recv() => controller.on_request(request).await,
+            else => return,
+        }
+    }
+}
+
+impl<S: RecordingSink> Controller<S> {
+    fn on_command(&mut self, command: Command) {
+        match command {
+            Command::Start { room_id, reply } => {
+                if let Err((error, Requester::Api(reply))) =
+                    self.start(room_id, Requester::Api(reply))
+                {
+                    let _ = reply.send(Err(error));
+                }
+            }
+            Command::Stop { room_id, reply } => {
+                if let Err((error, Some(reply))) = self.stop(&room_id, Some(reply)) {
+                    let _ = reply.send(Err(error));
+                }
+            }
+            Command::Finalize { key, reply } => self.finalize(key, reply),
+            Command::Finalized { key } => {
+                self.finalizing.remove(&key);
+            }
+            Command::Released { room_id, id } => self.release(&room_id, id),
+            Command::Ended { room_id, id } => {
+                self.live.remove(&id);
+                self.release(&room_id, id);
+            }
+        }
+    }
+
+    async fn on_request(&mut self, request: RecordingRequest) {
+        let RecordingRequest {
+            room_id,
+            by,
+            action,
+            ..
+        } = request;
+        let refused = match action {
+            RecordingAction::Start => self
+                .start(room_id, Requester::Host(by))
+                .err()
+                .map(|_| (409, "recording: already recording")),
+            RecordingAction::Stop => self
+                .stop(&room_id, None)
+                .err()
+                .map(|_| (404, "recording: not recording")),
+        };
+        if let Some((code, message)) = refused {
+            self.refuse(by, code, message).await;
+        }
+    }
+
+    async fn refuse(&self, by: ParticipantId, code: u16, message: &str) {
+        self.ctx
+            .state
+            .read()
+            .await
+            .send_error_to(&by, code, message);
+    }
+
+    fn release(&mut self, room_id: &str, id: RecordingId) {
+        if self.active.get(room_id).is_some_and(|a| a.id == id) {
+            self.active.remove(room_id);
+        }
+    }
+
+    fn start(
+        &mut self,
+        room_id: String,
+        requester: Requester,
+    ) -> Result<(), (RecordingError, Requester)> {
+        if self.active.contains_key(&room_id) {
+            return Err((RecordingError::AlreadyRecording(room_id), requester));
+        }
+        let id = RecordingId::random();
+        let (stop, stopped) = oneshot::channel();
+        self.active.insert(
+            room_id.clone(),
+            Active {
+                id,
+                stop: Some(stop),
+            },
+        );
+        self.live.insert(id, room_id.clone());
+        tokio::spawn(supervisor::run(
+            Arc::clone(&self.ctx),
+            Recording {
+                room_id,
+                id,
+                requester,
+                stop: stopped,
+            },
+        ));
+        Ok(())
+    }
+
+    fn stop(
+        &mut self,
+        room_id: &str,
+        reply: Option<Reply<RecordingId>>,
+    ) -> Result<(), (RecordingError, Option<Reply<RecordingId>>)> {
+        let not_recording = || RecordingError::NotRecording(room_id.to_owned());
+        let Some(stop) = self.active.get_mut(room_id).and_then(|a| a.stop.take()) else {
+            return Err((not_recording(), reply));
+        };
+        let request = StopRequest {
+            reason: RecordingStopReason::Stopped,
+            reply,
+        };
+        stop.send(request)
+            .map_err(|request| (not_recording(), request.reply))
+    }
+
+    fn finalize(&mut self, key: ObjectKey, reply: Reply<Manifest>) {
+        if let Some(room_id) = self
+            .live
+            .iter()
+            .find_map(|(id, room_id)| (manifest_key(*id) == key).then_some(room_id))
+        {
+            let _ = reply.send(Err(RecordingError::AlreadyRecording(room_id.clone())));
+            return;
+        }
+        if !self.finalizing.insert(key.clone()) {
+            let _ = reply.send(Err(RecordingError::Busy(key)));
+            return;
+        }
+        let sink = Arc::clone(&self.ctx.sink);
+        let commands = self.ctx.commands.clone();
+        let target = key.clone();
+        tokio::spawn(async move {
+            let job = tokio::spawn(async move { finalize_from_key(&*sink, &target).await });
+            let result = match job.await {
+                Ok(result) => result.map_err(RecordingError::from),
+                Err(_) => Err(RecordingError::Stopped),
+            };
+            let _ = commands.send(Command::Finalized { key }).await;
+            let _ = reply.send(result);
+        });
+    }
+}

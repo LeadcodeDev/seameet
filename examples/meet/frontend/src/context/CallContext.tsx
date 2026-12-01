@@ -7,6 +7,7 @@ import { useE2EE, type E2EEPeerState } from '@/hooks/useE2EE'
 import type { ChatMessage } from '@/components/ChatPanel'
 import type { SignalingMessage } from '@/types'
 import { reduceConnectedApps, type ConnectedApps } from '@/lib/connectedApps'
+import { reduceRecording, isRecordingNotice, type RecordingState } from '@/lib/recording'
 import { pushRecentSpeaker } from '@/lib/roomMode'
 import { useVerification, type VerificationStatus } from '@/hooks/useVerification'
 
@@ -42,6 +43,11 @@ interface CallContextValue {
   e2eeSafetyNumbers: Map<string, string>
   e2eeIdentityFingerprints: Map<string, string>
   connectedApps: ConnectedApps
+  recording: RecordingState | null
+  recordingNotice: string | null
+  dismissRecordingNotice: () => void
+  startRecording: () => void
+  stopRecording: () => void
   /** Tiles whose video frames the worker is currently dropping because no
    *  E2EE key is installed yet. `local` is true when our own outbound
    *  encryption is blocked; `peers` lists peer ids whose inbound frames we
@@ -97,6 +103,8 @@ export function CallProvider({ participantId, displayName, roomId, authToken, in
   // Ref-based message routing: useSignaling → useWebRTC
   const webrtcHandlerRef = useRef<(msg: SignalingMessage) => void>(() => {})
   const [connectedApps, setConnectedApps] = useState<ConnectedApps>(new Map())
+  const [recording, setRecording] = useState<RecordingState | null>(null)
+  const [recordingNotice, setRecordingNotice] = useState<string | null>(null)
 
   const signaling = useSignaling({
     onMessage: (msg) => {
@@ -104,8 +112,13 @@ export function CallProvider({ participantId, displayName, roomId, authToken, in
         setConnectedApps(prev => reduceConnectedApps(prev, msg))
         return
       }
+      if (msg.type === 'recording_started' || msg.type === 'recording_stopped') {
+        setRecording(prev => reduceRecording(prev, msg, Date.now()))
+        return
+      }
       if (msg.type === 'room_status') {
         setConnectedApps(prev => reduceConnectedApps(prev, msg))
+        setRecording(prev => reduceRecording(prev, msg, Date.now()))
       }
       // Route E2EE signaling messages to the E2EE hook
       if (msg.type === 'e2ee_public_key' || msg.type === 'e2ee_sender_key' || msg.type === 'e2ee_key_rotation') {
@@ -153,6 +166,10 @@ export function CallProvider({ participantId, displayName, roomId, authToken, in
       // by `on_authenticate` — the example only checks non-empty so we
       // never see 401 in dev; integrators with a real IAM will, and should
       // bounce the user back to their login flow.
+      if (msg.type === 'error' && isRecordingNotice(msg)) {
+        setRecordingNotice(msg.message)
+        return
+      }
       if (msg.type === 'error') {
         console.warn(`[CallContext] signaling error ${msg.code}: ${msg.message}`)
         setFatalError({ code: msg.code, message: msg.message })
@@ -363,6 +380,16 @@ export function CallProvider({ participantId, displayName, roomId, authToken, in
     }
   }, [signaling, participantId, roomId, displayName])
 
+  const startRecording = useCallback(() => {
+    signaling.send({ type: 'start_recording', from: participantId, room_id: roomId })
+  }, [signaling, participantId, roomId])
+
+  const stopRecording = useCallback(() => {
+    signaling.send({ type: 'stop_recording', from: participantId, room_id: roomId })
+  }, [signaling, participantId, roomId])
+
+  const dismissRecordingNotice = useCallback(() => setRecordingNotice(null), [])
+
   const leave = useCallback(() => {
     signaling.close()
     navigate('/')
@@ -397,6 +424,11 @@ export function CallProvider({ participantId, displayName, roomId, authToken, in
     e2eeSafetyNumbers: e2ee.safetyNumbers,
     e2eeIdentityFingerprints: e2ee.identityFingerprints,
     connectedApps,
+    recording,
+    recordingNotice,
+    dismissRecordingNotice,
+    startRecording,
+    stopRecording,
     e2eeNotReady: e2ee.e2eeNotReady,
     chatMessages,
     sendChatMessage: handleSendChatMessage,

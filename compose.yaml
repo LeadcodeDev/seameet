@@ -1,0 +1,13 @@
+services:
+  rustfs:
+    image: rustfs/rustfs:1.0.6
+    ports: ["127.0.0.1:9000:9000"]
+    environment: { RUSTFS_ACCESS_KEY: seameet, RUSTFS_SECRET_KEY: seameet-secret }
+    volumes: ["rustfs-data:/data"]
+  rustfs-init:
+    image: amazon/aws-cli:2.40.3
+    depends_on: [rustfs]
+    environment: { AWS_ACCESS_KEY_ID: seameet, AWS_SECRET_ACCESS_KEY: seameet-secret, AWS_DEFAULT_REGION: us-east-1 }
+    entrypoint: ["/bin/sh", "-c"]
+    command: ["for i in $$(seq 1 60); do aws --endpoint-url http://rustfs:9000 s3api head-bucket --bucket seameet && exit 0; aws --endpoint-url http://rustfs:9000 s3 mb s3://seameet && exit 0; sleep 1; done; exit 1"]
+volumes: { rustfs-data: {} }

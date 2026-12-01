@@ -8,7 +8,10 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use seameet::{ParticipantId, Role, SeaMeetServer};
+use seameet::recording::FsSink;
+#[cfg(feature = "s3")]
+use seameet::recording::{S3Sink, S3SinkConfig};
+use seameet::{ParticipantId, Role, SeaMeetServer, SeaMeetServerBuilder};
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -82,12 +85,42 @@ impl AuthProvider for SharedSecretAuth {
     }
 }
 
+/// S3 settings from SEAMEET_RECORDING_S3_{BUCKET,ENDPOINT,REGION,ACCESS_KEY_ID,SECRET_ACCESS_KEY,PREFIX}.
+/// None unless BUCKET, ACCESS_KEY_ID and SECRET_ACCESS_KEY are all non-empty. REGION defaults to us-east-1;
+/// allow_http = endpoint starts with "http://".
+#[cfg(feature = "s3")]
+fn s3_config(env: impl Fn(&str) -> Option<String>) -> Option<S3SinkConfig> {
+    let get = |name: &str| env(&format!("SEAMEET_RECORDING_S3_{name}")).filter(|s| !s.is_empty());
+    let bucket = get("BUCKET")?;
+    let access_key_id = get("ACCESS_KEY_ID")?;
+    let secret_access_key = get("SECRET_ACCESS_KEY")?;
+    let endpoint = get("ENDPOINT");
+    let allow_http = endpoint
+        .as_deref()
+        .is_some_and(|e| e.starts_with("http://"));
+    Some(S3SinkConfig {
+        bucket,
+        region: get("REGION").unwrap_or_else(|| "us-east-1".to_owned()),
+        endpoint,
+        access_key_id,
+        secret_access_key,
+        allow_http,
+        prefix: get("PREFIX"),
+    })
+}
+
 /// The address of the interface that routes to the internet, found by
 /// connecting a UDP socket (no packet is sent). Used when `HOST_IP` is unset.
 fn lan_ip() -> Option<std::net::IpAddr> {
     let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     socket.connect("8.8.8.8:80").ok()?;
     socket.local_addr().ok().map(|a| a.ip())
+}
+
+fn fs_recording(builder: SeaMeetServerBuilder) -> SeaMeetServerBuilder {
+    let dir = var("SEAMEET_RECORDING_DIR").unwrap_or_else(|_| "recordings".to_owned());
+    info!(%dir, "recording: filesystem sink");
+    builder.recording_sink(FsSink::new(dir))
 }
 
 #[tokio::main]
@@ -182,6 +215,30 @@ async fn main() {
         }
     });
 
+    #[cfg(feature = "s3")]
+    let s3 = s3_config(|k| var(k).ok());
+    #[cfg(feature = "s3")]
+    if let Some(cfg) = s3 {
+        info!(bucket = %cfg.bucket, endpoint = ?cfg.endpoint, "recording: S3 sink");
+        builder = builder.recording_sink(S3Sink::new(cfg).expect("S3 recording sink"));
+    } else {
+        if var("SEAMEET_RECORDING_S3_BUCKET").is_ok_and(|b| !b.is_empty()) {
+            warn!(
+                "SEAMEET_RECORDING_S3_BUCKET is set but ACCESS_KEY_ID or SECRET_ACCESS_KEY is missing or empty; recording to the filesystem"
+            );
+        }
+        builder = fs_recording(builder);
+    }
+    #[cfg(not(feature = "s3"))]
+    {
+        if var("SEAMEET_RECORDING_S3_BUCKET").is_ok_and(|b| !b.is_empty()) {
+            warn!(
+                "SEAMEET_RECORDING_S3_BUCKET is set but meet was built without --features s3; recording to the filesystem"
+            );
+        }
+        builder = fs_recording(builder);
+    }
+
     let server = builder.build().await.expect("server init");
 
     info!("HTTP → http://{http_addr}");
@@ -217,4 +274,51 @@ async fn main() {
     server.run().await;
 
     http_handle.abort();
+}
+
+#[cfg(all(test, feature = "s3"))]
+mod tests {
+    use super::s3_config;
+    use std::collections::HashMap;
+
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        move |k| map.get(k).cloned()
+    }
+
+    #[test]
+    fn s3_config_requires_bucket_and_keys() {
+        assert!(s3_config(env(&[])).is_none());
+        assert!(s3_config(env(&[
+            ("SEAMEET_RECORDING_S3_ACCESS_KEY_ID", "a"),
+            ("SEAMEET_RECORDING_S3_SECRET_ACCESS_KEY", "b"),
+        ]))
+        .is_none());
+        assert!(s3_config(env(&[
+            ("SEAMEET_RECORDING_S3_BUCKET", ""),
+            ("SEAMEET_RECORDING_S3_ACCESS_KEY_ID", "a"),
+            ("SEAMEET_RECORDING_S3_SECRET_ACCESS_KEY", "b"),
+        ]))
+        .is_none());
+
+        let base = [
+            ("SEAMEET_RECORDING_S3_BUCKET", "bk"),
+            ("SEAMEET_RECORDING_S3_ACCESS_KEY_ID", "a"),
+            ("SEAMEET_RECORDING_S3_SECRET_ACCESS_KEY", "b"),
+        ];
+        let cfg = s3_config(env(&base)).expect("config");
+        assert_eq!(cfg.region, "us-east-1");
+        assert_eq!(cfg.bucket, "bk");
+        assert!(!cfg.allow_http);
+        assert!(cfg.endpoint.is_none());
+
+        let mut with_endpoint = base.to_vec();
+        with_endpoint.push(("SEAMEET_RECORDING_S3_ENDPOINT", "http://127.0.0.1:9000"));
+        let cfg = s3_config(env(&with_endpoint)).expect("config");
+        assert!(cfg.allow_http);
+        assert_eq!(cfg.endpoint.as_deref(), Some("http://127.0.0.1:9000"));
+    }
 }

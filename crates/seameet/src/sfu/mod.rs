@@ -7,6 +7,7 @@
 //! [`SfuServer`] implements the signaling hooks that create those tasks.
 
 pub mod media;
+pub(crate) mod tap;
 
 pub use media::{PeerCmd, Peers, RouteTable, SfuPeer};
 
@@ -23,6 +24,7 @@ use str0m::bwe::Bitrate;
 use str0m::change::SdpOffer;
 use str0m::net::Protocol;
 use str0m::{Candidate, Output, RtcConfig};
+use tap::{room_tap, TapRegistry};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot, RwLock};
 use tracing::{info, warn};
@@ -112,6 +114,7 @@ pub struct SfuServer {
     public_ip: Option<std::net::IpAddr>,
     reader_abort: tokio::task::AbortHandle,
     media_tasks: std::sync::Mutex<tokio::task::JoinSet<()>>,
+    taps: TapRegistry,
 }
 
 impl SfuServer {
@@ -149,7 +152,13 @@ impl SfuServer {
             public_ip: config.public_ip,
             reader_abort: reader.abort_handle(),
             media_tasks: std::sync::Mutex::new(tokio::task::JoinSet::new()),
+            taps: TapRegistry::default(),
         }))
+    }
+
+    #[cfg_attr(not(feature = "recording"), allow(dead_code))]
+    pub(crate) fn taps(&self) -> TapRegistry {
+        Arc::clone(&self.taps)
     }
 
     pub(crate) fn shutdown(&self) {
@@ -173,6 +182,22 @@ impl SfuServer {
 
     pub fn udp_local_addr(&self) -> SocketAddr {
         self.udp_local_addr
+    }
+
+    /// Returns the current room of a participant with its peers and audio tap,
+    /// resolved under one rooms lock so a closing room cannot hand out a stale tap.
+    async fn room_media_for(
+        &self,
+        pid: &ParticipantId,
+    ) -> Option<(String, Peers, Arc<tap::RoomTap>)> {
+        let sess = self.sessions.read().await;
+        let room_id = sess.get(pid)?.current_room_id.as_ref()?.clone();
+        drop(sess);
+
+        let rooms = self.rooms.read().await;
+        let peers = Arc::clone(&rooms.get(&room_id)?.peers);
+        let tap = room_tap(&self.taps, &room_id);
+        Some((room_id, peers, tap))
     }
 
     /// Returns the shared Peers map for a participant's current room.
@@ -213,7 +238,7 @@ impl SignalingHooks for SfuServer {
                 let has_media = sess.get(&pid).map(|s| s.has_media_task).unwrap_or(false);
                 drop(sess);
 
-                let Some(room_peers) = self.room_peers_for(&pid).await else {
+                let Some((media_room_id, room_peers, tap)) = self.room_media_for(&pid).await else {
                     send_offer_error(self_tx, 409, "offer before join");
                     return true;
                 };
@@ -396,12 +421,6 @@ impl SignalingHooks for SfuServer {
                 let socket_clone = Arc::clone(&self.socket);
                 let routes_clone = Arc::clone(&self.routes);
                 let ws_tx_clone = self_tx.clone();
-                let sess = self.sessions.read().await;
-                let media_room_id = sess
-                    .get(&pid)
-                    .and_then(|s| s.current_room_id.clone())
-                    .unwrap_or_default();
-                drop(sess);
                 let sessions = Arc::clone(&self.sessions);
                 let all_peers = Arc::clone(&self.all_peers);
                 self.spawn_media(async move {
@@ -421,6 +440,7 @@ impl SignalingHooks for SfuServer {
                         ws_tx_clone,
                         media_room_id,
                         peer_gen,
+                        tap,
                     )
                     .await;
                     release_media_session(&sessions, &all_peers, pid, peer_gen).await;
@@ -742,7 +762,9 @@ impl SignalingHooks for SfuServer {
                 room_peers.write().await.remove(&pid);
             }
             if *room_empty {
-                self.rooms.write().await.remove(room_id);
+                let mut rooms = self.rooms.write().await;
+                rooms.remove(room_id);
+                self.taps.remove_if(room_id, |_, t| !t.is_active());
             }
         }
 
@@ -756,6 +778,7 @@ impl SignalingHooks for SfuServer {
             };
             if signaling_empty && media_empty {
                 rooms.remove(&room_id);
+                self.taps.remove_if(&room_id, |_, t| !t.is_active());
             }
         }
     }
@@ -907,6 +930,7 @@ mod tests {
                 public_ip: None,
                 reader_abort: tokio::spawn(std::future::pending::<()>()).abort_handle(),
                 media_tasks: std::sync::Mutex::new(tokio::task::JoinSet::new()),
+                taps: TapRegistry::default(),
             });
 
             Self {
@@ -3072,5 +3096,38 @@ mod tests {
         }
         let st = ctx.state.read().await;
         assert!(st.room("room1").unwrap().chat_history().is_empty());
+    }
+
+    #[cfg(feature = "recording")]
+    #[tokio::test]
+    async fn closing_a_room_drops_its_idle_tap() {
+        let ctx = TestCtx::new().await;
+        let taps = ctx.hooks.taps();
+
+        let (mut a, ha) = ctx.connect_peer();
+        join_and_register(&ctx, &mut a, pid(1), "r").await;
+        room_tap(&taps, "r");
+        a.disconnect();
+        tokio::time::timeout(std::time::Duration::from_secs(2), ha)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!taps.contains_key("r"));
+
+        let (mut b, hb) = ctx.connect_peer();
+        join_and_register(&ctx, &mut b, pid(2), "r").await;
+        let (tx, _rx) = mpsc::channel(8);
+        assert!(room_tap(&taps, "r").install(tap::TapSender::new(
+            tx,
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            "r"
+        )));
+        b.disconnect();
+        tokio::time::timeout(std::time::Duration::from_secs(2), hb)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!ctx.hooks.rooms.read().await.contains_key("r"));
+        assert!(taps.contains_key("r"));
     }
 }

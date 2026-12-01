@@ -9,6 +9,7 @@ pub mod events;
 #[cfg(feature = "room")]
 pub mod frame;
 pub mod participant;
+pub mod recording;
 #[cfg(feature = "room")]
 pub mod track;
 #[cfg(feature = "room")]
@@ -23,6 +24,7 @@ pub use events::RoomEvent;
 #[cfg(feature = "room")]
 pub use frame::{EncodedAudio, EncodedVideo, PcmFrame, VideoFrame};
 pub use participant::ParticipantId;
+pub use recording::RecordingId;
 #[cfg(feature = "room")]
 pub use track::{TrackDirection, TrackHandle, TrackId, VideoTrackKind};
 #[cfg(feature = "room")]

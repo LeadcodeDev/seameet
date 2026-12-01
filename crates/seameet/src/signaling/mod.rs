@@ -12,6 +12,8 @@ pub(crate) mod apps;
 #[cfg(feature = "sfu")]
 pub mod engine;
 pub mod message;
+#[cfg(feature = "sfu")]
+pub(crate) mod recording;
 pub mod traits;
 #[cfg(feature = "sfu")]
 pub mod transport;

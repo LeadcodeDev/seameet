@@ -6,6 +6,25 @@ import { CallProvider, useCall } from '@/context/CallContext'
 import { getLastMockWebSocket } from '../mocks/mock-websocket'
 import type { SignalingMessage } from '@/types'
 
+const forwarded = vi.hoisted(() => [] as Array<{ type: string }>)
+
+vi.mock('@/hooks/useWebRTC', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/hooks/useWebRTC')>()
+  return {
+    ...actual,
+    useWebRTC: (...args: Parameters<typeof actual.useWebRTC>) => {
+      const result = actual.useWebRTC(...args)
+      return {
+        ...result,
+        handleMessage: (msg: SignalingMessage) => {
+          forwarded.push(msg)
+          result.handleMessage(msg)
+        },
+      }
+    },
+  }
+})
+
 function flushAsync(ms = 30): Promise<void> {
   return act(async () => {
     await new Promise(resolve => setTimeout(resolve, ms))
@@ -349,5 +368,64 @@ describe('CallContext', () => {
       () => expect(hook.result.current.fatalError).toBeNull(),
       { timeout: 2000 },
     )
+  })
+
+  it('recording errors are notices, not fatal', async () => {
+    const { hook, ws } = await setupCall()
+    forwarded.length = 0
+
+    await act(async () => {
+      ws.serverPush({ type: 'error', code: 403, message: 'recording: host role required' })
+      await new Promise(resolve => setTimeout(resolve, 30))
+    })
+
+    expect(hook.result.current.recordingNotice).toBe('recording: host role required')
+    expect(hook.result.current.fatalError).toBeNull()
+    expect(forwarded.some(m => m.type === 'error')).toBe(false)
+
+    await act(async () => {
+      hook.result.current.dismissRecordingNotice()
+    })
+    expect(hook.result.current.recordingNotice).toBeNull()
+  })
+
+  it('recording messages are not forwarded to webrtc', async () => {
+    const { hook, ws } = await setupCall()
+    forwarded.length = 0
+
+    await act(async () => {
+      ws.serverPush({ type: 'recording_started', room_id: 'test-room', recording: { recording_id: 'r1', elapsed_ms: 0 } })
+      await new Promise(resolve => setTimeout(resolve, 30))
+    })
+    expect(hook.result.current.recording?.recordingId).toBe('r1')
+
+    await act(async () => {
+      ws.serverPush({ type: 'recording_stopped', room_id: 'test-room', recording_id: 'r1', reason: 'stopped' })
+      await new Promise(resolve => setTimeout(resolve, 30))
+    })
+    expect(hook.result.current.recording).toBeNull()
+    expect(forwarded.some(m => m.type.startsWith('recording_'))).toBe(false)
+
+    await act(async () => {
+      ws.serverPush({ type: 'room_status', room_id: 'test-room', participants: [] })
+      await new Promise(resolve => setTimeout(resolve, 30))
+    })
+    expect(forwarded.some(m => m.type === 'room_status')).toBe(true)
+  })
+
+  it('startRecording sends start_recording with from and room_id', async () => {
+    const { hook, ws } = await setupCall()
+    ws.drain()
+
+    await act(async () => {
+      hook.result.current.startRecording()
+    })
+
+    expect(ws.drain()).toContainEqual({ type: 'start_recording', from: 'p1', room_id: 'test-room' })
+
+    await act(async () => {
+      hook.result.current.stopRecording()
+    })
+    expect(ws.drain()).toContainEqual({ type: 'stop_recording', from: 'p1', room_id: 'test-room' })
   })
 })
