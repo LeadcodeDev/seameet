@@ -510,6 +510,19 @@ impl TokenBucket {
     }
 }
 
+pub(crate) const CLIENT_TEXT_LOG_CAP: usize = 256;
+
+pub(crate) fn clip(text: &str) -> &str {
+    if text.len() <= CLIENT_TEXT_LOG_CAP {
+        return text;
+    }
+    let mut end = CLIENT_TEXT_LOG_CAP;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 const RATE_LIMIT_REPLY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 fn reply_rate_limited(tx: &WsSink, last_reply: &mut Option<Instant>, now: Instant) {
@@ -1234,7 +1247,7 @@ pub async fn run_connection<H: SignalingHooks>(
         let sdp: SdpMessage = match serde_json::from_str(&msg) {
             Ok(m) => m,
             Err(e) => {
-                warn!("invalid message: {e}");
+                warn!(error = ?clip(&e.to_string()), "invalid message");
                 continue;
             }
         };
@@ -1281,10 +1294,10 @@ pub async fn run_connection<H: SignalingHooks>(
                 let admission = match auth {
                     Ok(admission) => admission,
                     Err(reason) => {
-                        warn!(participant = %participant, room = room_id, "auth rejected: {reason}");
+                        warn!(participant = %participant, room = room_id, reason = ?clip(&reason), "auth rejected");
                         let err = SdpMessage::Error {
                             code: 401,
-                            message: reason,
+                            message: "unauthorized".to_owned(),
                         };
                         if let Ok(json) = serde_json::to_string(&err) {
                             let _ = tx.send(json);
@@ -2019,6 +2032,61 @@ pub(crate) mod tests {
         let (limited, statuses) = flood_room(Unlimited).await;
         assert_eq!(limited, 0);
         assert!(statuses >= 400, "{statuses}");
+    }
+
+    struct RejectingHooks;
+
+    impl SignalingHooks for RejectingHooks {
+        async fn on_message(
+            &self,
+            _sdp: &SdpMessage,
+            _raw: &str,
+            _pid: ParticipantId,
+            _self_tx: &WsSink,
+            _state: &Arc<RwLock<SignalingState>>,
+        ) -> bool {
+            false
+        }
+
+        async fn on_disconnect(
+            &self,
+            _pid: ParticipantId,
+            _affected_rooms: &[(String, bool)],
+            _state: &Arc<RwLock<SignalingState>>,
+        ) {
+        }
+
+        async fn on_authenticate(
+            &self,
+            _claimed: ParticipantId,
+            _room_id: &str,
+            _token: Option<&str>,
+        ) -> Result<Admission, String> {
+            Err("token rejected: InvalidSignature kid=internal-key-7".to_owned())
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_rejection_sends_a_fixed_message() {
+        let state = Arc::new(RwLock::new(SignalingState::new()));
+        let mut client = Client::connect(&state, RejectingHooks);
+        client.join(ParticipantId::random(), None);
+        match client.next().await {
+            SdpMessage::Error { code, message } => {
+                assert_eq!(code, 401);
+                assert_eq!(message, "unauthorized");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn clip_caps_client_text_on_a_char_boundary() {
+        let long = "é".repeat(CLIENT_TEXT_LOG_CAP);
+        let clipped = clip(&long);
+        assert!(clipped.len() <= CLIENT_TEXT_LOG_CAP);
+        assert!(long.starts_with(clipped));
+        assert_eq!(clip("short"), "short");
     }
 
     #[test]
