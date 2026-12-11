@@ -27,6 +27,8 @@ use crate::server_event::ServerEvent;
 use crate::server_stats::ServerStats;
 
 const DEFAULT_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(feature = "recording")]
+const DEFAULT_RECORDING_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
 
 // ── Closure type aliases ─────────────────────────────────────────────
 
@@ -66,7 +68,9 @@ impl ShutdownHandle {
         self.tx.send_replace(true);
     }
 
-    fn is_shutdown(&self) -> bool {
+    /// Whether shutdown was requested. True from the first call to
+    /// [`Self::shutdown`], while the server drains and after it stopped.
+    pub fn is_shutdown(&self) -> bool {
         *self.tx.borrow()
     }
 
@@ -344,6 +348,8 @@ pub struct SeaMeetServerBuilder {
     listener: bool,
     max_connections: usize,
     shutdown_grace: std::time::Duration,
+    #[cfg(feature = "recording")]
+    recording_shutdown_grace: std::time::Duration,
     #[cfg(feature = "system-apps")]
     system_identity_key: Option<SystemIdentityKey>,
     #[cfg(feature = "recording")]
@@ -379,6 +385,8 @@ impl SeaMeetServerBuilder {
             listener: true,
             max_connections: crate::signaling::ws_listener::DEFAULT_MAX_CONNECTIONS,
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
+            #[cfg(feature = "recording")]
+            recording_shutdown_grace: DEFAULT_RECORDING_SHUTDOWN_GRACE,
             #[cfg(feature = "system-apps")]
             system_identity_key: None,
             #[cfg(feature = "recording")]
@@ -400,8 +408,20 @@ impl SeaMeetServerBuilder {
         self
     }
 
+    /// How long connections get to close after shutdown is requested
+    /// before their tasks are aborted. Default: 5 seconds.
     pub fn shutdown_grace(mut self, grace: std::time::Duration) -> Self {
         self.shutdown_grace = grace;
+        self
+    }
+
+    /// How long active recordings get to stop and finalise after shutdown
+    /// is requested, independently of [`Self::shutdown_grace`]. A recording
+    /// that is not finalised in time keeps its manifest in the `recording`
+    /// state. Default: 30 seconds.
+    #[cfg(feature = "recording")]
+    pub fn recording_shutdown_grace(mut self, grace: std::time::Duration) -> Self {
+        self.recording_shutdown_grace = grace;
         self
     }
 
@@ -736,6 +756,8 @@ impl SeaMeetServerBuilder {
             connection_fn: self.connection_fn,
             shutdown,
             shutdown_grace: self.shutdown_grace,
+            #[cfg(feature = "recording")]
+            recording_shutdown_grace: self.recording_shutdown_grace,
             event_tx,
             message_tx,
             udp_port,
@@ -754,6 +776,8 @@ pub struct SeaMeetServer {
     connection_fn: Option<ConnectionFn>,
     shutdown: ShutdownHandle,
     shutdown_grace: std::time::Duration,
+    #[cfg(feature = "recording")]
+    recording_shutdown_grace: std::time::Duration,
     event_tx: broadcast::Sender<ServerEvent>,
     message_tx: broadcast::Sender<ServerEvent>,
     udp_port: u16,
@@ -877,10 +901,11 @@ impl SeaMeetServer {
     }
 
     /// Run the accept loop until `signal` completes or shutdown is requested.
-    /// On exit the listener is dropped, recordings are stopped and finalised,
-    /// and every connection is closed with an error. Whatever is still running
-    /// after the shutdown grace period is aborted, then the SFU media tasks
-    /// and the UDP reader are stopped.
+    /// On exit the listener is dropped and two things happen at once: every
+    /// connection is closed with an error and aborted if it is still open
+    /// after the shutdown grace period, and recordings are stopped and
+    /// finalised within the recording shutdown grace period. Then the SFU
+    /// media tasks and the UDP reader are stopped.
     pub async fn run_until<F: Future<Output = ()>>(mut self, signal: F) {
         let mut tasks: JoinSet<()> = JoinSet::new();
         tokio::pin!(signal);
@@ -914,26 +939,40 @@ impl SeaMeetServer {
             }
         }
         self.listener = None;
+        self.shutdown.shutdown();
+        let grace = self.shutdown_grace;
         let connections = async {
-            self.shutdown.shutdown();
-            while let Some(ended) = tasks.join_next().await {
-                log_panic(ended);
+            let drained = async {
+                while let Some(ended) = tasks.join_next().await {
+                    log_panic(ended);
+                }
+            };
+            if tokio::time::timeout(grace, drained).await.is_err() {
+                tracing::warn!(
+                    ?grace,
+                    "shutdown grace period elapsed, aborting connections"
+                );
             }
+            tasks.abort_all();
         };
         #[cfg(feature = "recording")]
-        let drain = async {
-            tokio::join!(self.recordings.shutdown(), connections);
-        };
-        #[cfg(not(feature = "recording"))]
-        let drain = connections;
-        if tokio::time::timeout(self.shutdown_grace, drain)
-            .await
-            .is_err()
         {
-            tracing::warn!(grace = ?self.shutdown_grace, "shutdown grace period elapsed");
+            let grace = self.recording_shutdown_grace;
+            let recordings = async {
+                if tokio::time::timeout(grace, self.recordings.shutdown())
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(
+                        ?grace,
+                        "recording shutdown grace period elapsed, recordings left unfinalised"
+                    );
+                }
+            };
+            tokio::join!(recordings, connections);
         }
-        self.shutdown.shutdown();
-        tasks.abort_all();
+        #[cfg(not(feature = "recording"))]
+        connections.await;
         self.handler.hooks.inner.shutdown();
     }
 }
@@ -1505,6 +1544,97 @@ pub(crate) mod tests {
             .await
             .expect("run did not return")
             .unwrap();
+    }
+
+    #[cfg(feature = "recording")]
+    mod slow_sink {
+        use crate::recording::{FsSink, ObjectKey, RecordingSink, SinkError};
+        use bytes::Bytes;
+        use std::time::Duration;
+
+        pub(super) struct SlowSink {
+            pub(super) inner: FsSink,
+        }
+
+        impl RecordingSink for SlowSink {
+            type Writer = <FsSink as RecordingSink>::Writer;
+
+            async fn put(&self, key: &ObjectKey, body: Bytes) -> Result<(), SinkError> {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                self.inner.put(key, body).await
+            }
+
+            async fn get(&self, key: &ObjectKey) -> Result<Bytes, SinkError> {
+                self.inner.get(key).await
+            }
+
+            async fn create(&self, key: &ObjectKey) -> Result<Self::Writer, SinkError> {
+                self.inner.create(key).await
+            }
+
+            async fn list_prefixes(&self) -> Result<Vec<ObjectKey>, SinkError> {
+                self.inner.list_prefixes().await
+            }
+
+            async fn delete_prefix(&self, prefix: &ObjectKey) -> Result<(), SinkError> {
+                self.inner.delete_prefix(prefix).await
+            }
+        }
+    }
+
+    #[cfg(feature = "recording")]
+    async fn stored_status_after_shutdown(recording_grace: Duration) -> String {
+        let dir = tempfile::TempDir::new().unwrap();
+        let sink = slow_sink::SlowSink {
+            inner: recording::FsSink::new(dir.path().to_owned()),
+        };
+        let server = unbound()
+            .shutdown_grace(Duration::from_millis(50))
+            .recording_shutdown_grace(recording_grace)
+            .recording_sink(sink)
+            .build()
+            .await
+            .unwrap();
+        let _peer = join_room(&server, 1);
+        wait_for_ids(&server, "r", &[1]).await;
+        let id = server.start_recording("r").await.unwrap();
+        let stored = dir.path().join(format!("{id}/manifest.json"));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !stored.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("first manifest stored");
+
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            server.run_until(std::future::ready(())),
+        )
+        .await
+        .expect("run_until did not return");
+
+        let raw = std::fs::read(stored).unwrap();
+        let manifest: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        manifest["status"].as_str().unwrap().to_owned()
+    }
+
+    #[cfg(feature = "recording")]
+    #[tokio::test]
+    async fn recordings_finalise_past_the_connection_grace() {
+        assert_eq!(
+            stored_status_after_shutdown(Duration::from_secs(8)).await,
+            "complete"
+        );
+    }
+
+    #[cfg(feature = "recording")]
+    #[tokio::test]
+    async fn recording_grace_bounds_finalisation() {
+        assert_eq!(
+            stored_status_after_shutdown(Duration::from_millis(100)).await,
+            "recording"
+        );
     }
 
     fn lifecycle(events: &mut broadcast::Receiver<ServerEvent>) -> Vec<String> {
