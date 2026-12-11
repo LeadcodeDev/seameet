@@ -21,8 +21,34 @@ adheres to [Semantic Versioning](https://semver.org/).
 - S3-compatible recording storage (feature `recording-s3`, implies
   `recording`): `S3Sink` and `S3SinkConfig`.
 
+- Recording recovery: `Recordings::recover` and a pass at the start of
+  `run_until` finalise recordings an earlier process left unfinished,
+  including the chunks its last manifest did not list.
+- Manifest: `Track::undecryptable` (intervals lost to a missing sender key),
+  `TrackStatus::Dropped` and `Manifest::tracks_capped`.
+- `SeaMeetServerBuilder::recording_shutdown_grace` (30 s by default), apart
+  from `shutdown_grace`, and `ShutdownHandle::is_shutdown`.
+- `SeaMeetServerBuilder::rate_check_timeout` (1 s by default).
+- `SeaMeetServer::message_events`, a separate queue for
+  `ServerEvent::MessageReceived`.
+- `WsSink::channel_with_close`, `Close` and `CloseListener`: the server ends
+  a connection with its final error and a close frame (`4000 + status`).
+- `ServerStats::packets_unrouted` and `ServerStats::route_refusals`.
+- `SeaMeetError::Config` and `SeaMeetError::Media`.
+- `FrameDecryptor::request_key` and `FrameDecryptor::install_pending_keys`.
+
 ### Breaking
 
+- `SeaMeetServer::run` and `run_until` return `Result<(), SeaMeetError>`:
+  `Err(SeaMeetError::Media)` when the UDP reader task ended and the server
+  stopped itself.
+- `ServerEvent::MessageReceived` is no longer sent on `events()`; subscribe to
+  `message_events()`.
+- `RecordingSink` gains two required methods, `list` and `delete`.
+- `SeaMeetServerBuilder::build` returns `SeaMeetError::Config` for a zero
+  `event_capacity`, `max_room_members`, `max_room_id_len`, `max_connections`,
+  `auth_timeout`, `rate_check_timeout` or rate-limit burst, and
+  `max_chat_history(0)` now keeps no history.
 - `on_authenticate` returns `Admission` (identity, display name, role)
   instead of `Option<ParticipantId>`.
 - `Member::with_display_name` is replaced by `Member::new(.., role)`,
@@ -38,6 +64,36 @@ adheres to [Semantic Versioning](https://semver.org/).
   and the optional parts are the `tungstenite`, `sfu`, `room` and
   `opus-ffi` features.
 
+- `ServerEvent::PeerConnected` and `RoomCreated` are sent after the join is
+  admitted; a refused join emits neither them nor `PeerDisconnected`.
+- The `room` and `opus-ffi` features are marked unstable and their items are
+  hidden from the generated documentation.
+- Finalisation deletes only the chunks it folded into the final files, and a
+  finalisation that fails at stop stores the complete manifest as `failed`.
+- The example server refuses to start without an authentication mode
+  (`SEAMEET_ALLOW_UNAUTHENTICATED=true` for the open mode), grants the host
+  role through `SEAMEET_HOST_TOKEN`, and its web client asks before sending
+  E2EE keys to a server app and blocks a peer whose identity key changed.
+
+### Fixed
+
+- A connection task that is cancelled or panics removes its member.
+- A slow `on_rate_check` or `on_authenticate` hook no longer hides a
+  shutdown or a kick from the connection.
+- A join from a connection superseded while it waited is refused.
+- The recording controller task ends after shutdown.
+- A track that sends oversized or too many bytes is dropped from the
+  recording instead of failing it for the room.
+- The recorder reports a sender key it missed, asks for it again and lists
+  the lost interval.
+- A media session closed by the transport is reported to the client with the
+  503 `media session ended` error.
+- A source without a free slot at a receiver triggers a renegotiation
+  request; two joins close together no longer leave one of them without
+  media.
+- `RtcpPacket::from_bytes` returns an error for a length field shorter than
+  the packet type.
+
 ### Removed
 
 - The `vp8-ffi` feature. Its encoder and decoder returned "not yet
@@ -52,3 +108,9 @@ adheres to [Semantic Versioning](https://semver.org/).
 - Signaling bounds message size, outbound queues, open connections, chat
   content and messages sent before `join`.
 - The SFU only binds a UDP source to the participant whose `Rtc` accepts it.
+- STUN from an unknown source is rate limited before any lookup, and a
+  participant holds at most 16 UDP routes.
+- E2EE key messages and state notices are relayed from their parsed fields,
+  and key material longer than 256 bytes is refused.
+- The forwarding path logs a missing slot or stream on state change instead
+  of once per packet.

@@ -33,7 +33,7 @@ seameet implements the SFU approach. The signaling layer (offer/answer, ICE, mut
 
 ## Architecture
 
-seameet is a single crate. Its public API is the crate root: `SeaMeetServer` and its builder, `ServerEvent`, the wire messages (`SdpMessage`, `ParticipantStatus`), `ParticipantId` and `SeaMeetError`, plus `ConnectionHandler`, `IncomingConnection`, `ConnectionReader` and `WsSink` for hosts that accept connections themselves. Internally it is organized in modules:
+seameet is a single crate. Its public API is the crate root: `SeaMeetServer` and its builder, `ServerEvent`, the wire messages (`SdpMessage`, `ParticipantStatus`), `ParticipantId` and `SeaMeetError`, plus `ConnectionHandler`, `IncomingConnection`, `ConnectionReader`, `WsSink`, `Close` and `CloseListener` for hosts that accept connections themselves. Internally it is organized in modules:
 
 | Module      | Role                                                                                                             |
 | ----------- | ---------------------------------------------------------------------------------------------------------------- |
@@ -100,7 +100,9 @@ async fn main() {
         .await
         .expect("server init");
 
-    // Subscribe to server lifecycle events
+    // Subscribe to server lifecycle events. PeerConnected and RoomCreated
+    // are sent once the join is admitted. One event per client message is
+    // available apart, from server.message_events().
     let mut events = server.events();
     tokio::spawn(async move {
         while let Ok(event) = events.recv().await {
@@ -113,9 +115,13 @@ async fn main() {
         }
     });
 
+    // Returns Err if the task that reads the UDP media socket dies: the
+    // server has then closed every connection and stopped.
     server.run().await.expect("server stopped on a failure");
 }
 ```
+
+A server that ends a connection (shutdown, kick, closed room, newer connection for the same identity, refused join) sends the usual `error` message, then a WebSocket close frame whose code is `4000 + status` (4403 for a kick, 4503 for a shutdown) and whose reason is the error text. A host that accepts connections itself gets the same behaviour by building its sink with `WsSink::channel_with_close` and carrying out the `Close` request in its writer.
 
 The connection lifecycle from browser to SFU:
 
