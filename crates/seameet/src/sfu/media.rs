@@ -102,41 +102,59 @@ pub struct SfuPeer {
 
 pub type Peers = Arc<RwLock<HashMap<ParticipantId, SfuPeer>>>;
 
-/// Routing state shared by the UDP reader and the media tasks. Both maps are
-/// read once per datagram and written only when a route or an ICE session
-/// changes.
+/// Routing state shared by the UDP reader and the media tasks. The reader
+/// reads it once per datagram; it is written only when a route or an ICE
+/// session changes.
 #[derive(Default)]
 pub struct Routes {
-    /// Remote address → participant, for datagrams from a known source.
-    by_addr: DashMap<SocketAddr, ParticipantId>,
+    /// Remote address → media task, for datagrams from a known source.
+    by_addr: DashMap<SocketAddr, RouteOwner>,
     /// Local ICE ufrag → media task, for STUN from a source without a route.
-    by_ufrag: DashMap<Arc<str>, UfragOwner>,
+    by_ufrag: DashMap<Arc<str>, RouteOwner>,
 }
 
 pub type RouteTable = Arc<Routes>;
 
-/// The media task an ICE ufrag belongs to. The generation tells a task
-/// apart from the one that replaces it for the same participant.
+/// The media task a route or an ICE ufrag belongs to. The generation tells
+/// a task apart from the one that replaces it for the same participant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct UfragOwner {
+struct RouteOwner {
     pid: ParticipantId,
     gen: u64,
 }
 
 impl Routes {
     pub(crate) fn participant_at(&self, source: &SocketAddr) -> Option<ParticipantId> {
-        self.by_addr.get(source).map(|route| *route)
+        self.by_addr.get(source).map(|owner| owner.pid)
     }
 
-    pub(crate) fn insert(&self, source: SocketAddr, pid: ParticipantId) {
-        self.by_addr.insert(source, pid);
+    fn owner_at(&self, source: &SocketAddr) -> Option<RouteOwner> {
+        self.by_addr.get(source).map(|owner| *owner)
+    }
+
+    fn claim(&self, source: SocketAddr, owner: RouteOwner) {
+        self.by_addr.insert(source, owner);
+    }
+
+    fn release(&self, source: &SocketAddr, owner: RouteOwner) {
+        self.by_addr.remove_if(source, |_, held| *held == owner);
     }
 
     pub(crate) fn remove_participant(&self, pid: ParticipantId) {
-        self.by_addr.retain(|_, owner| *owner != pid);
+        self.by_addr.retain(|_, owner| owner.pid != pid);
     }
 
-    fn ufrag_owner(&self, ufrag: &[u8]) -> Option<UfragOwner> {
+    #[cfg(test)]
+    pub(crate) fn insert(&self, source: SocketAddr, pid: ParticipantId) {
+        self.claim(source, RouteOwner { pid, gen: 0 });
+    }
+
+    #[cfg(test)]
+    fn routes_of(&self, pid: ParticipantId) -> usize {
+        self.by_addr.iter().filter(|r| r.value().pid == pid).count()
+    }
+
+    fn ufrag_owner(&self, ufrag: &[u8]) -> Option<RouteOwner> {
         let ufrag = std::str::from_utf8(ufrag).ok()?;
         self.by_ufrag.get(ufrag).map(|owner| *owner)
     }
@@ -157,7 +175,7 @@ impl Routes {
 /// index when the task ends, whether it returns, panics or is aborted.
 pub(crate) struct UfragRegistration {
     routes: RouteTable,
-    owner: UfragOwner,
+    owner: RouteOwner,
     current: Arc<str>,
 }
 
@@ -165,7 +183,7 @@ impl UfragRegistration {
     pub(crate) fn new(routes: &RouteTable, rtc: &mut Rtc, pid: ParticipantId, gen: u64) -> Self {
         let registration = Self {
             routes: Arc::clone(routes),
-            owner: UfragOwner { pid, gen },
+            owner: RouteOwner { pid, gen },
             current: rtc.direct_api().local_ice_credentials().ufrag.into(),
         };
         registration.claim();
@@ -215,6 +233,123 @@ impl UfragRegistration {
 impl Drop for UfragRegistration {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+/// Source addresses one participant can be routed from at the same time.
+/// A client uses one per candidate pair that reached the server: a few at
+/// connection time, one more for each network switch or NAT rebinding.
+const MAX_ROUTES_PER_PARTICIPANT: usize = 16;
+
+/// A participant at its cap gives the route that has been silent the longest
+/// to a new source, provided it has been silent for this long. A path that
+/// still carries packets is never taken away.
+const ROUTE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Routes a participant may replace between two ICE restarts. str0m keeps a
+/// remote candidate for every source it has answered until an ICE restart
+/// flushes them, so this is what bounds its candidate list.
+const MAX_ROUTE_REPLACEMENTS: u32 = 64;
+
+/// The routes of one media task. Only this task adds or removes them, so the
+/// per-packet lookup needs no lock; they leave the shared table with the task.
+struct SourceRoutes {
+    table: RouteTable,
+    owner: RouteOwner,
+    live: Vec<(SocketAddr, Instant)>,
+    replacements_left: u32,
+    /// Datagrams refused since the cap started to refuse new sources.
+    refused: Option<u64>,
+}
+
+impl SourceRoutes {
+    fn new(table: RouteTable, pid: ParticipantId, gen: u64) -> Self {
+        Self {
+            table,
+            owner: RouteOwner { pid, gen },
+            live: Vec::with_capacity(MAX_ROUTES_PER_PARTICIPANT),
+            replacements_left: MAX_ROUTE_REPLACEMENTS,
+            refused: None,
+        }
+    }
+
+    /// Whether a datagram the `Rtc` accepts may be handed to it. A refused
+    /// source must not reach str0m, which would add a peer-reflexive
+    /// candidate for it. `stun` tells a connectivity check from media.
+    fn admit(&mut self, source: SocketAddr, now: Instant, stun: bool, counters: &Counters) -> bool {
+        if let Some((_, seen)) = self.live.iter_mut().find(|(addr, _)| *addr == source) {
+            *seen = now;
+            // A route another task claimed is taken back on a connectivity
+            // check, which is rare, rather than looked up for every packet.
+            if stun && self.table.owner_at(&source) != Some(self.owner) {
+                self.table.claim(source, self.owner);
+            }
+            return true;
+        }
+
+        if self.live.len() >= MAX_ROUTES_PER_PARTICIPANT {
+            let Some(idle) = self.replaceable(now) else {
+                self.refuse(counters);
+                return false;
+            };
+            let (evicted, _) = self.live.swap_remove(idle);
+            self.table.release(&evicted, self.owner);
+            self.replacements_left -= 1;
+            debug!(participant = %self.owner.pid, %evicted, "dropped idle UDP route");
+        }
+        self.live.push((source, now));
+        self.table.claim(source, self.owner);
+        info!(
+            participant = %self.owner.pid,
+            %source,
+            routes = self.live.len(),
+            "registered UDP route"
+        );
+        if let Some(refused) = self.refused.take() {
+            info!(participant = %self.owner.pid, refused, "new UDP sources accepted again");
+        }
+        true
+    }
+
+    fn replaceable(&self, now: Instant) -> Option<usize> {
+        if self.replacements_left == 0 {
+            return None;
+        }
+        let (idle, (_, seen)) = self
+            .live
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (_, seen))| *seen)?;
+        (now.saturating_duration_since(*seen) >= ROUTE_IDLE_TIMEOUT).then_some(idle)
+    }
+
+    fn refuse(&mut self, counters: &Counters) {
+        counters.route_refused();
+        match &mut self.refused {
+            Some(refused) => *refused += 1,
+            None => {
+                self.refused = Some(1);
+                warn!(
+                    participant = %self.owner.pid,
+                    routes = self.live.len(),
+                    replacements_left = self.replacements_left,
+                    "UDP route cap reached, datagrams from new sources are refused"
+                );
+            }
+        }
+    }
+
+    /// An ICE restart empties str0m's candidate list.
+    fn ice_restarted(&mut self) {
+        self.replacements_left = MAX_ROUTE_REPLACEMENTS;
+    }
+}
+
+impl Drop for SourceRoutes {
+    fn drop(&mut self) {
+        for (source, _) in &self.live {
+            self.table.release(source, self.owner);
+        }
     }
 }
 
@@ -724,6 +859,7 @@ pub async fn run_media(
     let mut rtp_tx_count: u64 = 0;
     let mut pending_media: HashMap<ParticipantId, Vec<ForwardedMedia>> = HashMap::new();
     let mut forward_drops = ForwardDrops::new(pid);
+    let mut source_routes = SourceRoutes::new(routes, pid, my_gen);
     let mut announced_slots: HashMap<ParticipantId, (Mid, Mid)> = HashMap::new();
     let mut source_keyframe_pending: HashMap<ParticipantId, Instant> = HashMap::new();
     // Track the high-water-mark sequence per mid so that when a source leaves
@@ -881,15 +1017,14 @@ pub async fn run_media(
                         if let Ok(receive) = str0m::net::Receive::new(
                             Protocol::Udp, source, local_addr, &data,
                         ) {
-                            let input = Input::Receive(Instant::now(), receive);
-                            if !rtc.accepts(&input) {
+                            let now = Instant::now();
+                            let input = Input::Receive(now, receive);
+                            if !rtc.accepts(&input)
+                                || !source_routes.admit(source, now, is_stun(&data), &counters)
+                            {
                                 continue;
                             }
                             let _ = rtc.handle_input(input);
-                            if routes.participant_at(&source) != Some(pid) {
-                                routes.insert(source, pid);
-                                info!(participant = %pid, %source, "registered UDP route");
-                            }
                         }
                     }
                     Some(PeerCmd::IceCandidate(cand)) => {
@@ -1006,7 +1141,9 @@ pub async fn run_media(
                             &mut rtc, &socket, &pid, sdp,
                             reply_tx, &mut all_mids, &counters,
                         );
-                        ice_ufrag.sync(&mut rtc);
+                        if ice_ufrag.sync(&mut rtc) {
+                            source_routes.ice_restarted();
+                        }
                         // Update own mids if needed.
                         for (mid, kind) in &new_mids {
                             match kind {
@@ -2274,7 +2411,7 @@ mod tests {
     fn register_ufrag(routes: &Routes, ufrag: &str, pid: ParticipantId, gen: u64) {
         routes
             .by_ufrag
-            .insert(ufrag.into(), UfragOwner { pid, gen });
+            .insert(ufrag.into(), RouteOwner { pid, gen });
     }
 
     fn rtc_with_ufrag(ufrag: &str) -> str0m::Rtc {
@@ -2337,7 +2474,7 @@ mod tests {
     #[test]
     fn ufrag_index_holds_one_entry_per_live_media_task() {
         let routes: RouteTable = Arc::default();
-        let owner = |pid, gen| Some(UfragOwner { pid, gen });
+        let owner = |pid, gen| Some(RouteOwner { pid, gen });
 
         let old = UfragRegistration::new(&routes, &mut rtc_with_ufrag("aaaa"), pid(1), 1);
         let other = UfragRegistration::new(&routes, &mut rtc_with_ufrag("bbbb"), pid(2), 2);
@@ -2361,7 +2498,7 @@ mod tests {
         let routes: RouteTable = Arc::default();
         let first = UfragRegistration::new(&routes, &mut rtc_with_ufrag("same"), pid(1), 1);
         let second = UfragRegistration::new(&routes, &mut rtc_with_ufrag("same"), pid(2), 2);
-        let first_owner = Some(UfragOwner {
+        let first_owner = Some(RouteOwner {
             pid: pid(1),
             gen: 1,
         });
@@ -4638,5 +4775,223 @@ a=mid:3\r\n";
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         assert_eq!(media.counters.snapshot(0, 0).packets_unrouted, 40);
+    }
+
+    fn addr(n: u16) -> SocketAddr {
+        SocketAddr::from(([203, 0, 113, 7], 10_000 + n))
+    }
+
+    fn fill_routes(routes: &mut SourceRoutes, counters: &Counters, t0: Instant) {
+        for n in 0..MAX_ROUTES_PER_PARTICIPANT as u16 {
+            assert!(routes.admit(addr(n), t0, true, counters));
+        }
+    }
+
+    #[test]
+    fn route_cap_refuses_the_next_source_and_counts_it() {
+        let table: RouteTable = Arc::default();
+        let counters = Counters::default();
+        let mut routes = SourceRoutes::new(Arc::clone(&table), pid(1), 1);
+        let t0 = Instant::now();
+        fill_routes(&mut routes, &counters, t0);
+        let extra = addr(900);
+
+        for _ in 0..50 {
+            assert!(!routes.admit(extra, t0 + Duration::from_secs(1), true, &counters));
+        }
+        assert_eq!(counters.snapshot(0, 0).route_refusals, 50);
+        assert_eq!(routes.refused, Some(50));
+        assert_eq!(table.routes_of(pid(1)), MAX_ROUTES_PER_PARTICIPANT);
+        assert!(!table.contains(&extra));
+
+        // Sources that already have a route keep working at the cap.
+        assert!(routes.admit(addr(0), t0 + Duration::from_secs(2), false, &counters));
+        assert_eq!(counters.snapshot(0, 0).route_refusals, 50);
+    }
+
+    #[test]
+    fn idle_route_gives_its_place_to_a_new_source() {
+        let table: RouteTable = Arc::default();
+        let counters = Counters::default();
+        let mut routes = SourceRoutes::new(Arc::clone(&table), pid(1), 1);
+        let t0 = Instant::now();
+        fill_routes(&mut routes, &counters, t0);
+
+        // Every route but the first keeps receiving packets.
+        let later = t0 + ROUTE_IDLE_TIMEOUT;
+        for n in 1..MAX_ROUTES_PER_PARTICIPANT as u16 {
+            assert!(routes.admit(addr(n), later - Duration::from_secs(1), false, &counters));
+        }
+        let moved = addr(900);
+        assert!(!routes.admit(moved, later - Duration::from_millis(1), true, &counters));
+        assert!(routes.admit(moved, later, true, &counters));
+
+        assert_eq!(routes.refused, None);
+        assert!(table.contains(&moved));
+        assert!(!table.contains(&addr(0)));
+        assert_eq!(table.routes_of(pid(1)), MAX_ROUTES_PER_PARTICIPANT);
+        // The remaining routes are active: the next source has to wait.
+        assert!(!routes.admit(addr(901), later, true, &counters));
+    }
+
+    #[test]
+    fn route_replacements_are_bounded_until_an_ice_restart() {
+        let table: RouteTable = Arc::default();
+        let counters = Counters::default();
+        let mut routes = SourceRoutes::new(Arc::clone(&table), pid(1), 1);
+        let mut now = Instant::now();
+        fill_routes(&mut routes, &counters, now);
+
+        for n in 0..MAX_ROUTE_REPLACEMENTS as u16 {
+            now += ROUTE_IDLE_TIMEOUT;
+            assert!(routes.admit(addr(1_000 + n), now, true, &counters));
+        }
+        now += ROUTE_IDLE_TIMEOUT;
+        assert!(!routes.admit(addr(5_000), now, true, &counters));
+        assert_eq!(table.routes_of(pid(1)), MAX_ROUTES_PER_PARTICIPANT);
+
+        routes.ice_restarted();
+        assert!(routes.admit(addr(5_000), now, true, &counters));
+        assert_eq!(table.routes_of(pid(1)), MAX_ROUTES_PER_PARTICIPANT);
+    }
+
+    #[test]
+    fn routes_leave_the_table_with_their_media_task() {
+        let table: RouteTable = Arc::default();
+        let counters = Counters::default();
+        let t0 = Instant::now();
+        let mut old = SourceRoutes::new(Arc::clone(&table), pid(1), 1);
+        let mut other = SourceRoutes::new(Arc::clone(&table), pid(2), 2);
+        assert!(old.admit(addr(1), t0, true, &counters));
+        assert!(old.admit(addr(2), t0, true, &counters));
+        assert!(other.admit(addr(3), t0, true, &counters));
+
+        // The participant offers again from one of its addresses.
+        let mut new = SourceRoutes::new(Arc::clone(&table), pid(1), 3);
+        assert!(new.admit(addr(2), t0, true, &counters));
+        drop(old);
+
+        assert!(!table.contains(&addr(1)));
+        assert_eq!(table.participant_at(&addr(2)), Some(pid(1)));
+        assert_eq!(table.participant_at(&addr(3)), Some(pid(2)));
+        drop(new);
+        drop(other);
+        assert_eq!(table.by_addr.len(), 0);
+    }
+
+    #[test]
+    fn known_source_claims_its_route_back_on_a_connectivity_check() {
+        let table: RouteTable = Arc::default();
+        let counters = Counters::default();
+        let t0 = Instant::now();
+        let mut routes = SourceRoutes::new(Arc::clone(&table), pid(1), 1);
+        assert!(routes.admit(addr(1), t0, true, &counters));
+        table.insert(addr(1), pid(2));
+
+        assert!(routes.admit(addr(1), t0, false, &counters));
+        assert_eq!(table.participant_at(&addr(1)), Some(pid(2)));
+        assert!(routes.admit(addr(1), t0, true, &counters));
+        assert_eq!(table.participant_at(&addr(1)), Some(pid(1)));
+    }
+
+    /// A server `Rtc` listening on `local_addr` and a connectivity check its
+    /// ICE agent accepts, taken from a client `Rtc` that negotiated with it.
+    fn server_rtc_and_binding_request(
+        local_addr: SocketAddr,
+    ) -> (str0m::Rtc, Vec<(Mid, MediaKind)>, Vec<u8>) {
+        let mut client = str0m::Rtc::builder().set_rtp_mode(true).build();
+        let mut changes = client.sdp_api();
+        changes.add_media(MediaKind::Audio, Direction::SendRecv, None, None);
+        changes.add_media(MediaKind::Video, Direction::SendRecv, None, None);
+        let (offer, pending) = changes.apply().unwrap();
+
+        let mut server = RtcConfig::new().set_rtp_mode(true).build();
+        server.add_local_candidate(Candidate::host(local_addr, Protocol::Udp).unwrap());
+        let answer = server.sdp_api().accept_offer(offer).unwrap();
+        let mids = parse_mids_from_sdp(&answer.to_sdp_string());
+        client.sdp_api().accept_answer(pending, answer).unwrap();
+
+        let client_addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        client.add_local_candidate(Candidate::host(client_addr, Protocol::Udp).unwrap());
+        client.add_remote_candidate(Candidate::host(local_addr, Protocol::Udp).unwrap());
+        let mut now = Instant::now();
+        for _ in 0..50 {
+            client.handle_input(Input::Timeout(now)).unwrap();
+            loop {
+                match client.poll_output().unwrap() {
+                    Output::Transmit(t) if t.destination == local_addr && is_stun(&t.contents) => {
+                        return (server, mids, t.contents.to_vec());
+                    }
+                    Output::Timeout(_) => break,
+                    _ => {}
+                }
+            }
+            now += Duration::from_millis(50);
+        }
+        panic!("the client sent no connectivity check");
+    }
+
+    #[tokio::test]
+    async fn source_past_the_route_cap_never_reaches_str0m() {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let local_addr = socket.local_addr().unwrap();
+        let (mut server, mids, check) = server_rtc_and_binding_request(local_addr);
+        let routes: RouteTable = Arc::default();
+        let ice_ufrag = UfragRegistration::new(&routes, &mut server, pid(1), 0);
+        let counters = Arc::new(Counters::default());
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (ws_tx, _ws_rx) = WsSink::channel(8);
+        let udp_inflight = Arc::new(AtomicUsize::new(0));
+        tokio::spawn(run_media(
+            server,
+            socket,
+            local_addr,
+            pid(1),
+            cmd_rx,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::clone(&udp_inflight),
+            ice_ufrag,
+            Arc::new(RwLock::new(HashMap::new())),
+            Arc::clone(&routes),
+            111,
+            96,
+            mids,
+            ws_tx,
+            "r".into(),
+            0,
+            Arc::new(RoomTap::default()),
+            Duration::from_secs(60),
+            Arc::new(RoomSpeakers::default()),
+            Arc::clone(&counters),
+        ));
+
+        // str0m answers a connectivity check it handled: a reply tells
+        // whether the datagram reached it.
+        let mut sources = Vec::new();
+        for _ in 0..MAX_ROUTES_PER_PARTICIPANT + 1 {
+            sources.push(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        }
+        let mut reply = [0u8; 1500];
+        for (n, source) in sources.iter().enumerate() {
+            udp_inflight.fetch_add(1, Ordering::Relaxed);
+            cmd_tx
+                .send(PeerCmd::UdpPacket {
+                    data: check.clone(),
+                    source: source.local_addr().unwrap(),
+                })
+                .unwrap();
+            let within_cap = n < MAX_ROUTES_PER_PARTICIPANT;
+            let wait = Duration::from_millis(if within_cap { 5_000 } else { 300 });
+            let answered = tokio::time::timeout(wait, source.recv_from(&mut reply))
+                .await
+                .is_ok();
+            assert_eq!(answered, within_cap, "source {n}");
+        }
+
+        let refused = sources[MAX_ROUTES_PER_PARTICIPANT].local_addr().unwrap();
+        assert!(!routes.contains(&refused));
+        assert_eq!(routes.routes_of(pid(1)), MAX_ROUTES_PER_PARTICIPANT);
+        assert_eq!(counters.snapshot(0, 0).route_refusals, 1);
     }
 }
