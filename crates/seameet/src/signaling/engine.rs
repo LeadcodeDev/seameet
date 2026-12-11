@@ -948,7 +948,7 @@ pub async fn dispatch(
                 .is_some_and(|r| r.is_full_for(participant, max_room_members));
             if st.room(room_id).is_some_and(|r| r.has_app(participant)) {
                 warn!(participant = %participant, room = %room_id, "join with an app id refused");
-                send_error(self_tx, 409, "participant id is taken");
+                send_error(self_tx, 409, ID_TAKEN);
                 return;
             }
             if full {
@@ -1220,10 +1220,13 @@ pub async fn dispatch(
 
 pub(crate) const SERVER_SHUTDOWN: &str = "server shutting down";
 const SUPERSEDED: &str = "superseded by a newer connection";
+const ID_TAKEN: &str = "participant id is taken";
 
 /// Why the server ends a connection that the client did not close.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Closing {
+    Unauthorized,
+    IdTaken,
     Shutdown,
     Kicked,
     RoomClosed,
@@ -1242,6 +1245,8 @@ impl Closing {
 
     fn error(self) -> (u16, &'static str) {
         match self {
+            Self::Unauthorized => (401, "unauthorized"),
+            Self::IdTaken => (409, ID_TAKEN),
             Self::Shutdown => (503, SERVER_SHUTDOWN),
             Self::Kicked => (403, "kicked"),
             Self::RoomClosed => (410, "room closed"),
@@ -1249,6 +1254,77 @@ impl Closing {
             Self::E2eeRequired => (403, "e2ee_required"),
         }
     }
+}
+
+/// Ends a connection's membership when the connection ends for any reason,
+/// including a cancelled or panicking task: the cleanup runs in its own task
+/// so that it always completes.
+struct ConnectionGuard<H: SignalingHooks> {
+    state: Arc<RwLock<SignalingState>>,
+    hooks: Arc<H>,
+    writer: Option<tokio::task::AbortHandle>,
+    participant: Option<ParticipantId>,
+    gen: u64,
+}
+
+impl<H: SignalingHooks> ConnectionGuard<H> {
+    fn release(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        // Aborting the writer drops its receiver, so `sink.is_closed()` is
+        // true for every clone of the sink and `prune_stale` sees the dead
+        // connection.
+        if let Some(writer) = self.writer.take() {
+            writer.abort();
+        }
+        let pid = self.participant.take()?;
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        Some(runtime.spawn(disconnect(
+            Arc::clone(&self.state),
+            Arc::clone(&self.hooks),
+            pid,
+            self.gen,
+        )))
+    }
+}
+
+impl<H: SignalingHooks> Drop for ConnectionGuard<H> {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+async fn disconnect<H: SignalingHooks>(
+    state: Arc<RwLock<SignalingState>>,
+    hooks: Arc<H>,
+    pid: ParticipantId,
+    gen: u64,
+) {
+    info!(participant = %pid, "disconnected");
+
+    // A newer connection that replaced this one owns the membership now.
+    let affected = {
+        let mut st = state.write().await;
+        if st.connection_gen(&pid) != Some(gen) {
+            info!(participant = %pid, gen, "skipping stale disconnect (peer reconnected)");
+            return;
+        }
+        st.disconnect(&pid)
+    };
+
+    if affected.is_empty() {
+        warn!(participant = %pid, "disconnect: no affected rooms");
+    }
+
+    for (room_id, _) in &affected {
+        let st = state.read().await;
+        info!(
+            participant = %pid,
+            room = %room_id,
+            "broadcasting room_status after disconnect"
+        );
+        broadcast_room_status(&st, room_id);
+    }
+
+    hooks.on_disconnect(pid, &affected, &state).await;
 }
 
 /// Runs the full lifecycle of a single connection through the signaling engine.
@@ -1280,6 +1356,13 @@ pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
     let my_gen = NEXT_CONN_GEN.fetch_add(1, Ordering::Relaxed);
     let (superseded_tx, mut superseded_rx) = oneshot::channel::<Eviction>();
     let mut superseded_tx = Some(superseded_tx);
+    let mut guard = ConnectionGuard {
+        state: Arc::clone(&state),
+        hooks: Arc::clone(&hooks),
+        writer: writer_handle,
+        participant: None,
+        gen: my_gen,
+    };
 
     // Deadline to receive an `e2ee_public_key` from this connection. Armed
     // after `Join` when `require_e2ee()` is true, disarmed when the key
@@ -1387,14 +1470,7 @@ pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
                     Ok(admission) => admission,
                     Err(reason) => {
                         warn!(participant = %participant, room = room_id, reason = ?clip(&reason), "auth rejected");
-                        let err = SdpMessage::Error {
-                            code: 401,
-                            message: "unauthorized".to_owned(),
-                        };
-                        if let Ok(json) = serde_json::to_string(&err) {
-                            let _ = tx.send(json);
-                        }
-                        return; // close connection
+                        break Some(Closing::Unauthorized);
                     }
                 };
 
@@ -1441,10 +1517,10 @@ pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
                 };
                 if !claimed {
                     warn!(participant = %participant, room = room_id, "anonymous join with a live id refused");
-                    send_error(&tx, 409, "participant id is taken");
-                    return;
+                    break Some(Closing::IdTaken);
                 }
                 participant_id = Some(*participant);
+                guard.participant = participant_id;
                 connection_role = admission.role;
 
                 // Rebuild the Join message with the sanitized display name
@@ -1581,46 +1657,10 @@ pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
         tokio::time::sleep(CLOSE_FLUSH_DELAY).await;
     }
 
-    // Abort the writer task so its channel receiver is dropped immediately.
-    // This makes `sink.is_closed()` return true for any clone of our WsSink,
-    // allowing `prune_stale` to detect the dead connection reliably.
-    if let Some(handle) = writer_handle {
-        handle.abort();
-    }
-
-    // Connection closed — clean up all rooms.
-    if let Some(pid) = participant_id {
-        info!(participant = %pid, "disconnected");
-
-        // If a newer connection already replaced ours, skip cleanup entirely
-        // to avoid destroying the new session's state.
-        let affected = {
-            let mut st = state.write().await;
-            if st.connection_gen(&pid) != Some(my_gen) {
-                info!(participant = %pid, gen = my_gen, "skipping stale disconnect (peer reconnected)");
-                return;
-            }
-            st.disconnect(&pid)
-        };
-
-        if affected.is_empty() {
-            warn!(participant = %pid, "disconnect: no affected rooms");
+    if let Some(cleanup) = guard.release() {
+        if let Err(e) = cleanup.await {
+            warn!(participant = ?participant_id, error = %e, "disconnect cleanup did not complete");
         }
-
-        // Broadcast room_status to remaining peers (replaces individual PeerLeft).
-        for (room_id, _) in &affected {
-            let st = state.read().await;
-            info!(
-                participant = %pid,
-                room = %room_id,
-                "broadcasting room_status after disconnect"
-            );
-            broadcast_room_status(&st, room_id);
-            drop(st);
-        }
-
-        // Notify hooks about the disconnect.
-        hooks.on_disconnect(pid, &affected, &state).await;
     }
 }
 
@@ -2149,6 +2189,87 @@ pub(crate) mod tests {
         assert!(check_bound_to_connection(&msg, a, "room", 1, &state)
             .await
             .is_err());
+    }
+
+    #[derive(Clone, Default)]
+    struct CountingDisconnects {
+        disconnects: Arc<std::sync::atomic::AtomicUsize>,
+        panic_on_rate_check: bool,
+    }
+
+    impl SignalingHooks for CountingDisconnects {
+        async fn on_message(
+            &self,
+            _sdp: &SdpMessage,
+            _raw: &str,
+            _pid: ParticipantId,
+            _self_tx: &WsSink,
+            _state: &Arc<RwLock<SignalingState>>,
+        ) -> bool {
+            false
+        }
+
+        async fn on_disconnect(
+            &self,
+            _pid: ParticipantId,
+            _affected_rooms: &[(String, bool)],
+            _state: &Arc<RwLock<SignalingState>>,
+        ) {
+            self.disconnects.fetch_add(1, Ordering::SeqCst);
+        }
+
+        async fn on_rate_check(&self, _pid: ParticipantId) -> bool {
+            assert!(!self.panic_on_rate_check, "host hook panicked");
+            true
+        }
+    }
+
+    async fn wait_for_cleanup(state: &Arc<RwLock<SignalingState>>, hooks: &CountingDisconnects) {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while state.read().await.room("room").is_some()
+                || hooks.disconnects.load(Ordering::SeqCst) == 0
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("member removed and hooks told");
+    }
+
+    #[tokio::test]
+    async fn cancelled_connection_task_removes_its_member() {
+        let state = Arc::new(RwLock::new(SignalingState::new()));
+        let hooks = CountingDisconnects::default();
+        let a = ParticipantId::random();
+        let (mut client, task) =
+            Client::connect_until(&state, hooks.clone(), std::future::pending());
+        client.join(a, None);
+        client.room_status().await;
+
+        task.abort();
+
+        wait_for_cleanup(&state, &hooks).await;
+        assert_eq!(hooks.disconnects.load(Ordering::SeqCst), 1);
+        assert!(state.read().await.connection_gen(&a).is_none());
+    }
+
+    #[tokio::test]
+    async fn panicking_hook_removes_the_member() {
+        let state = Arc::new(RwLock::new(SignalingState::new()));
+        let hooks = CountingDisconnects {
+            panic_on_rate_check: true,
+            ..CountingDisconnects::default()
+        };
+        let a = ParticipantId::random();
+        let (mut client, task) =
+            Client::connect_until(&state, hooks.clone(), std::future::pending());
+        client.join(a, None);
+        client.room_status().await;
+
+        client.mute(a);
+
+        assert!(task.await.unwrap_err().is_panic());
+        wait_for_cleanup(&state, &hooks).await;
     }
 
     struct StalledRateCheck;

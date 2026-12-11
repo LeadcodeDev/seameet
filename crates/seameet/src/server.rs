@@ -872,7 +872,9 @@ impl SeaMeetServer {
         let mut tasks: JoinSet<()> = JoinSet::new();
         tokio::pin!(signal);
         loop {
-            while tasks.try_join_next().is_some() {}
+            while let Some(ended) = tasks.try_join_next() {
+                log_panic(ended);
+            }
             let accepted = async {
                 match self.listener.as_mut() {
                     Some(listener) => listener.accept().await,
@@ -901,7 +903,9 @@ impl SeaMeetServer {
         self.listener = None;
         let connections = async {
             self.shutdown.shutdown();
-            while tasks.join_next().await.is_some() {}
+            while let Some(ended) = tasks.join_next().await {
+                log_panic(ended);
+            }
         };
         #[cfg(feature = "recording")]
         let drain = async {
@@ -918,6 +922,14 @@ impl SeaMeetServer {
         self.shutdown.shutdown();
         tasks.abort_all();
         self.handler.hooks.inner.shutdown();
+    }
+}
+
+fn log_panic(ended: Result<(), tokio::task::JoinError>) {
+    if let Err(e) = ended {
+        if e.is_panic() {
+            tracing::error!(error = %e, "connection task panicked");
+        }
     }
 }
 
