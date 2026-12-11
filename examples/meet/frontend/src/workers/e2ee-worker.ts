@@ -300,6 +300,13 @@ function setupTransform(options: TransformOptions, readable: ReadableStream<RTCE
 
 // ── Message Handling ────────────────────────────────────────────────────
 
+/** The salt is derived from the raw key and the key id and never advances. */
+function sameKeyMaterial(a: ChainEntry, b: ChainEntry): boolean {
+  return a.keyId === b.keyId
+    && a.baseSalt.length === b.baseSalt.length
+    && a.baseSalt.every((byte, i) => byte === b.baseSalt[i])
+}
+
 interface SetKeyMessage {
   type: 'setKey'
   participantId: string
@@ -333,9 +340,19 @@ self.addEventListener('message', async (event: MessageEvent<WorkerMessage>) => {
     // then picked a stale entry and decryption failed (black tile). Keeping one
     // entry per keyId — the latest delivered, i.e. the peer's current key —
     // fixes it while still allowing distinct keyIds to coexist (ratchet overlap).
-    const entries = (senderChains.get(msg.participantId) ?? []).filter(e => e.keyId !== msg.keyId)
+    // The key id is one byte on the wire, so an entry whose id only differs
+    // above that byte is indistinguishable from the new one and is replaced too.
+    const kid = msg.keyId & 0xff
+    const previous = senderChains.get(msg.participantId) ?? []
+    const replaced = previous.filter(e => (e.keyId & 0xff) === kid)
+    const entries = previous.filter(e => (e.keyId & 0xff) !== kid)
     entries.push(entry)
     senderChains.set(msg.participantId, entries)
+    // Counters restart at 1 under new key material. The window is kept when the
+    // same key is delivered again, so a re-delivery cannot reopen it to replays.
+    if (!replaced.some(e => sameKeyMaterial(e, entry))) {
+      replayWindows.delete(`${msg.participantId}:${kid}`)
+    }
     // Re-arm not-ready notifications: a future drop for this participant
     // (e.g. after key removal) should emit a fresh signal.
     clearNotReady(msg.participantId)
