@@ -92,7 +92,7 @@ pub struct Track {
     /// past the end of the recording.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub lost_ms: u64,
-    /// Uploaded parts while the recording is in progress.
+    /// Uploaded parts, listed until finalisation has deleted them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub segments: Vec<Segment>,
 }

@@ -101,6 +101,15 @@ impl S3Sink {
             None => Path::from(key.as_str()),
         }
     }
+
+    fn key(&self, location: &Path) -> Option<ObjectKey> {
+        let full = location.as_ref();
+        let relative = match &self.prefix {
+            Some(prefix) => full.strip_prefix(prefix.as_ref())?.strip_prefix('/')?,
+            None => full,
+        };
+        ObjectKey::new(relative).ok()
+    }
 }
 
 impl RecordingSink for S3Sink {
@@ -141,6 +150,23 @@ impl RecordingSink for S3Sink {
             .iter()
             .filter_map(|path| path.filename().and_then(|name| ObjectKey::new(name).ok()))
             .collect())
+    }
+
+    async fn list(&self, prefix: &ObjectKey) -> Result<Vec<ObjectKey>, SinkError> {
+        let path = self.path(prefix);
+        let mut listing = self.store.list(Some(&path));
+        let mut keys = Vec::new();
+        while let Some(meta) = listing.try_next().await.map_err(backend)? {
+            keys.extend(self.key(&meta.location));
+        }
+        Ok(keys)
+    }
+
+    async fn delete(&self, key: &ObjectKey) -> Result<(), SinkError> {
+        match self.store.delete(&self.path(key)).await {
+            Ok(()) | Err(StoreError::NotFound { .. }) => Ok(()),
+            Err(e) => Err(backend(e)),
+        }
     }
 
     async fn delete_prefix(&self, prefix: &ObjectKey) -> Result<(), SinkError> {

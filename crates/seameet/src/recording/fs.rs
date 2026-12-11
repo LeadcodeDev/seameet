@@ -36,9 +36,11 @@ fn backend(e: io::Error) -> SinkError {
     SinkError::Backend(Box::new(e))
 }
 
+const PARTIAL_SUFFIX: &str = ".partial";
+
 fn partial_path(dest: &Path) -> PathBuf {
     let mut name = dest.as_os_str().to_owned();
-    name.push(".partial");
+    name.push(PARTIAL_SUFFIX);
     PathBuf::from(name)
 }
 
@@ -163,6 +165,50 @@ impl RecordingSink for FsSink {
         Ok(prefixes)
     }
 
+    async fn list(&self, prefix: &ObjectKey) -> Result<Vec<ObjectKey>, SinkError> {
+        let mut keys = Vec::new();
+        let mut pending = vec![prefix.as_str().to_owned()];
+        while let Some(dir) = pending.pop() {
+            let mut entries = match fs::read_dir(self.root.join(&dir)).await {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(backend(e)),
+            };
+            while let Some(entry) = entries.next_entry().await.map_err(backend)? {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                let path = format!("{dir}/{name}");
+                if entry.file_type().await.map_err(backend)?.is_dir() {
+                    pending.push(path);
+                } else if !name.ends_with(PARTIAL_SUFFIX) {
+                    keys.extend(ObjectKey::new(&path));
+                }
+            }
+        }
+        Ok(keys)
+    }
+
+    async fn delete(&self, key: &ObjectKey) -> Result<(), SinkError> {
+        let path = self.path(key);
+        match fs::remove_file(&path).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(backend(e)),
+        }
+        // Directories only exist to hold objects: drop the ones left empty.
+        for dir in path.ancestors().skip(1) {
+            if dir == self.root || !dir.starts_with(&self.root) {
+                break;
+            }
+            if fs::remove_dir(dir).await.is_err() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     async fn delete_prefix(&self, prefix: &ObjectKey) -> Result<(), SinkError> {
         match fs::remove_dir_all(self.path(prefix)).await {
             Ok(()) => Ok(()),
@@ -257,6 +303,56 @@ mod tests {
             listed,
             [ObjectKey::new("a").unwrap(), ObjectKey::new("b").unwrap()]
         );
+    }
+
+    #[tokio::test]
+    async fn lists_objects_under_a_prefix_without_partial_files() {
+        let dir = TempDir::new().unwrap();
+        let sink = FsSink::new(dir.path());
+        let key = |s: &str| ObjectKey::new(s).unwrap();
+        assert!(sink.list(&key("a/parts")).await.unwrap().is_empty());
+        for k in [
+            "a/manifest.json",
+            "a/parts/p-0/00000.opus",
+            "a/parts/p-0/00001.opus",
+            "a/parts/q-1/00000.opus",
+            "b/parts/p-0/00000.opus",
+        ] {
+            sink.put(&key(k), Bytes::from_static(b"x")).await.unwrap();
+        }
+        let _writing = sink.create(&key("a/parts/p-0/00002.opus")).await.unwrap();
+        let mut listed = sink.list(&key("a/parts")).await.unwrap();
+        listed.sort();
+        assert_eq!(
+            listed,
+            [
+                key("a/parts/p-0/00000.opus"),
+                key("a/parts/p-0/00001.opus"),
+                key("a/parts/q-1/00000.opus"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_removes_one_object_and_the_directories_it_emptied() {
+        let dir = TempDir::new().unwrap();
+        let sink = FsSink::new(dir.path());
+        let key = |s: &str| ObjectKey::new(s).unwrap();
+        for k in [
+            "a/manifest.json",
+            "a/parts/p-0/00000.opus",
+            "a/parts/p-0/00001.opus",
+        ] {
+            sink.put(&key(k), Bytes::from_static(b"x")).await.unwrap();
+        }
+        sink.delete(&key("a/parts/p-0/00000.opus")).await.unwrap();
+        sink.delete(&key("a/parts/p-0/00000.opus")).await.unwrap();
+        assert!(dir.path().join("a/parts/p-0/00001.opus").exists());
+        sink.delete(&key("a/parts/p-0/00001.opus")).await.unwrap();
+        assert!(!dir.path().join("a/parts").exists());
+        assert!(dir.path().join("a/manifest.json").exists());
+        sink.delete(&key("a/manifest.json")).await.unwrap();
+        assert!(dir.path().exists());
     }
 
     #[tokio::test]

@@ -46,6 +46,9 @@ pub(crate) const SEGMENT_WINDOW: Duration = Duration::from_secs(60);
 pub(crate) const EVENTS_PER_TRACK: usize = 256;
 pub(crate) const PRESENCE_PER_TRACK: usize = 64;
 pub(crate) const MANIFEST_EVERY: Duration = Duration::from_secs(10);
+/// The manifest is rewritten this often even when nothing was uploaded, so
+/// that a recovery pass can tell a live recording from an interrupted one.
+pub(crate) const MANIFEST_HEARTBEAT: Duration = Duration::from_secs(30);
 
 const TOKEN_COST: u64 = 1_000;
 const TOKEN_CAP: u64 = 5_000;
@@ -794,7 +797,8 @@ impl<D: Decrypt> Ingest<D> {
     }
 
     fn flush(&mut self, at: Instant, out: &mut Vec<IngestOutput>) {
-        if self.dirty && at.saturating_duration_since(self.manifest_at) >= MANIFEST_EVERY {
+        let age = at.saturating_duration_since(self.manifest_at);
+        if (self.dirty && age >= MANIFEST_EVERY) || age >= MANIFEST_HEARTBEAT {
             self.dirty = false;
             self.manifest_at = at;
             out.push(IngestOutput::Manifest(self.manifest_json()));
@@ -1232,7 +1236,7 @@ mod tests {
         let before = f.out.len();
         f.roster(12_500, vec![member(a(), true, false)]);
         f.roster(30_000, vec![member(a(), true, false)]);
-        assert_eq!(f.out.len(), before);
+        assert!(undecryptable(&f.out[before..]).is_empty());
         assert_eq!(undecryptable(&f.out), vec![a()]);
         let (m, _) = f.finish(31_000);
         assert_eq!(track(&m, a()).status, TrackStatus::Undecryptable);
@@ -1838,6 +1842,16 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn idle_recording_rewrites_its_manifest_every_heartbeat() {
+        let mut f = Fixture::new(false);
+        for t in (0..=120_000u64).step_by(250) {
+            f.roster(t, vec![member(a(), false, true)]);
+        }
+        let written: Vec<u64> = manifests(&f.out).iter().map(|m| m.duration_ms).collect();
+        assert_eq!(written, [30_000, 60_000, 90_000, 120_000]);
     }
 
     #[test]

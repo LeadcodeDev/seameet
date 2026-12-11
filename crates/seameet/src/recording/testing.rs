@@ -157,6 +157,24 @@ impl RecordingSink for MemorySink {
         Ok(prefixes)
     }
 
+    async fn list(&self, prefix: &ObjectKey) -> Result<Vec<ObjectKey>, SinkError> {
+        let under = format!("{prefix}/");
+        let state = lock(&self.state);
+        Ok(state
+            .objects
+            .keys()
+            .filter(|k| k.as_str().starts_with(&under))
+            .cloned()
+            .collect())
+    }
+
+    async fn delete(&self, key: &ObjectKey) -> Result<(), SinkError> {
+        let mut state = lock(&self.state);
+        state.ops.push(format!("delete {key}"));
+        state.objects.remove(key);
+        Ok(())
+    }
+
     async fn delete_prefix(&self, prefix: &ObjectKey) -> Result<(), SinkError> {
         let mut state = lock(&self.state);
         state.ops.push(format!("delete {prefix}"));
@@ -230,6 +248,12 @@ mod tests {
             sink.get(&key("r/zz")).await,
             Err(SinkError::NotFound(_))
         ));
+        assert_eq!(
+            sink.list(&key("r")).await.unwrap(),
+            [key("r/a"), key("r/b/c")]
+        );
+        sink.delete(&key("r/a")).await.unwrap();
+        assert_eq!(sink.list(&key("r")).await.unwrap(), [key("r/b/c")]);
         sink.delete_prefix(&key("r")).await.unwrap();
         assert_eq!(sink.keys(), vec!["s/x".to_owned()]);
         assert_eq!(sink.ops().last().map(String::as_str), Some("delete r"));

@@ -2,32 +2,35 @@ use std::io::Cursor;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use ogg::reading::PacketReader;
 use tempfile::TempDir;
 use tokio::sync::broadcast::{self, error::RecvError};
-use tokio::sync::{Notify, Semaphore};
-use tokio::time::{interval, timeout, Instant};
+use tokio::sync::{oneshot, Notify, RwLock, Semaphore};
+use tokio::time::{interval, sleep, timeout, Instant};
 
 use super::key::{chunk_key, manifest_key, track_key};
 use super::manifest::{
-    Chunk, Manifest, ManifestStatus, Presence, RecorderInfo, Segment, Track, TrackStatus,
+    rfc3339_millis, Chunk, Manifest, ManifestStatus, Presence, RecorderInfo, Segment, Track,
+    TrackStatus,
 };
 use super::opus::{read_audio_packets, stream_serial, OggOpusWriter, SILENCE_FRAME};
+use super::recovery::{self, RECOVERY_QUIET};
 use super::testing::{MemorySink, MemoryWriter};
 use super::{
-    FsSink, ObjectKey, RecordingError, RecordingSink, SinkError, RECORDER_APP_NAME,
-    RECORDER_APP_PURPOSE,
+    FsSink, ObjectKey, RecorderDeps, RecordingError, RecordingSink, Recordings, SinkError,
+    RECORDER_APP_NAME, RECORDER_APP_PURPOSE,
 };
 use crate::apps::test_client::{app_public, seal_frame};
 use crate::apps::tests::{server, Peer, ROOM};
-use crate::apps::verify_announcement;
+use crate::apps::{verify_announcement, SystemApps, SystemIdentityKey};
 use crate::domain::{Admission, AppSpec, ParticipantId, RecordingId, Role};
 use crate::server::{SeaMeetServer, SeaMeetServerBuilder};
 use crate::server_event::ServerEvent;
-use crate::sfu::tap::{room_tap, TappedPacket};
+use crate::sfu::tap::{room_tap, TapRegistry, TappedPacket};
+use crate::signaling::engine::SignalingState;
 use crate::signaling::message::{ParticipantStatus, RecordingStopReason};
 use crate::signaling::SdpMessage;
 
@@ -52,6 +55,14 @@ impl RecordingSink for RejectingSink {
 
     async fn list_prefixes(&self) -> Result<Vec<ObjectKey>, SinkError> {
         Ok(Vec::new())
+    }
+
+    async fn list(&self, _: &ObjectKey) -> Result<Vec<ObjectKey>, SinkError> {
+        Ok(Vec::new())
+    }
+
+    async fn delete(&self, _: &ObjectKey) -> Result<(), SinkError> {
+        Ok(())
     }
 
     async fn delete_prefix(&self, _: &ObjectKey) -> Result<(), SinkError> {
@@ -85,6 +96,14 @@ impl RecordingSink for PanicOnceSink {
 
     async fn list_prefixes(&self) -> Result<Vec<ObjectKey>, SinkError> {
         self.inner.list_prefixes().await
+    }
+
+    async fn list(&self, prefix: &ObjectKey) -> Result<Vec<ObjectKey>, SinkError> {
+        self.inner.list(prefix).await
+    }
+
+    async fn delete(&self, key: &ObjectKey) -> Result<(), SinkError> {
+        self.inner.delete(key).await
     }
 
     async fn delete_prefix(&self, prefix: &ObjectKey) -> Result<(), SinkError> {
@@ -122,6 +141,14 @@ impl RecordingSink for GatedSink {
         self.inner.list_prefixes().await
     }
 
+    async fn list(&self, prefix: &ObjectKey) -> Result<Vec<ObjectKey>, SinkError> {
+        self.inner.list(prefix).await
+    }
+
+    async fn delete(&self, key: &ObjectKey) -> Result<(), SinkError> {
+        self.inner.delete(key).await
+    }
+
     async fn delete_prefix(&self, prefix: &ObjectKey) -> Result<(), SinkError> {
         self.inner.delete_prefix(prefix).await
     }
@@ -157,6 +184,14 @@ impl RecordingSink for FinalPutFails {
 
     async fn list_prefixes(&self) -> Result<Vec<ObjectKey>, SinkError> {
         self.inner.list_prefixes().await
+    }
+
+    async fn list(&self, prefix: &ObjectKey) -> Result<Vec<ObjectKey>, SinkError> {
+        self.inner.list(prefix).await
+    }
+
+    async fn delete(&self, key: &ObjectKey) -> Result<(), SinkError> {
+        self.inner.delete(key).await
     }
 
     async fn delete_prefix(&self, prefix: &ObjectKey) -> Result<(), SinkError> {
@@ -544,7 +579,8 @@ async fn controller_task_ends_once_shutdown_has_drained() {
         server.run_until(std::future::ready(())),
     )
     .await
-    .expect("run_until did not return");
+    .expect("run_until did not return")
+    .unwrap();
 
     timeout(Duration::from_secs(5), commands.closed())
         .await
@@ -973,6 +1009,15 @@ async fn supervisor_panic_frees_the_recording() {
 }
 
 async fn interrupted(sink: &MemorySink, who: ParticipantId, audio: &[Vec<u8>]) -> RecordingId {
+    interrupted_at(sink, who, audio, "2025-12-01T12:00:00.000Z").await
+}
+
+async fn interrupted_at(
+    sink: &MemorySink,
+    who: ParticipantId,
+    audio: &[Vec<u8>],
+    started_at: &str,
+) -> RecordingId {
     let rid = RecordingId::random();
     let mut ogg = OggOpusWriter::new(stream_serial(who));
     for packet in audio {
@@ -987,7 +1032,7 @@ async fn interrupted(sink: &MemorySink, who: ParticipantId, audio: &[Vec<u8>]) -
         recording_id: rid,
         room_id: ROOM.into(),
         status: ManifestStatus::Recording,
-        started_at: "2025-12-01T12:00:00.000Z".into(),
+        started_at: started_at.into(),
         ended_at: None,
         duration_ms: 20 * audio.len() as u64,
         stop_reason: None,
@@ -1149,4 +1194,151 @@ async fn delete_waits_for_a_running_finalisation() {
     recordings.delete(rid).await.unwrap();
     assert!(recordings.list().await.unwrap().is_empty());
     assert!(handle.inner.keys().is_empty());
+}
+
+fn stored(sink: &MemorySink, id: RecordingId) -> Manifest {
+    let raw = sink.object(manifest_key(id).as_str()).expect("manifest");
+    serde_json::from_slice(&raw).unwrap()
+}
+
+async fn unlisted_chunk(
+    sink: &MemorySink,
+    rid: RecordingId,
+    who: ParticipantId,
+    audio: &[Vec<u8>],
+) {
+    let mut ogg = OggOpusWriter::new(stream_serial(who));
+    for packet in audio {
+        ogg.push(packet, 960).unwrap();
+    }
+    sink.put(
+        &chunk_key(rid, who, 0, 1),
+        Bytes::from(ogg.finish().unwrap()),
+    )
+    .await
+    .unwrap();
+}
+
+fn recorder(sink: MemorySink) -> Recordings {
+    let state = Arc::new(RwLock::new(SignalingState::new()));
+    super::spawn(
+        sink,
+        RecorderDeps {
+            apps: SystemApps::new(Arc::clone(&state), SystemIdentityKey::generate()),
+            state,
+            taps: TapRegistry::default(),
+            events: broadcast::channel(16).0,
+        },
+    )
+}
+
+#[tokio::test]
+async fn recover_finalises_an_interrupted_recording_with_every_uploaded_chunk() {
+    let sink = MemorySink::default();
+    let who = ParticipantId::random();
+    let audio: Vec<Vec<u8>> = (0..80u8).map(|n| vec![0x78, n]).collect();
+    let rid = interrupted(&sink, who, &audio[..50]).await;
+    unlisted_chunk(&sink, rid, who, &audio[50..]).await;
+    let recordings = recorder(sink.clone());
+
+    let recovered = recordings.recover().await.unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].recording_id, rid);
+    assert_eq!(recovered[0].status, ManifestStatus::Complete);
+    assert!(recovered[0].interrupted);
+    assert_eq!(recovered[0].duration_ms, 1_600);
+    assert_eq!(stored(&sink, rid), recovered[0]);
+    let bytes = sink.object(track_key(rid, who).as_str()).expect("file");
+    assert_eq!(read_audio_packets(bytes).unwrap(), audio);
+    let parts = format!("{rid}/parts/");
+    assert!(!sink.keys().iter().any(|k| k.starts_with(&parts)));
+    assert!(recordings.recover().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn recovery_never_touches_a_recording_that_is_live_here() {
+    let sink = MemorySink::default();
+    let handle = sink.clone();
+    let server = server(move |b| roles(b).recording_sink(sink)).await;
+    let mut events = server.events();
+    let _a = Peer::join(&server).await;
+    let id = server.start_recording(ROOM).await.unwrap();
+    let commands = server.recordings().commands.expect("recorder");
+
+    let later = SystemTime::now() + Duration::from_secs(3_600);
+    let pass = recovery::pass(&handle, &commands, later).await.unwrap();
+    assert!(pass.finalised.is_empty());
+    assert!(pass.recent.is_empty());
+    assert_eq!(stored(&handle, id).status, ManifestStatus::Recording);
+
+    server.stop_recording(ROOM).await.unwrap();
+    assert_eq!(finished(&mut events, Duration::from_secs(5)).await, id);
+    let manifest = stored(&handle, id);
+    assert_eq!(manifest.status, ManifestStatus::Complete);
+    assert!(!manifest.interrupted);
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_recovery_waits_until_a_recent_manifest_has_gone_quiet() {
+    let sink = MemorySink::default();
+    let who = ParticipantId::random();
+    let audio: Vec<Vec<u8>> = (0..50u8).map(|n| vec![0x78, n]).collect();
+    let now = rfc3339_millis(SystemTime::now());
+    let dead = interrupted_at(&sink, who, &audio, &now).await;
+    let live = interrupted_at(&sink, who, &audio, &now).await;
+    let recordings = recorder(sink.clone());
+    assert!(recordings.recover().await.unwrap().is_empty());
+
+    recordings.recover_at_startup();
+    sleep(RECOVERY_QUIET / 2).await;
+    assert_eq!(stored(&sink, dead).status, ManifestStatus::Recording);
+    let mut heartbeat = stored(&sink, live);
+    heartbeat.duration_ms += 30_000;
+    sink.put(
+        &manifest_key(live),
+        Bytes::from(serde_json::to_vec(&heartbeat).unwrap()),
+    )
+    .await
+    .unwrap();
+
+    timeout(RECOVERY_QUIET, async {
+        while stored(&sink, dead).status != ManifestStatus::Complete {
+            sleep(Duration::from_secs(1)).await;
+        }
+    })
+    .await
+    .expect("interrupted recording never finalised");
+    assert!(stored(&sink, dead).interrupted);
+    assert_eq!(stored(&sink, live), heartbeat);
+    assert!(sink.object(chunk_key(live, who, 0, 0).as_str()).is_some());
+}
+
+#[tokio::test]
+async fn server_start_finalises_interrupted_recordings() {
+    let sink = MemorySink::default();
+    let handle = sink.clone();
+    let server = server(move |b| roles(b).recording_sink(sink)).await;
+    let who = ParticipantId::random();
+    let audio: Vec<Vec<u8>> = (0..50u8).map(|n| vec![0x78, n]).collect();
+    let rid = interrupted(&handle, who, &audio).await;
+    assert_eq!(stored(&handle, rid).status, ManifestStatus::Recording);
+
+    let (stop, stopped) = oneshot::channel::<()>();
+    let run = server.run_until(async {
+        let _ = stopped.await;
+    });
+    let recovered = async {
+        let found = timeout(Duration::from_secs(5), async {
+            while stored(&handle, rid).status != ManifestStatus::Complete {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let _ = stop.send(());
+        found
+    };
+    let (stopped, found) = tokio::join!(run, recovered);
+    stopped.unwrap();
+    found.expect("interrupted recording not finalised at start");
+    assert!(stored(&handle, rid).interrupted);
 }

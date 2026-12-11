@@ -908,6 +908,9 @@ impl SeaMeetServer {
     /// finalised within the recording shutdown grace period. Then the SFU
     /// media tasks and the UDP reader are stopped.
     ///
+    /// Recordings that an earlier process left unfinished in the sink are
+    /// finalised in the background once the loop starts.
+    ///
     /// The server also stops, in the same way, when the task that reads the
     /// UDP media socket ends on its own: no room has media without it. The
     /// call then returns [`SeaMeetError::Media`].
@@ -915,6 +918,8 @@ impl SeaMeetServer {
         mut self,
         signal: F,
     ) -> Result<(), SeaMeetError> {
+        #[cfg(feature = "recording")]
+        self.recordings.recover_at_startup();
         let mut tasks: JoinSet<()> = JoinSet::new();
         let mut media_down = false;
         tokio::pin!(signal);
@@ -1599,6 +1604,14 @@ pub(crate) mod tests {
 
             async fn list_prefixes(&self) -> Result<Vec<ObjectKey>, SinkError> {
                 self.inner.list_prefixes().await
+            }
+
+            async fn list(&self, prefix: &ObjectKey) -> Result<Vec<ObjectKey>, SinkError> {
+                self.inner.list(prefix).await
+            }
+
+            async fn delete(&self, key: &ObjectKey) -> Result<(), SinkError> {
+                self.inner.delete(key).await
             }
 
             async fn delete_prefix(&self, prefix: &ObjectKey) -> Result<(), SinkError> {

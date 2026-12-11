@@ -57,6 +57,21 @@ pub async fn contract<S: RecordingSink>(sink: &S, prefix: &str) {
             .await
             .unwrap();
     }
+    let mut listed = sink.list(&key(prefix, "p")).await.unwrap();
+    listed.sort();
+    assert_eq!(listed, [key(prefix, "p/a"), key(prefix, "p/b/c")]);
+    assert!(sink.list(&key(prefix, "none")).await.unwrap().is_empty());
+    sink.put(&key(prefix, "p/d"), Bytes::from_static(b"x"))
+        .await
+        .unwrap();
+    sink.delete(&key(prefix, "p/d")).await.unwrap();
+    sink.delete(&key(prefix, "p/d")).await.unwrap();
+    assert!(matches!(
+        sink.get(&key(prefix, "p/d")).await,
+        Err(SinkError::NotFound(_))
+    ));
+    assert!(sink.get(&key(prefix, "p/a")).await.is_ok());
+
     sink.delete_prefix(&key(prefix, "p")).await.unwrap();
     assert!(matches!(
         sink.get(&key(prefix, "p/a")).await,
