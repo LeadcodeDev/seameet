@@ -16,7 +16,8 @@ use super::opus::{
     packet_samples, read_audio_packets, stream_serial, OggOpusWriter, FRAME_SAMPLES, SAMPLES_PER_MS,
 };
 use super::sink::{
-    put_with_retry, redact, RecordingSink, SinkError, SinkWriter, SHORT_RETRY_BUDGET,
+    get_with_retry, put_with_retry, redact, RecordingSink, SinkError, SinkWriter,
+    SHORT_RETRY_BUDGET,
 };
 
 const MANIFEST_SUFFIX: &str = "/manifest.json";
@@ -141,7 +142,7 @@ async fn load<S: RecordingSink>(
     sink: &S,
     key: &ObjectKey,
 ) -> Result<Option<Vec<Vec<u8>>>, SinkError> {
-    let bytes = match sink.get(key).await {
+    let bytes = match get_with_retry(sink, key, SHORT_RETRY_BUDGET).await {
         Ok(bytes) => bytes,
         Err(SinkError::NotFound(_)) => {
             warn!(%key, "recording chunk is missing, filled with silence");
@@ -349,7 +350,8 @@ pub(crate) async fn finalize_from_key<S: RecordingSink>(
     if !key.as_str().ends_with(MANIFEST_SUFFIX) {
         return Err(FinalizeError::NotAManifest(key.to_string()));
     }
-    let manifest: Manifest = serde_json::from_slice(&sink.get(key).await?)?;
+    let stored = get_with_retry(sink, key, SHORT_RETRY_BUDGET).await?;
+    let manifest: Manifest = serde_json::from_slice(&stored)?;
     if manifest_key(manifest.recording_id) != *key {
         return Err(FinalizeError::NotAManifest(key.to_string()));
     }
@@ -887,6 +889,25 @@ mod tests {
         assert_eq!(parts(&sink, rid).len(), 2);
         assert!(sink.object(track_key(rid, a()).as_str()).is_none());
         assert!(sink.object(manifest_key(rid).as_str()).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transient_read_errors_do_not_fail_the_finalisation() {
+        let sink = MemorySink::default();
+        let rid = RecordingId::random();
+        let m = two_speakers(&sink, rid).await;
+        let key = stored_manifest(&sink, &m).await;
+        sink.fail_gets(2);
+        let m = finalize_from_key(&sink, &key).await.unwrap();
+        assert_eq!(m.status, ManifestStatus::Complete);
+        sink.fail_gets(2);
+        let again = two_speakers(&sink, RecordingId::random()).await;
+        let again = finalize(&sink, again, false).await.unwrap();
+        for (m, rid) in [(&m, rid), (&again, again.recording_id)] {
+            assert_eq!(found(m, a()).lost_ms, 0);
+            let audio = read_audio_packets(file(&sink, rid, a())).unwrap();
+            assert_eq!(audio[..100], voices(100)[..]);
+        }
     }
 
     #[tokio::test]

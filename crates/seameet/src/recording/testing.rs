@@ -15,6 +15,7 @@ struct State {
     objects: BTreeMap<ObjectKey, Bytes>,
     ops: Vec<String>,
     fail_after: Option<usize>,
+    failing_gets: usize,
     hanging: bool,
     max_write: usize,
     writes: usize,
@@ -59,9 +60,14 @@ impl MemorySink {
         sink
     }
 
+    pub(crate) fn fail_gets(&self, gets: usize) {
+        lock(&self.state).failing_gets = gets;
+    }
+
     pub(crate) fn heal(&self) {
         let mut state = lock(&self.state);
         state.fail_after = None;
+        state.failing_gets = 0;
         state.hanging = false;
     }
 
@@ -116,7 +122,12 @@ impl RecordingSink for MemorySink {
     }
 
     async fn get(&self, key: &ObjectKey) -> Result<Bytes, SinkError> {
-        lock(&self.state)
+        let mut state = lock(&self.state);
+        if state.failing_gets > 0 {
+            state.failing_gets -= 1;
+            return Err(injected());
+        }
+        state
             .objects
             .get(key)
             .cloned()

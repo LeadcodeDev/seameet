@@ -231,7 +231,7 @@ async fn supervise<S: RecordingSink>(ctx: Arc<Context<S>>, recording: Recording)
             let (failure, found) = match storage.await {
                 Ok(Ok(Some(mut manifest))) => {
                     manifest.stop_reason = Some(reason);
-                    match finalize(&*ctx.sink, manifest, false).await {
+                    match finalize(&*ctx.sink, manifest.clone(), false).await {
                         Ok(_) => {
                             let _ = ctx.events.send(ServerEvent::RecordingFinished {
                                 recording_id: id,
@@ -247,8 +247,9 @@ async fn supervise<S: RecordingSink>(ctx: Arc<Context<S>>, recording: Recording)
                                 .await
                                 .notify_hosts(&room_id, 500, FINALIZE_FAILED);
                             let key = manifest_key(id);
-                            let reason = format!("finalise {key}: {}", error.redacted());
-                            failed(ctx, &room_id, id, reason);
+                            let failure = format!("finalise {key}: {}", error.redacted());
+                            put_failed(&*ctx.sink, id, Some(manifest), reason, &failure).await;
+                            failed(ctx, &room_id, id, failure);
                             return;
                         }
                     }

@@ -743,6 +743,49 @@ async fn finalisation_failure_is_reported_to_hosts_without_backend_text() {
 }
 
 #[tokio::test]
+async fn failed_finalisation_stores_a_manifest_listing_every_uploaded_chunk() {
+    let sink = FinalPutFails::default();
+    let stored = sink.inner.clone();
+    let server = server(move |b| roles(b).recording_sink(sink)).await;
+    let mut events = server.events();
+    let a = Peer::join(&server).await;
+    let id = server.start_recording(ROOM).await.unwrap();
+    let tap = room_tap(&server.recordings().taps, ROOM);
+    let a_id = a.id();
+    let now = Instant::now();
+    for n in 0..50u8 {
+        let at = now + Duration::from_millis(20) * u32::from(n);
+        tap.offer(|| packet(a_id, 1, n, at, vec![0x78, n]));
+    }
+    server.stop_recording(ROOM).await.unwrap();
+    event(&mut events, Duration::from_secs(10), |e| match e {
+        ServerEvent::RecordingFailed { recording_id, .. } if recording_id == id => Some(()),
+        _ => None,
+    })
+    .await;
+
+    let raw = stored.object(manifest_key(id).as_str()).expect("manifest");
+    let manifest: Manifest = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(manifest.status, ManifestStatus::Failed);
+    assert_eq!(manifest.stop_reason, Some(RecordingStopReason::Stopped));
+    assert_eq!(
+        manifest.failure,
+        Some(format!(
+            "finalise {id}/manifest.json: storage backend error"
+        ))
+    );
+    let chunks: Vec<&Chunk> = track(&manifest, a_id)
+        .segments
+        .iter()
+        .flat_map(|s| &s.chunks)
+        .collect();
+    assert_eq!(chunks.iter().map(|c| c.samples).sum::<u64>(), 50 * 960);
+    for chunk in chunks {
+        assert!(stored.object(chunk.key.as_str()).is_some(), "{}", chunk.key);
+    }
+}
+
+#[tokio::test]
 async fn no_sink_answers_501() {
     let server = server(roles).await;
     let mut a = Peer::join_with(&server, HOST).await;
