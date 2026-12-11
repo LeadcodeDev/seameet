@@ -166,6 +166,155 @@ fn is_pending_media_stale(wallclock: Instant, now: Instant) -> bool {
     now.duration_since(wallclock) > PENDING_MEDIA_MAX_AGE
 }
 
+/// One outgoing stream of a source at a receiver. `Slot` stands for the
+/// source as a whole while it has no mids at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Lane {
+    Slot,
+    Audio,
+    Video,
+    Screen,
+}
+
+impl Lane {
+    fn of(media: &ForwardedMedia) -> Self {
+        if media.is_audio {
+            Lane::Audio
+        } else if media.is_screen {
+            Lane::Screen
+        } else {
+            Lane::Video
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DropCause {
+    NoSlot,
+    NoTxStream(Mid),
+    WriteFailed,
+}
+
+/// What a receiver did with one forwarded packet.
+#[derive(Debug)]
+enum Forwarded {
+    Written,
+    /// Screen media for a slot that has no screen mid yet.
+    NoScreenMid,
+    /// No free audio and video mid for the source.
+    NoSlot,
+    NoTxStream(Mid),
+    WriteFailed(str0m::error::PacketError),
+}
+
+/// Streams one receiver cannot write, per source. A stream is logged when it
+/// starts and when it stops losing packets; the packets in between are only
+/// counted, so a receiver that never renegotiates cannot flood the log.
+struct ForwardDrops {
+    receiver: ParticipantId,
+    streams: HashMap<(ParticipantId, Lane), (DropCause, u64)>,
+}
+
+impl ForwardDrops {
+    fn new(receiver: ParticipantId) -> Self {
+        Self {
+            receiver,
+            streams: HashMap::new(),
+        }
+    }
+
+    /// Returns true when `cause` is a new state for this stream. `discarded`
+    /// is false for a packet that was buffered instead of dropped.
+    fn enter(
+        &mut self,
+        source: ParticipantId,
+        lane: Lane,
+        cause: DropCause,
+        discarded: bool,
+        counters: &Counters,
+    ) -> bool {
+        use std::collections::hash_map::Entry;
+        let (changed, state) = match self.streams.entry((source, lane)) {
+            Entry::Occupied(entry) => {
+                let state = entry.into_mut();
+                let changed = state.0 != cause;
+                if changed {
+                    *state = (cause, 0);
+                }
+                (changed, state)
+            }
+            Entry::Vacant(entry) => (true, entry.insert((cause, 0))),
+        };
+        if discarded {
+            state.1 += 1;
+            counters.unrouted();
+        }
+        changed
+    }
+
+    /// Ends the blocked state of a stream and returns how many packets it lost.
+    fn leave(&mut self, source: ParticipantId, lane: Lane) -> Option<u64> {
+        if self.streams.is_empty() {
+            return None;
+        }
+        let (cause, dropped) = self.streams.remove(&(source, lane))?;
+        info!(
+            participant = %self.receiver,
+            %source, ?lane, ?cause, dropped,
+            "forwarding resumed"
+        );
+        Some(dropped)
+    }
+
+    fn no_slot(&mut self, source: ParticipantId, discarded: bool, counters: &Counters) {
+        if self.enter(source, Lane::Slot, DropCause::NoSlot, discarded, counters) {
+            warn!(
+                participant = %self.receiver,
+                %source,
+                "no free mids for source, its media waits for a renegotiation"
+            );
+        }
+    }
+
+    fn has_slot(&mut self, source: ParticipantId) {
+        self.leave(source, Lane::Slot);
+    }
+
+    fn record(&mut self, media: &ForwardedMedia, outcome: Forwarded, counters: &Counters) {
+        let source = media.source_pid;
+        let lane = Lane::of(media);
+        match outcome {
+            Forwarded::Written => {
+                self.leave(source, lane);
+            }
+            Forwarded::NoScreenMid => {}
+            Forwarded::NoSlot => self.no_slot(source, true, counters),
+            Forwarded::NoTxStream(mid) => {
+                if self.enter(source, lane, DropCause::NoTxStream(mid), true, counters) {
+                    warn!(
+                        participant = %self.receiver,
+                        %source, ?lane, ?mid,
+                        "no TX stream for mid, RTP dropped"
+                    );
+                }
+            }
+            Forwarded::WriteFailed(error) => {
+                if self.enter(source, lane, DropCause::WriteFailed, true, counters) {
+                    warn!(
+                        participant = %self.receiver,
+                        %source, ?lane, %error,
+                        "write_rtp failed, RTP dropped"
+                    );
+                }
+            }
+        }
+    }
+
+    fn forget(&mut self, source: ParticipantId) {
+        self.streams.retain(|(pid, _), _| *pid != source);
+    }
+}
+
 // ── UDP reader (single socket, routed per peer) ─────────────────
 
 const SAFETY_PLI_PERIOD: Duration = Duration::from_secs(30);
@@ -471,6 +620,7 @@ pub async fn run_media(
     let mut rtp_rx_count: u64 = 0;
     let mut rtp_tx_count: u64 = 0;
     let mut pending_media: HashMap<ParticipantId, Vec<ForwardedMedia>> = HashMap::new();
+    let mut forward_drops = ForwardDrops::new(pid);
     let mut announced_slots: HashMap<ParticipantId, (Mid, Mid)> = HashMap::new();
     let mut source_keyframe_pending: HashMap<ParticipantId, Instant> = HashMap::new();
     // Track the high-water-mark sequence per mid so that when a source leaves
@@ -674,17 +824,21 @@ pub async fn run_media(
                         if !has_slot {
                             // Buffer media while waiting for renegotiation.
                             let buf = pending_media.entry(m.source_pid).or_default();
-                            if buf.len() < MEDIA_BUFFER_CAP {
+                            let buffered = buf.len() < MEDIA_BUFFER_CAP;
+                            forward_drops.no_slot(m.source_pid, !buffered, &counters);
+                            if buffered {
                                 buf.push(m);
                             }
                             continue;
                         }
+                        forward_drops.has_slot(m.source_pid);
 
-                        write_forwarded_rtp(
+                        let outcome = write_forwarded_rtp(
                             &mut rtc, &m, &mut source_slots, &mut rtp_tx_count,
                             &all_mids, own_audio_mid, own_video_mid, own_screen_mid, own_audio_pt, own_video_pt,
                             &mid_seq_watermark,
                         );
+                        forward_drops.record(&m, outcome, &counters);
                         // Request keyframe when we first create a slot OR
                         // when screen_mid was just set (initial keyframe was likely missed).
                         let created_new = !had_slot && source_slots.contains_key(&m.source_pid);
@@ -788,14 +942,18 @@ pub async fn run_media(
                                     for m in &buffered {
                                         if is_pending_media_stale(m.wallclock, flush_now) {
                                             stale_dropped += 1;
+                                            counters.unrouted();
                                             continue;
                                         }
-                                        write_forwarded_rtp(
+                                        let outcome = write_forwarded_rtp(
                                             &mut rtc, m, &mut source_slots, &mut rtp_tx_count,
                                             &all_mids, own_audio_mid, own_video_mid, own_screen_mid, own_audio_pt, own_video_pt,
                                             &mid_seq_watermark,
                                         );
-                                        flushed_count += 1;
+                                        if matches!(outcome, Forwarded::Written) {
+                                            flushed_count += 1;
+                                        }
+                                        forward_drops.record(m, outcome, &counters);
                                     }
                                     // Request keyframe for flushed source.
                                     if source_slots.contains_key(&source_pid) {
@@ -873,6 +1031,7 @@ pub async fn run_media(
                             );
                         }
                         pending_media.remove(&left_pid);
+                        forward_drops.forget(left_pid);
                         announced_slots.remove(&left_pid);
                         muted_peers.remove(&left_pid);
                         source_keyframe_pending.remove(&left_pid);
@@ -1349,7 +1508,6 @@ fn get_or_create_slot<'a>(
     });
 
     let (Some((a_mid, _)), Some((v_mid, _))) = (free_audio, free_video) else {
-        warn!(source = %source_pid, "no free mids for lazy slot creation");
         return None;
     };
     let a_mid = *a_mid;
@@ -1428,7 +1586,7 @@ fn write_forwarded_rtp(
     own_audio_pt: u8,
     own_video_pt: u8,
     mid_seq_watermark: &HashMap<Mid, u64>,
-) {
+) -> Forwarded {
     let Some(slot) = get_or_create_slot(
         media.source_pid,
         source_slots,
@@ -1441,8 +1599,7 @@ fn write_forwarded_rtp(
         mid_seq_watermark,
         media.is_screen,
     ) else {
-        warn!(source = %media.source_pid, "write_forwarded_rtp: no slot");
-        return;
+        return Forwarded::NoSlot;
     };
 
     let (mid, next_seq, offset, pt) = if media.is_audio {
@@ -1454,7 +1611,7 @@ fn write_forwarded_rtp(
         )
     } else if media.is_screen {
         let Some(screen_mid) = slot.screen_mid else {
-            return;
+            return Forwarded::NoScreenMid;
         };
         (
             screen_mid,
@@ -1475,23 +1632,7 @@ fn write_forwarded_rtp(
 
     let mut api = rtc.direct_api();
     let Some(stream_tx) = api.stream_tx_by_mid(mid, None) else {
-        // Log all known mids and which ones have TX streams
-        let mut has_tx = Vec::new();
-        let mut no_tx = Vec::new();
-        let mut api2 = rtc.direct_api();
-        for (m, _) in all_mids.iter() {
-            if api2.stream_tx_by_mid(*m, None).is_some() {
-                has_tx.push(*m);
-            } else {
-                no_tx.push(*m);
-            }
-        }
-        warn!(
-            ?mid, source = %media.source_pid,
-            ?has_tx, ?no_tx,
-            "TX stream not found for mid — RTP dropped"
-        );
-        return;
+        return Forwarded::NoTxStream(mid);
     };
 
     *rtp_tx_count += 1;
@@ -1506,7 +1647,7 @@ fn write_forwarded_rtp(
         );
     }
 
-    if let Err(e) = stream_tx.write_rtp(
+    match stream_tx.write_rtp(
         pt.into(),
         current_seq.into(),
         media.time,
@@ -1516,7 +1657,8 @@ fn write_forwarded_rtp(
         !media.is_audio,
         media.payload.to_vec(),
     ) {
-        warn!("write_rtp error: {e}");
+        Ok(()) => Forwarded::Written,
+        Err(e) => Forwarded::WriteFailed(e),
     }
 }
 
@@ -4008,6 +4150,8 @@ a=mid:3\r\n";
         cmd_tx: mpsc::UnboundedSender<PeerCmd>,
         source_rx: mpsc::UnboundedReceiver<PeerCmd>,
         ws_rx: mpsc::Receiver<String>,
+        peers: Peers,
+        counters: Arc<Counters>,
     }
 
     fn video_from(source: ParticipantId) -> PeerCmd {
@@ -4036,6 +4180,7 @@ a=mid:3\r\n";
         let peers: Peers = Arc::new(RwLock::new(HashMap::from([(pid(2), source)])));
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (ws_tx, ws_rx) = WsSink::channel(64);
+        let counters = Arc::new(Counters::default());
         tokio::spawn(run_media(
             server,
             socket,
@@ -4046,7 +4191,7 @@ a=mid:3\r\n";
             Arc::new(AtomicUsize::new(1)),
             Arc::new(AtomicUsize::new(0)),
             Arc::new(std::sync::RwLock::new("own".into())),
-            peers,
+            Arc::clone(&peers),
             Arc::new(DashMap::new()),
             audio_pt,
             video_pt,
@@ -4057,7 +4202,7 @@ a=mid:3\r\n";
             Arc::new(RoomTap::default()),
             Duration::from_secs(60),
             Arc::new(RoomSpeakers::default()),
-            Arc::new(Counters::default()),
+            Arc::clone(&counters),
         ));
         for source in first {
             cmd_tx.send(video_from(*source)).unwrap();
@@ -4067,7 +4212,26 @@ a=mid:3\r\n";
             cmd_tx,
             source_rx,
             ws_rx,
+            peers,
+            counters,
         }
+    }
+
+    fn send_video(media: &MediaLoop, source: ParticipantId, count: usize) {
+        for _ in 0..count {
+            media.cmd_tx.send(video_from(source)).unwrap();
+        }
+    }
+
+    async fn unrouted_reaches(counters: &Counters, expected: u64) {
+        let reached = async {
+            while counters.snapshot(0, 0).packets_unrouted < expected {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), reached)
+            .await
+            .expect("drops not counted");
     }
 
     fn keyframe_requests(rx: &mut mpsc::UnboundedReceiver<PeerCmd>) -> usize {
@@ -4141,5 +4305,97 @@ a=mid:3\r\n";
             }
         }
         assert_eq!(routed, vec![pid(2)]);
+    }
+
+    #[test]
+    fn forward_drops_change_state_once_and_count_the_rest() {
+        let counters = Counters::default();
+        let mut drops = ForwardDrops::new(pid(1));
+        let source = pid(2);
+
+        assert!(drops.enter(source, Lane::Slot, DropCause::NoSlot, false, &counters));
+        assert_eq!(counters.snapshot(0, 0).packets_unrouted, 0);
+        for _ in 0..1_000 {
+            assert!(!drops.enter(source, Lane::Slot, DropCause::NoSlot, true, &counters));
+        }
+        assert_eq!(counters.snapshot(0, 0).packets_unrouted, 1_000);
+        assert_eq!(drops.streams.len(), 1);
+
+        assert_eq!(drops.leave(source, Lane::Slot), Some(1_000));
+        assert_eq!(drops.leave(source, Lane::Slot), None);
+        assert!(drops.enter(source, Lane::Slot, DropCause::NoSlot, true, &counters));
+    }
+
+    #[test]
+    fn forward_drops_track_each_source_and_stream_apart() {
+        let counters = Counters::default();
+        let mut drops = ForwardDrops::new(pid(1));
+        let no_stream = DropCause::NoTxStream(mid("7"));
+
+        assert!(drops.enter(pid(2), Lane::Video, no_stream, true, &counters));
+        assert!(drops.enter(pid(3), Lane::Video, no_stream, true, &counters));
+        assert!(drops.enter(pid(2), Lane::Audio, no_stream, true, &counters));
+        assert!(!drops.enter(pid(2), Lane::Video, no_stream, true, &counters));
+        assert!(drops.enter(pid(2), Lane::Video, DropCause::WriteFailed, true, &counters));
+
+        // Audio that still flows does not end the video stream's state.
+        assert_eq!(drops.leave(pid(2), Lane::Screen), None);
+        assert_eq!(drops.leave(pid(2), Lane::Video), Some(1));
+        drops.forget(pid(2));
+        assert_eq!(drops.streams.len(), 1);
+        assert_eq!(counters.snapshot(0, 0).packets_unrouted, 5);
+    }
+
+    #[test]
+    fn write_forwarded_rtp_reports_why_a_packet_was_not_written() {
+        let (mut server, mut mids, audio_pt, video_pt) = setup_server_rtc(1, 1);
+        let own_audio_mid = Some(mids[0].0);
+        let own_video_mid = Some(mids[1].0);
+        let media = match video_from(pid(42)) {
+            PeerCmd::Media(media) => media,
+            _ => unreachable!(),
+        };
+        let mut slots = HashMap::new();
+        let mut written = 0;
+        let mut write = |server: &mut str0m::Rtc, mids: &[(Mid, MediaKind)]| {
+            write_forwarded_rtp(
+                server,
+                &media,
+                &mut slots,
+                &mut written,
+                mids,
+                own_audio_mid,
+                own_video_mid,
+                None,
+                audio_pt,
+                video_pt,
+                &no_watermarks(),
+            )
+        };
+
+        assert!(matches!(write(&mut server, &mids), Forwarded::NoSlot));
+
+        // Mids the Rtc never negotiated: a slot exists, its stream does not.
+        mids.push((mid("x1"), MediaKind::Audio));
+        mids.push((mid("x2"), MediaKind::Video));
+        match write(&mut server, &mids) {
+            Forwarded::NoTxStream(missing) => assert_eq!(missing, mid("x2")),
+            other => panic!("expected NoTxStream, got {other:?}"),
+        }
+        assert_eq!(written, 0);
+    }
+
+    #[tokio::test]
+    async fn media_without_a_slot_is_counted_once_its_buffer_is_full() {
+        let media = spawn_media_loop().await;
+        let (starved, _starved_rx) = test_peer("starved");
+        media.peers.write().await.insert(pid(3), starved);
+
+        send_video(&media, pid(3), MEDIA_BUFFER_CAP);
+        send_video(&media, pid(3), 40);
+        unrouted_reaches(&media.counters, 40).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        assert_eq!(media.counters.snapshot(0, 0).packets_unrouted, 40);
     }
 }

@@ -9,6 +9,7 @@ pub(crate) struct Counters {
     dropped: AtomicU64,
     recording_dropped: AtomicU64,
     send_errors: AtomicU64,
+    unrouted: AtomicU64,
 }
 
 impl Counters {
@@ -37,6 +38,11 @@ impl Counters {
         self.send_errors.fetch_add(1, Ordering::Relaxed);
     }
 
+    #[inline]
+    pub(crate) fn unrouted(&self) {
+        self.unrouted.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(crate) fn snapshot(&self, rooms: usize, participants: usize) -> ServerStats {
         ServerStats {
             rooms,
@@ -46,6 +52,7 @@ impl Counters {
             packets_dropped: self.dropped.load(Ordering::Relaxed),
             recording_packets_dropped: self.recording_dropped.load(Ordering::Relaxed),
             send_errors: self.send_errors.load(Ordering::Relaxed),
+            packets_unrouted: self.unrouted.load(Ordering::Relaxed),
         }
     }
 }
