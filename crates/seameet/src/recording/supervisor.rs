@@ -14,7 +14,7 @@ use super::ingest::{Decrypt, Ingest, IngestOutput, RecordingMeta};
 use super::key::{manifest_key, ObjectKey};
 use super::manifest::{Manifest, ManifestStatus, RecorderInfo};
 use super::sink::{put_with_retry, RecordingSink};
-use super::storage::{run_storage, StorageFailure, StorageJob};
+use super::storage::{run_storage, ShedTracks, StorageFailure, StorageJob};
 use super::{RecordingError, ROSTER_TICK, STORAGE_QUEUE_CAP, STORAGE_RETRY_BUDGET};
 use crate::apps::{AttachError, AttachedApp, SystemApps};
 use crate::domain::{AppSpec, ParticipantId, RecordingId};
@@ -28,6 +28,8 @@ use crate::signaling::message::RecordingStopReason;
 const STORAGE_FAILED: &str = "recording: storage failed, recording stopped";
 const WORKER_STOPPED: &str = "recorder worker stopped";
 const DEGRADED: &str = "recording: degraded, audio dropped";
+const UNDECRYPTABLE: (u16, &str) = (424, "cannot decrypt audio from");
+const DROPPED: (u16, &str) = (503, "degraded, no longer recording audio from");
 const FINALIZE_FAILED: &str = "recording: finalisation failed, recording kept";
 
 pub(crate) struct Context<S> {
@@ -57,7 +59,8 @@ pub(crate) struct Recording {
     pub stop: oneshot::Receiver<StopRequest>,
 }
 
-struct Undecryptable {
+struct Notice {
+    kind: (u16, &'static str),
     participant: ParticipantId,
     display_name: Option<String>,
 }
@@ -79,7 +82,7 @@ struct Live {
     finish: oneshot::Sender<Instant>,
     drops: Arc<TapDrops>,
     storage: Storage,
-    notices: mpsc::UnboundedReceiver<Undecryptable>,
+    notices: mpsc::UnboundedReceiver<Notice>,
     leftover: oneshot::Receiver<Manifest>,
 }
 
@@ -135,11 +138,12 @@ fn worker_name(id: RecordingId) -> String {
     format!("seameet-rec-{short}")
 }
 
-fn undecryptable_message(notice: &Undecryptable) -> String {
+fn notice_message(notice: &Notice) -> String {
+    let (_, what) = notice.kind;
     let pid = notice.participant;
     match &notice.display_name {
-        Some(name) => format!("recording: cannot decrypt audio from {name} ({pid})"),
-        None => format!("recording: cannot decrypt audio from {pid}"),
+        Some(name) => format!("recording: {what} {name} ({pid})"),
+        None => format!("recording: {what} {pid}"),
     }
 }
 
@@ -192,8 +196,8 @@ async fn supervise<S: RecordingSink>(ctx: Arc<Context<S>>, recording: Recording)
                 reply: None,
             })),
             Some(notice) = live.notices.recv() => {
-                let message = undecryptable_message(&notice);
-                ctx.state.read().await.notify_hosts(&room_id, 424, &message);
+                let message = notice_message(&notice);
+                ctx.state.read().await.notify_hosts(&room_id, notice.kind.0, &message);
             }
             () = live.drops.degraded() => {
                 warn!(%id, room = room_id, "recording degraded, audio dropped");
@@ -316,6 +320,7 @@ async fn begin<S: RecordingSink>(
     };
 
     let drops = Arc::new(TapDrops::default());
+    let shed = Arc::new(ShedTracks::default());
     let ingest = Ingest::new(
         decryptor,
         RecordingMeta {
@@ -329,6 +334,7 @@ async fn begin<S: RecordingSink>(
             },
             e2ee_required,
             drops: Arc::clone(&drops),
+            shed: Arc::clone(&shed),
         },
     );
     let initial = ingest.manifest_json();
@@ -359,6 +365,7 @@ async fn begin<S: RecordingSink>(
         Arc::clone(&ctx.sink),
         manifest_key(id),
         jobs_rx,
+        shed,
     ));
     let _ = jobs.send(StorageJob::Manifest(initial)).await;
     drop(jobs);
@@ -456,7 +463,7 @@ fn work<D: Decrypt>(
     mut rx: mpsc::Receiver<IngestMsg>,
     mut finish: oneshot::Receiver<Instant>,
     jobs: mpsc::Sender<StorageJob>,
-    notices: mpsc::UnboundedSender<Undecryptable>,
+    notices: mpsc::UnboundedSender<Notice>,
     leftover: oneshot::Sender<Manifest>,
 ) {
     let mut out = Vec::new();
@@ -481,26 +488,32 @@ fn work<D: Decrypt>(
 fn forward(
     out: &mut Vec<IngestOutput>,
     jobs: &mpsc::Sender<StorageJob>,
-    notices: &mpsc::UnboundedSender<Undecryptable>,
+    notices: &mpsc::UnboundedSender<Notice>,
 ) {
     for output in out.drain(..) {
-        match output {
-            IngestOutput::Chunk { key, bytes } => {
-                let _ = jobs.blocking_send(StorageJob::Chunk { key, bytes });
+        let (kind, participant, display_name) = match output {
+            IngestOutput::Chunk { track, key, bytes } => {
+                let _ = jobs.blocking_send(StorageJob::Chunk { track, key, bytes });
+                continue;
             }
             IngestOutput::Manifest(manifest) => {
                 let _ = jobs.blocking_send(StorageJob::Manifest(manifest));
+                continue;
             }
             IngestOutput::Undecryptable {
                 participant,
                 display_name,
-            } => {
-                let _ = notices.send(Undecryptable {
-                    participant,
-                    display_name,
-                });
-            }
-        }
+            } => (UNDECRYPTABLE, participant, display_name),
+            IngestOutput::Dropped {
+                participant,
+                display_name,
+            } => (DROPPED, participant, display_name),
+        };
+        let _ = notices.send(Notice {
+            kind,
+            participant,
+            display_name,
+        });
     }
 }
 
@@ -536,6 +549,7 @@ mod tests {
                 recorder: recording_manifest(RecordingId::random()).recorder,
                 e2ee_required: false,
                 drops: Arc::new(TapDrops::default()),
+                shed: Arc::new(ShedTracks::default()),
             },
         );
         let (tx, rx) = mpsc::channel(1);
@@ -596,6 +610,26 @@ mod tests {
         let manifest = recording_manifest(RecordingId::random());
         let found = failed_manifest(Some(Box::new(manifest.clone())), leftover).await;
         assert_eq!(found, Some(manifest));
+    }
+
+    #[test]
+    fn notices_name_the_participant() {
+        let participant = ParticipantId::new(uuid::Uuid::from_u128(7));
+        let mut notice = Notice {
+            kind: DROPPED,
+            participant,
+            display_name: Some("Awen".into()),
+        };
+        assert_eq!(
+            notice_message(&notice),
+            format!("recording: degraded, no longer recording audio from Awen ({participant})")
+        );
+        notice.kind = UNDECRYPTABLE;
+        notice.display_name = None;
+        assert_eq!(
+            notice_message(&notice),
+            format!("recording: cannot decrypt audio from {participant}")
+        );
     }
 
     #[test]

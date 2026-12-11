@@ -263,9 +263,11 @@ pub(crate) async fn finalize<S: RecordingSink>(
         .clamp(wall, wall.saturating_add(FRAME_SAMPLES));
     let id = manifest.recording_id;
     for track in &mut manifest.tracks {
-        let key = track_key(id, track.participant_id);
-        track.lost_ms += remux(sink, &key, track, total).await?;
-        track.file = Some(key);
+        if track.segments.iter().any(|s| !s.chunks.is_empty()) {
+            let key = track_key(id, track.participant_id);
+            track.lost_ms += remux(sink, &key, track, total).await?;
+            track.file = Some(key);
+        }
         track.duration_ms = total / SAMPLES_PER_MS;
         track.segments.clear();
         for presence in &mut track.presence {
@@ -481,6 +483,7 @@ mod tests {
             },
             failure: None,
             dropped_packets: 0,
+            tracks_capped: false,
             tracks,
             events: Vec::new(),
         }
@@ -623,9 +626,33 @@ mod tests {
         let audio = read_audio_packets(file(&sink, rid, a())).unwrap();
         assert_eq!(audio.len(), 100);
         assert!(audio.iter().all(|p| p != &SILENCE_FRAME));
-        assert_eq!(last_granule(file(&sink, rid, b())), 96_000);
         assert_eq!(found(&m, a()).duration_ms, 2000);
         assert_eq!(found(&m, b()).duration_ms, 2000);
+    }
+
+    #[tokio::test]
+    async fn a_track_without_audio_gets_no_file() {
+        let sink = MemorySink::default();
+        let rid = RecordingId::random();
+        let chunk = store_chunk(&sink, rid, a(), 0, 0, &voices(50)).await;
+        let m = manifest(
+            rid,
+            2000,
+            vec![
+                track(a(), vec![segment(0, 0, vec![chunk])]),
+                track(b(), Vec::new()),
+                track(pid(0x0c), vec![segment(0, 500, Vec::new())]),
+            ],
+        );
+        let m = finalize(&sink, m, false).await.unwrap();
+        assert_eq!(found(&m, a()).file, Some(track_key(rid, a())));
+        for silent in [b(), pid(0x0c)] {
+            let t = found(&m, silent);
+            assert_eq!(t.file, None);
+            assert_eq!(t.duration_ms, 2000);
+            assert_eq!(t.presence[0].to_ms, Some(2000));
+            assert!(sink.object(track_key(rid, silent).as_str()).is_none());
+        }
     }
 
     #[tokio::test]
@@ -769,6 +796,7 @@ mod tests {
             },
             e2ee_required: false,
             drops: Arc::new(crate::sfu::tap::TapDrops::default()),
+            shed: Arc::default(),
         };
         let mut rec = Recorder {
             ingest: Ingest::new(Clear, meta),
@@ -788,12 +816,14 @@ mod tests {
         let mut stored = 0;
         for output in rec.out {
             match output {
-                IngestOutput::Chunk { key: chunk, bytes } => {
+                IngestOutput::Chunk {
+                    key: chunk, bytes, ..
+                } => {
                     sink.put(&chunk, bytes).await.unwrap();
                     stored += 1;
                 }
                 IngestOutput::Manifest(manifest) => sink.put(&key, manifest).await.unwrap(),
-                IngestOutput::Undecryptable { .. } => {}
+                IngestOutput::Undecryptable { .. } | IngestOutput::Dropped { .. } => {}
             }
         }
         assert_eq!(stored, 2);
@@ -1146,6 +1176,7 @@ mod tests {
             },
             e2ee_required: false,
             drops: Arc::new(crate::sfu::tap::TapDrops::default()),
+            shed: Arc::default(),
         };
         let mut rec = Recorder {
             ingest: Ingest::new(Clear, meta),

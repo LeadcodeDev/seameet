@@ -683,6 +683,53 @@ async fn dropped_audio_is_reported_to_hosts_once() {
 }
 
 #[tokio::test]
+async fn abusive_track_is_dropped_and_the_others_are_recorded() {
+    let dir = TempDir::new().unwrap();
+    let server = recorded(&dir).await;
+    let mut events = server.events();
+    let mut a = Peer::join_with(&server, HOST).await;
+    let b = Peer::join(&server).await;
+    let id = server.start_recording(ROOM).await.unwrap();
+    let tap = room_tap(&server.recordings().taps, ROOM);
+    let (a_id, b_id) = (a.id(), b.id());
+    let now = Instant::now();
+    for i in 0..1000u32 {
+        let at = now + Duration::from_micros(2_500) * i;
+        tap.offer(|| TappedPacket {
+            from: b_id,
+            ssrc: 2,
+            rtp_ts: i * 120,
+            received_at: at,
+            payload: Bytes::from(vec![0x80; 1400]),
+        });
+        if i % 8 == 0 {
+            let n = (i / 8) as u8;
+            tap.offer(|| packet(a_id, 1, n, at, vec![0x78, n]));
+        }
+    }
+    let message = error(&mut a, 503).await;
+    assert_eq!(
+        message,
+        format!("recording: degraded, no longer recording audio from {b_id}")
+    );
+    server.stop_recording(ROOM).await.unwrap();
+    assert_eq!(finished(&mut events, Duration::from_secs(5)).await, id);
+
+    let manifest = manifest(dir.path(), id);
+    assert_eq!(manifest.status, ManifestStatus::Complete);
+    assert_eq!(track(&manifest, b_id).status, TrackStatus::Dropped);
+    let honest = track(&manifest, a_id);
+    assert_eq!(honest.status, TrackStatus::Ok);
+    assert_eq!(honest.packets, 125);
+    let audio: Vec<Vec<u8>> = read_audio_packets(file(dir.path(), honest))
+        .unwrap()
+        .into_iter()
+        .filter(|p| p.as_slice() != SILENCE_FRAME)
+        .collect();
+    assert_eq!(audio, (0..125u8).map(|n| vec![0x78, n]).collect::<Vec<_>>());
+}
+
+#[tokio::test]
 async fn sink_failure_stops_and_clears_the_banner() {
     let server = server(|b| roles(b).recording_sink(RejectingSink)).await;
     let mut events = server.events();
@@ -889,6 +936,9 @@ async fn supervisor_panic_frees_the_recording() {
     let mut a = Peer::join(&server).await;
     let id = server.start_recording(ROOM).await.unwrap();
     started(&mut a).await;
+    let a_id = a.id();
+    room_tap(&server.recordings().taps, ROOM)
+        .offer(|| packet(a_id, 1, 0, Instant::now(), vec![0x78, 0]));
     server.stop_recording(ROOM).await.unwrap();
     let failed = event(&mut events, Duration::from_secs(5), |e| match e {
         ServerEvent::RecordingFailed {
@@ -948,6 +998,7 @@ async fn interrupted(sink: &MemorySink, who: ParticipantId, audio: &[Vec<u8>]) -
         },
         failure: None,
         dropped_packets: 0,
+        tracks_capped: false,
         tracks: vec![Track {
             participant_id: who,
             display_name: None,

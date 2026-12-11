@@ -205,6 +205,7 @@ pub(crate) fn recording_manifest(recording_id: RecordingId) -> Manifest {
         },
         failure: None,
         dropped_packets: 0,
+        tracks_capped: false,
         tracks: Vec::new(),
         events: Vec::new(),
     }

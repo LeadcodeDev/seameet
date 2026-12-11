@@ -50,6 +50,7 @@ pub(crate) const COMMAND_CAP: usize = 64;
 pub(crate) const STORAGE_QUEUE_CAP: usize = 16;
 pub(crate) const STORAGE_RETRY_BUDGET: Duration = Duration::from_secs(300);
 pub(crate) const STORAGE_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const STORAGE_TRACK_BYTES: usize = STORAGE_BUFFER_BYTES / 4;
 
 /// Failure of a recording request.
 #[derive(Debug, thiserror::Error)]

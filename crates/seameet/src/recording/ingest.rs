@@ -1,3 +1,4 @@
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -15,6 +16,7 @@ use super::manifest::{
 use super::opus::{
     packet_samples, stream_serial, OggOpusWriter, FRAME_SAMPLES, SAMPLES_PER_MS, SILENCE_FRAME,
 };
+use super::storage::ShedTracks;
 use crate::apps::{FrameDecryptor, FrameError};
 use crate::domain::{ParticipantId, RecordingId, Role};
 use crate::sfu::tap::{RosterSnapshot, TapDrops, TappedPacket};
@@ -30,7 +32,12 @@ impl Decrypt for FrameDecryptor {
 }
 
 pub(crate) const CHUNK_SAMPLES: u64 = 2_880_000;
+pub(crate) const CHUNK_MAX_BYTES: usize = 1024 * 1024;
 pub(crate) const CHUNK_MAX_AGE: Duration = Duration::from_secs(60);
+/// Above the 510 kbit/s an Opus stream can reach.
+pub(crate) const TRACK_BYTES_PER_SEC: u64 = 64 * 1024;
+pub(crate) const TRACK_BYTE_BURST: u64 = 10 * TRACK_BYTES_PER_SEC;
+pub(crate) const MAX_TRACKS: usize = 256;
 pub(crate) const UNDECRYPTABLE_AFTER: Duration = Duration::from_secs(10);
 pub(crate) const RESYNC_MS: i64 = 1_000;
 const RESYNC: u64 = RESYNC_MS.unsigned_abs();
@@ -52,10 +59,12 @@ pub(crate) struct RecordingMeta {
     pub recorder: RecorderInfo,
     pub e2ee_required: bool,
     pub drops: Arc<TapDrops>,
+    pub shed: Arc<ShedTracks>,
 }
 
 pub(crate) enum IngestOutput {
     Chunk {
+        track: ParticipantId,
         key: ObjectKey,
         bytes: Bytes,
     },
@@ -64,9 +73,13 @@ pub(crate) enum IngestOutput {
         participant: ParticipantId,
         display_name: Option<String>,
     },
+    Dropped {
+        participant: ParticipantId,
+        display_name: Option<String>,
+    },
 }
 
-type Closed = Vec<(ObjectKey, Bytes)>;
+type Closed = Vec<(ParticipantId, ObjectKey, Bytes)>;
 
 fn millis(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
@@ -119,6 +132,39 @@ impl Bucket {
     fn spend(&mut self, at: Instant) {
         self.refill(at);
         self.tokens = self.tokens.saturating_sub(TOKEN_COST);
+    }
+}
+
+struct ByteBudget {
+    bytes: u64,
+    refilled_at: Option<Instant>,
+}
+
+impl ByteBudget {
+    fn new() -> Self {
+        Self {
+            bytes: TRACK_BYTE_BURST,
+            refilled_at: None,
+        }
+    }
+
+    fn take(&mut self, len: usize, at: Instant) -> bool {
+        match self.refilled_at {
+            Some(last) if at > last => {
+                let gained = (at - last).as_micros() * u128::from(TRACK_BYTES_PER_SEC) / 1_000_000;
+                let gained = u64::try_from(gained).unwrap_or(u64::MAX);
+                self.bytes = self.bytes.saturating_add(gained).min(TRACK_BYTE_BURST);
+                self.refilled_at = Some(at);
+            }
+            Some(_) => {}
+            None => self.refilled_at = Some(at),
+        }
+        let len = u64::try_from(len).unwrap_or(u64::MAX);
+        if len > self.bytes {
+            return false;
+        }
+        self.bytes -= len;
+        true
     }
 }
 
@@ -261,6 +307,8 @@ struct TrackState {
     warned: bool,
     guard: DecryptGuard,
     limit: SegmentLimit,
+    budget: ByteBudget,
+    dropped: bool,
     packets: u64,
     discarded: u64,
     segments: Vec<Segment>,
@@ -285,6 +333,8 @@ impl TrackState {
             warned: false,
             guard: DecryptGuard::new(),
             limit: SegmentLimit::new(),
+            budget: ByteBudget::new(),
+            dropped: false,
             packets: 0,
             discarded: 0,
             segments: Vec::new(),
@@ -310,6 +360,15 @@ impl TrackState {
             participant: self.pid,
             display_name: self.display_name.clone(),
         })
+    }
+
+    fn drop_audio(&mut self, id: RecordingId, closed: &mut Closed) -> IngestOutput {
+        self.dropped = true;
+        self.close_chunk(id, closed);
+        IngestOutput::Dropped {
+            participant: self.pid,
+            display_name: self.display_name.clone(),
+        }
     }
 
     fn open_presence(&mut self, t: u64) {
@@ -364,7 +423,7 @@ impl TrackState {
                         samples,
                     });
                 }
-                closed.push((key, Bytes::from(bytes)));
+                closed.push((self.pid, key, Bytes::from(bytes)));
             }
             Err(error) => warn!(%key, %error, "recording chunk could not be finished"),
         }
@@ -390,7 +449,8 @@ impl TrackState {
             warn!(%error, "recording packet could not be written");
             return;
         }
-        if open.writer.granule() >= CHUNK_SAMPLES {
+        if open.writer.granule() >= CHUNK_SAMPLES || open.writer.payload_bytes() >= CHUNK_MAX_BYTES
+        {
             self.close_chunk(id, closed);
         }
     }
@@ -447,10 +507,10 @@ impl TrackState {
         opus: &[u8],
         t: u64,
         closed: &mut Closed,
-    ) {
+    ) -> Option<IngestOutput> {
         let Some(samples) = packet_samples(opus) else {
             self.discarded += 1;
-            return;
+            return None;
         };
         let at = packet.received_at;
         let advance = match self.segment.as_ref() {
@@ -460,7 +520,7 @@ impl TrackState {
                 let stepped = step.abs() > RESYNC_MS;
                 if d <= 0 && !stepped {
                     self.discarded += 1;
-                    return;
+                    return None;
                 }
                 let elapsed = seg.elapsed + d.unsigned_abs();
                 let drift = signed_ms(seg.anchor_at, at) - (elapsed / SAMPLES_PER_MS) as i64;
@@ -487,13 +547,11 @@ impl TrackState {
                 Some(pos) => (pos, true),
                 None => {
                     self.discarded += 1;
-                    return;
+                    return None;
                 }
             },
         };
-        let Some(seg) = self.segment.as_mut() else {
-            return;
-        };
+        let seg = self.segment.as_mut()?;
         seg.last_rtp = packet.rtp_ts;
         seg.last_at = at;
         seg.last_ms = t;
@@ -506,7 +564,12 @@ impl TrackState {
         let end = seg.cursor + frames * FRAME_SAMPLES + u64::from(samples);
         if start_ms + end / SAMPLES_PER_MS > t + RESYNC {
             self.discarded += 1;
-            return;
+            return None;
+        }
+        if !self.budget.take(opus.len(), at) {
+            warn!(participant = %self.pid, "track over its byte rate, no longer recorded");
+            self.discarded += 1;
+            return Some(self.drop_audio(id, closed));
         }
         if let Some(anchor) = at.checked_sub(Duration::from_millis(pos / SAMPLES_PER_MS)) {
             seg.anchor_at = if reset {
@@ -527,6 +590,7 @@ impl TrackState {
         self.push(id, opus, samples, at, closed);
         self.packets += 1;
         self.first_decrypted_ms.get_or_insert(t);
+        None
     }
 
     fn to_track(&self, e2ee_required: bool, drops: &TapDrops) -> Track {
@@ -534,7 +598,9 @@ impl TrackState {
             participant_id: self.pid,
             display_name: self.display_name.clone(),
             role: self.role,
-            status: if self.undecryptable() {
+            status: if self.dropped {
+                TrackStatus::Dropped
+            } else if self.undecryptable() {
                 TrackStatus::Undecryptable
             } else {
                 TrackStatus::Ok
@@ -561,8 +627,28 @@ pub(crate) struct Ingest<D: Decrypt> {
     events: Vec<Event>,
     last_ms: u64,
     failures: Bucket,
+    capped: bool,
     dirty: bool,
     manifest_at: Instant,
+}
+
+fn track_of<'a>(
+    tracks: &'a mut BTreeMap<Uuid, TrackState>,
+    capped: &mut bool,
+    pid: ParticipantId,
+) -> Option<&'a mut TrackState> {
+    let full = tracks.len() >= MAX_TRACKS;
+    match tracks.entry(*pid.as_uuid()) {
+        Entry::Occupied(known) => Some(known.into_mut()),
+        Entry::Vacant(_) if full => {
+            if !*capped {
+                warn!(participant = %pid, "recording track limit reached, participant not recorded");
+                *capped = true;
+            }
+            None
+        }
+        Entry::Vacant(free) => Some(free.insert(TrackState::new(pid))),
+    }
 }
 
 impl<D: Decrypt> Ingest<D> {
@@ -575,6 +661,7 @@ impl<D: Decrypt> Ingest<D> {
             events: Vec::new(),
             last_ms: 0,
             failures: Bucket::new(),
+            capped: false,
             dirty: false,
         }
     }
@@ -588,11 +675,10 @@ impl<D: Decrypt> Ingest<D> {
     pub(crate) fn on_packet(&mut self, packet: TappedPacket, out: &mut Vec<IngestOutput>) {
         let at = packet.received_at;
         let t = self.offset(at);
-        let track = self
-            .tracks
-            .entry(*packet.from.as_uuid())
-            .or_insert_with(|| TrackState::new(packet.from));
-        if !track.described {
+        let Some(track) = track_of(&mut self.tracks, &mut self.capped, packet.from) else {
+            return;
+        };
+        if !track.described || track.dropped {
             track.discarded += 1;
             return;
         }
@@ -622,8 +708,9 @@ impl<D: Decrypt> Ingest<D> {
             &packet.payload
         };
         let mut closed = Vec::new();
-        track.write(self.meta.id, &packet, opus, t, &mut closed);
+        let dropped = track.write(self.meta.id, &packet, opus, t, &mut closed);
         self.emit(closed, out);
+        out.extend(dropped);
     }
 
     pub(crate) fn on_roster(&mut self, roster: RosterSnapshot, out: &mut Vec<IngestOutput>) {
@@ -631,10 +718,9 @@ impl<D: Decrypt> Ingest<D> {
         let mut seen = HashSet::with_capacity(roster.participants.len());
         for status in roster.participants {
             seen.insert(status.id);
-            let track = self
-                .tracks
-                .entry(*status.id.as_uuid())
-                .or_insert_with(|| TrackState::new(status.id));
+            let Some(track) = track_of(&mut self.tracks, &mut self.capped, status.id) else {
+                continue;
+            };
             track.display_name = status.display_name;
             track.role = status.role;
             track.e2ee = status.e2ee;
@@ -657,6 +743,9 @@ impl<D: Decrypt> Ingest<D> {
         }
         let mut closed = Vec::new();
         for track in self.tracks.values_mut() {
+            if !track.dropped && self.meta.shed.contains(track.pid) {
+                out.push(track.drop_audio(self.meta.id, &mut closed));
+            }
             if track.present && !seen.contains(&track.pid) {
                 track.close_presence(t);
                 track.record(&mut self.events, t, EventKind::Leave);
@@ -700,7 +789,7 @@ impl<D: Decrypt> Ingest<D> {
         out.extend(
             closed
                 .into_iter()
-                .map(|(key, bytes)| IngestOutput::Chunk { key, bytes }),
+                .map(|(track, key, bytes)| IngestOutput::Chunk { track, key, bytes }),
         );
     }
 
@@ -726,6 +815,7 @@ impl<D: Decrypt> Ingest<D> {
             recorder: self.meta.recorder.clone(),
             failure: None,
             dropped_packets: self.meta.drops.total(),
+            tracks_capped: self.capped,
             tracks: self
                 .tracks
                 .values()
@@ -827,6 +917,7 @@ mod tests {
                 },
                 e2ee_required,
                 drops: Arc::new(TapDrops::default()),
+                shed: Arc::new(ShedTracks::default()),
             };
             Self {
                 ingest: Ingest::new(FakeDecryptor::default(), meta),
@@ -899,7 +990,16 @@ mod tests {
                     key.as_str().to_owned(),
                     read_audio_packets(bytes.clone()).expect("ogg"),
                 )),
-                IngestOutput::Manifest(_) | IngestOutput::Undecryptable { .. } => None,
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn dropped(out: &[IngestOutput]) -> Vec<ParticipantId> {
+        out.iter()
+            .filter_map(|o| match o {
+                IngestOutput::Dropped { participant, .. } => Some(*participant),
+                _ => None,
             })
             .collect()
     }
@@ -908,7 +1008,7 @@ mod tests {
         out.iter()
             .filter_map(|o| match o {
                 IngestOutput::Undecryptable { participant, .. } => Some(*participant),
-                IngestOutput::Chunk { .. } | IngestOutput::Manifest(_) => None,
+                _ => None,
             })
             .collect()
     }
@@ -1563,6 +1663,136 @@ mod tests {
         assert!(t.discarded_packets > 0);
     }
 
+    fn big(i: u32) -> Vec<u8> {
+        let mut payload = vec![0x80; 1400];
+        payload[1] = i as u8;
+        payload
+    }
+
+    #[test]
+    fn oversized_packet_is_discarded() {
+        let mut f = Fixture::new(false);
+        f.roster(0, vec![member(a(), false, false)]);
+        f.pkt(a(), 1, 0, 0, opus(0));
+        f.pkt(a(), 1, 960, 20, vec![0x78; 1501]);
+        f.pkt(a(), 1, 1920, 40, opus(2));
+        let (m, out) = f.finish(100);
+        let t = track(&m, a());
+        assert_eq!((t.packets, t.discarded_packets), (2, 1));
+        assert_eq!(t.status, TrackStatus::Ok);
+        let s = SILENCE_FRAME.to_vec();
+        assert_eq!(chunks(&out)[0].1, vec![opus(0), s, opus(2)]);
+    }
+
+    #[test]
+    fn track_over_its_byte_rate_is_dropped_and_the_others_continue() {
+        let mut f = Fixture::new(false);
+        f.roster(
+            0,
+            vec![member(a(), false, false), member(b(), false, false)],
+        );
+        for i in 0..1000u32 {
+            let at = u64::from(i) * 5 / 2;
+            f.pkt(a(), 1, i * 120, at, big(i));
+            if i % 8 == 0 {
+                f.pkt(b(), 2, i / 8 * 960, at, opus((i / 8) as u8));
+            }
+        }
+        assert_eq!(dropped(&f.out), vec![a()]);
+        let kept = track(&f.manifest(), a()).packets;
+        let budget = TRACK_BYTE_BURST + TRACK_BYTES_PER_SEC * 5 / 2;
+        assert!(kept * 1400 <= budget, "{kept} packets");
+        assert!(kept >= TRACK_BYTE_BURST / 1400, "{kept} packets");
+        f.roster(
+            2_500,
+            vec![member(a(), false, false), member(b(), false, false)],
+        );
+        f.pkt(a(), 1, 1000 * 120, 2_500, opus(0));
+        let (m, out) = f.finish(2_600);
+        assert_eq!(dropped(&out), vec![a()]);
+        let abusive = track(&m, a());
+        assert_eq!(abusive.status, TrackStatus::Dropped);
+        assert_eq!(abusive.packets, kept);
+        assert_eq!(abusive.discarded_packets, 1001 - kept);
+        let stored: usize = chunks(&out)
+            .iter()
+            .filter(|(k, _)| k.contains(&a().to_string()))
+            .map(|(_, packets)| packets.len())
+            .sum();
+        assert_eq!(stored as u64, kept);
+        let honest = track(&m, b());
+        assert_eq!(honest.status, TrackStatus::Ok);
+        assert_eq!((honest.packets, honest.discarded_packets), (125, 0));
+    }
+
+    #[test]
+    fn chunk_closes_on_size_before_60_seconds_of_audio() {
+        let mut f = Fixture::new(false);
+        f.roster(0, vec![member(a(), false, false)]);
+        for i in 0..800u32 {
+            f.pkt(a(), 1, i * 960, u64::from(i) * 20, vec![0x78; 1400]);
+        }
+        let closed: Vec<&IngestOutput> = f.out.iter().collect();
+        let [IngestOutput::Chunk { key, bytes, .. }] = closed.as_slice() else {
+            panic!("expected one closed chunk, got {}", closed.len());
+        };
+        assert!(bytes.len() >= CHUNK_MAX_BYTES, "{}", bytes.len());
+        assert!(bytes.len() < CHUNK_MAX_BYTES + 64 * 1024, "{}", bytes.len());
+        let m = f.manifest();
+        let listed = &track(&m, a()).segments[0].chunks;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(&listed[0].key, key);
+        assert!(listed[0].samples < CHUNK_SAMPLES);
+        assert_eq!(track(&m, a()).discarded_packets, 0);
+    }
+
+    #[test]
+    fn tracks_are_capped() {
+        let mut f = Fixture::new(false);
+        let everyone: Vec<_> = (1..=MAX_TRACKS as u128 + 3)
+            .map(|n| member(pid(n), false, false))
+            .collect();
+        f.roster(0, everyone.clone());
+        let left_out = pid(MAX_TRACKS as u128 + 1);
+        f.pkt(left_out, 1, 0, 20, opus(0));
+        f.pkt(pid(1), 2, 0, 20, opus(0));
+        f.roster(250, everyone);
+        let (m, out) = f.finish(500);
+        assert_eq!(m.tracks.len(), MAX_TRACKS);
+        assert!(m.tracks_capped);
+        assert!(m.tracks.iter().all(|t| t.participant_id != left_out));
+        assert_eq!(track(&m, pid(1)).packets, 1);
+        assert_eq!(chunks(&out).len(), 1);
+        assert!(!Fixture::new(false).manifest().tracks_capped);
+    }
+
+    #[test]
+    fn track_shed_by_storage_is_dropped_at_the_next_roster() {
+        let mut f = Fixture::new(false);
+        let both = || vec![member(a(), false, false), member(b(), false, false)];
+        f.roster(0, both());
+        for i in 0..10u32 {
+            f.pkt(a(), 1, i * 960, u64::from(i) * 20, opus(i as u8));
+            f.pkt(b(), 2, i * 960, u64::from(i) * 20, opus(i as u8));
+        }
+        f.ingest.meta.shed.insert(a());
+        f.roster(250, both());
+        assert_eq!(dropped(&f.out), vec![a()]);
+        f.roster(500, both());
+        for i in 10..20u32 {
+            f.pkt(a(), 1, i * 960, 500 + u64::from(i) * 20, opus(i as u8));
+            f.pkt(b(), 2, i * 960, 500 + u64::from(i) * 20, opus(i as u8));
+        }
+        let (m, out) = f.finish(1_000);
+        assert_eq!(dropped(&out), vec![a()]);
+        let shed = track(&m, a());
+        assert_eq!(shed.status, TrackStatus::Dropped);
+        assert_eq!((shed.packets, shed.discarded_packets), (10, 10));
+        let kept = track(&m, b());
+        assert_eq!(kept.status, TrackStatus::Ok);
+        assert_eq!(kept.packets, 20);
+    }
+
     #[test]
     fn finish_never_shrinks_the_duration() {
         let mut f = Fixture::new(false);
@@ -1605,7 +1835,7 @@ mod tests {
                 IngestOutput::Manifest(manifest) => {
                     Some(serde_json::from_slice(manifest).expect("manifest"))
                 }
-                IngestOutput::Chunk { .. } | IngestOutput::Undecryptable { .. } => None,
+                _ => None,
             })
             .collect()
     }
