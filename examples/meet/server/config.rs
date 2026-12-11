@@ -50,6 +50,36 @@ pub enum ConfigError {
     HostTokenIsAuthToken,
     #[error("{name} must be a whole number of seconds, got {value:?}")]
     InvalidSeconds { name: &'static str, value: String },
+
+    #[error("SEAMEET_SYSTEM_IDENTITY_KEY must be 64 hexadecimal characters (32 bytes)")]
+    InvalidIdentityKey,
+}
+
+pub const SYSTEM_IDENTITY_KEY: &str = "SEAMEET_SYSTEM_IDENTITY_KEY";
+
+/// Secret bytes of the key that signs the announcements of server apps such
+/// as the recorder, from `SEAMEET_SYSTEM_IDENTITY_KEY`. `None` lets the
+/// library generate one, whose fingerprint changes at every start.
+pub fn system_identity_secret(
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<Option<[u8; 32]>, ConfigError> {
+    let Some(value) = env(SYSTEM_IDENTITY_KEY).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let digits = value.trim().as_bytes();
+    let mut secret = [0u8; 32];
+    if digits.len() != 2 * secret.len() {
+        return Err(ConfigError::InvalidIdentityKey);
+    }
+    for (byte, [high, low]) in secret.iter_mut().zip(digits.as_chunks::<2>().0) {
+        let high = char::from(*high).to_digit(16);
+        let low = char::from(*low).to_digit(16);
+        match (high, low) {
+            (Some(high), Some(low)) => *byte = (high * 16 + low) as u8,
+            _ => return Err(ConfigError::InvalidIdentityKey),
+        }
+    }
+    Ok(Some(secret))
 }
 
 pub const RECORDING_SHUTDOWN_GRACE_SECS: &str = "SEAMEET_RECORDING_SHUTDOWN_GRACE_SECS";
@@ -307,6 +337,24 @@ mod tests {
                 value: "yes please".to_owned()
             })
         );
+    }
+
+    #[test]
+    fn system_identity_secret_is_32_bytes_of_hex() {
+        assert_eq!(system_identity_secret(env(&[])), Ok(None));
+        let hex = "01".repeat(31) + "fF";
+        let mut expected = [1u8; 32];
+        expected[31] = 0xff;
+        assert_eq!(
+            system_identity_secret(env(&[(SYSTEM_IDENTITY_KEY, &hex)])),
+            Ok(Some(expected))
+        );
+        for bad in ["01", &"0g".repeat(32), &"01".repeat(33)] {
+            assert_eq!(
+                system_identity_secret(env(&[(SYSTEM_IDENTITY_KEY, bad)])),
+                Err(ConfigError::InvalidIdentityKey)
+            );
+        }
     }
 
     #[test]

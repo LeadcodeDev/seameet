@@ -12,13 +12,13 @@ use std::time::{Duration, Instant};
 use seameet::recording::FsSink;
 #[cfg(feature = "s3")]
 use seameet::recording::{S3Sink, S3SinkConfig};
-use seameet::{ParticipantId, Role, SeaMeetServer, SeaMeetServerBuilder};
+use seameet::{ParticipantId, Role, SeaMeetServer, SeaMeetServerBuilder, SystemIdentityKey};
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 
 use crate::auth_jwks::JwksAuth;
-use crate::config::{auth_config, recording_shutdown_grace, AuthConfig};
+use crate::config::{auth_config, recording_shutdown_grace, system_identity_secret, AuthConfig};
 use crate::http::{
     authorize_join, parse_allowed_origins, router, AppState, AuthOutcome, AuthProvider,
     DEFAULT_ALLOWED_ORIGINS,
@@ -294,6 +294,20 @@ async fn main() -> ExitCode {
         builder = fs_recording(builder);
     }
 
+    let pinned_identity = match system_identity_secret(|name| var(name).ok())
+        .map(|secret| secret.map(|bytes| SystemIdentityKey::from_secret_bytes(&bytes)))
+    {
+        Ok(Some(Ok(key))) => {
+            builder = builder.system_identity_key(key);
+            true
+        }
+        Ok(None) => false,
+        Ok(Some(Err(_))) | Err(_) => {
+            error!("SEAMEET_SYSTEM_IDENTITY_KEY is not a valid P-256 secret key (64 hexadecimal characters), not starting");
+            return ExitCode::FAILURE;
+        }
+    };
+
     match recording_shutdown_grace(|name| var(name).ok()) {
         Ok(Some(grace)) => builder = builder.recording_shutdown_grace(grace),
         Ok(None) => {}
@@ -308,6 +322,15 @@ async fn main() -> ExitCode {
     info!("HTTP → http://{http_addr}");
     info!("WS   → ws://0.0.0.0:3001  (terminate TLS upstream in production)");
     info!("UDP  → 0.0.0.0:{}", server.udp_port());
+    let fingerprint = server.system_identity_fingerprint();
+    if pinned_identity {
+        info!(%fingerprint, "server apps identity; clients pin it with VITE_APP_IDENTITY_FINGERPRINT");
+    } else {
+        warn!(
+            %fingerprint,
+            "SEAMEET_SYSTEM_IDENTITY_KEY not set; the identity of server apps changes at every start and clients cannot pin it"
+        );
+    }
 
     // ── Background: SFU events ─────────────────────────────────────────
     tokio::spawn(drain_events(server.events(), |event| info!(?event)));
