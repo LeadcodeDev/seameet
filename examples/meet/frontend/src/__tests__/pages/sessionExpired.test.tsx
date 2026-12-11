@@ -34,6 +34,7 @@ vi.mock('@/hooks/useRoomSession', () => ({
 vi.mock('@/components/VideoGrid', () => ({ VideoGrid: () => null }))
 vi.mock('@/components/ControlBar', () => ({ ControlBar: () => null }))
 vi.mock('@/components/RecordingBanner', () => ({ RecordingBanner: () => null }))
+vi.mock('@/components/IdentityChangeBanner', () => ({ IdentityChangeBanner: () => null }))
 
 function renderRoom() {
   return render(

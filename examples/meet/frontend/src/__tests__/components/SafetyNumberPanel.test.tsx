@@ -11,6 +11,8 @@ interface MockCallValues {
   markPeerVerified: (peerId: string) => void
   clearPeerVerification: (peerId: string) => void
   e2eeIdentityFingerprints: Map<string, string>
+  e2eeIdentityChanges: Map<string, { safetyNumber: string; fingerprint: string; rejoined: boolean }>
+  acceptPeerIdentity: (peerId: string) => void
   connectedApps: Map<string, { id: string; name: string; purpose: string }>
 }
 
@@ -34,6 +36,8 @@ function setup(overrides: Partial<MockCallValues> = {}) {
     markPeerVerified: vi.fn(),
     clearPeerVerification: vi.fn(),
     e2eeIdentityFingerprints: new Map(),
+    e2eeIdentityChanges: new Map(),
+    acceptPeerIdentity: vi.fn(),
     connectedApps: new Map(),
     ...overrides,
   }
@@ -120,5 +124,77 @@ describe('SafetyNumberPanel', () => {
     expect(apps[0].textContent).toContain('Recorder')
     expect(apps[0].textContent).toContain('AB12 CD34')
     expect(queryAllByTestId('btn-verify')).toHaveLength(1)
+  })
+
+  it('is not green while a ready participant is unverified', () => {
+    setup()
+    const { getByTestId } = render(<SafetyNumberPanel />)
+    const indicator = getByTestId('e2ee-indicator')
+    expect(indicator.getAttribute('data-state')).toBe('unverified')
+    expect(indicator.className).not.toContain('green')
+    fireEvent.click(indicator)
+    expect(getByTestId('e2ee-summary').textContent).toContain('not verified')
+    expect(getByTestId('e2ee-summary').querySelector('.text-green-400')).toBeNull()
+  })
+
+  it('is green only when every participant is ready and verified', () => {
+    setup({
+      e2eePeerStates: new Map([['p1', { ready: true }], ['p2', { ready: true }]]),
+      e2eeSafetyNumbers: new Map([['p1', '11111'], ['p2', '22222']]),
+      verificationStatus: (id) => (id === 'p1' ? 'verified' : 'unverified'),
+    })
+    const first = render(<SafetyNumberPanel />)
+    expect(first.getByTestId('e2ee-indicator').getAttribute('data-state')).toBe('unverified')
+    first.unmount()
+
+    setup({
+      e2eePeerStates: new Map([['p1', { ready: true }], ['p2', { ready: true }]]),
+      e2eeSafetyNumbers: new Map([['p1', '11111'], ['p2', '22222']]),
+      verificationStatus: () => 'verified',
+    })
+    const { getByTestId } = render(<SafetyNumberPanel />)
+    const indicator = getByTestId('e2ee-indicator')
+    expect(indicator.getAttribute('data-state')).toBe('verified')
+    expect(indicator.className).toContain('green')
+  })
+
+  it('stays pending while a verified participant is not ready', () => {
+    setup({
+      e2eePeerStates: new Map([['p1', { ready: false }]]),
+      verificationStatus: () => 'verified',
+    })
+    const { getByTestId } = render(<SafetyNumberPanel />)
+    expect(getByTestId('e2ee-indicator').getAttribute('data-state')).toBe('pending')
+  })
+
+  it('warns about a new identity for an unverified participant and lets the user accept it', () => {
+    const acceptPeerIdentity = vi.fn()
+    setup({
+      e2eeIdentityChanges: new Map([['p1', { safetyNumber: '44444 55555', fingerprint: '66666', rejoined: false }]]),
+      acceptPeerIdentity,
+    })
+    const { getByTestId, queryByTestId } = render(<SafetyNumberPanel />)
+    const indicator = getByTestId('e2ee-indicator')
+    expect(indicator.getAttribute('data-state')).toBe('warning')
+    fireEvent.click(indicator)
+    expect(getByTestId('identity-changed-badge')).toBeTruthy()
+    expect(getByTestId('new-safety-number').textContent).toBe('44444 55555')
+    expect(queryByTestId('btn-verify')).toBeNull()
+    fireEvent.click(getByTestId('btn-accept-identity'))
+    expect(acceptPeerIdentity).toHaveBeenCalledWith('p1')
+  })
+
+  it('lists a participant that came back with a new identity and has no safety number yet', () => {
+    setup({
+      e2eePeerStates: new Map([['p1', { ready: false }]]),
+      e2eeSafetyNumbers: new Map(),
+      e2eeIdentityChanges: new Map([['p1', { safetyNumber: '44444 55555', fingerprint: '66666', rejoined: true }]]),
+    })
+    const { getByTestId, getAllByTestId } = render(<SafetyNumberPanel />)
+    fireEvent.click(getByTestId('e2ee-indicator'))
+    const entries = getAllByTestId('safety-entry')
+    expect(entries).toHaveLength(1)
+    expect(entries[0].textContent).toContain('page reload')
+    expect(getByTestId('btn-accept-identity')).toBeTruthy()
   })
 })

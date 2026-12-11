@@ -35,6 +35,10 @@ const RECOVERY_INTERVAL_MS = 3000
 /** Maximum number of re-broadcast attempts per stuck peer before giving up. */
 const MAX_RECOVERY_ATTEMPTS = 5
 
+/** Identity keys remembered for the call. Past this, the oldest key of a
+ *  participant that is no longer in the room is forgotten. */
+const MAX_PINNED_IDENTITIES = 1024
+
 /** How long after distributing a rotated sender key we start encrypting
  *  media with it, so peers have installed it before the first frame. */
 export const KEY_SWITCH_DELAY_MS = 1500
@@ -44,6 +48,17 @@ export const KEY_SWITCH_DELAY_MS = 1500
 export interface E2EEPeerState {
   ready: boolean
   keyId: number
+}
+
+/** A known sender announced a key signed by another identity than the pinned one. */
+export interface IdentityChange {
+  /** Safety number with the new identity, empty until our own key exists. */
+  safetyNumber: string
+  /** Fingerprint of the new identity key. */
+  fingerprint: string
+  /** True when the sender left and came back before presenting the new
+   *  identity, as a page reload does; false when it changed while connected. */
+  rejoined: boolean
 }
 
 export interface UseE2EEOptions {
@@ -85,6 +100,11 @@ export interface UseE2EEReturn {
   safetyNumbers: Map<string, string>
   /** Identity fingerprint per sender with a verified public key, apps included. */
   identityFingerprints: Map<string, string>
+  /** Senders whose identity key differs from the pinned one. Nothing is sent
+   *  to the new identity until `acceptIdentity`. */
+  identityChanges: Map<string, IdentityChange>
+  /** Replace a sender's pinned identity by the one it now presents. */
+  acceptIdentity: (peerId: string) => Promise<void>
   /**
    * Frames the worker had to drop because a key was not yet installed.
    * `local` is true when our own outbound encryption was blocked (handshake
@@ -127,8 +147,15 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
   // Per-session identity key: signs every ephemeral ECDH public key we send.
   const identityKeyPairRef = useRef<CryptoKeyPair | null>(null)
   const identityPublicRawRef = useRef<Uint8Array<ArrayBuffer> | null>(null)
-  // Identity key (base64) pinned per peer from its first valid public key.
+  // Identity key (base64) pinned per sender from its first valid public key.
+  // A participant keeps its pin after leaving: its id is reused when the page
+  // is reloaded, and a departure is only what signaling reports.
   const peerIdentitiesRef = useRef<Map<string, string>>(new Map())
+  // Latest announcement signed by an identity other than the pinned one.
+  const heldIdentitiesRef = useRef<Map<string, { identityKey: string; publicKey: string }>>(new Map())
+  const departedSincePinRef = useRef<Set<string>>(new Set())
+  const identityChangesRef = useRef<Map<string, IdentityChange>>(new Map())
+  const [identityChanges, setIdentityChanges] = useState<Map<string, IdentityChange>>(new Map())
   const [safetyNumbers, setSafetyNumbers] = useState<Map<string, string>>(new Map())
   const identityFingerprintsRef = useRef<Map<string, string>>(new Map())
   const [identityFingerprints, setIdentityFingerprints] = useState<Map<string, string>>(new Map())
@@ -634,6 +661,125 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
   }, [processSenderKey])
   drainPendingSenderKeysRef.current = drainPendingSenderKeys
 
+  const pinIdentity = useCallback((senderId: string, identityKey: string) => {
+    const pins = peerIdentitiesRef.current
+    if (!pins.has(senderId) && pins.size >= MAX_PINNED_IDENTITIES) {
+      for (const known of pins.keys()) {
+        if (roomMembersRef.current.has(known)) continue
+        pins.delete(known)
+        departedSincePinRef.current.delete(known)
+        break
+      }
+    }
+    pins.set(senderId, identityKey)
+  }, [])
+
+  const showIdentity = useCallback(async (senderId: string, identityKey: string) => {
+    const identityRaw = fromBase64(identityKey)
+    if (!identityFingerprintsRef.current.has(senderId)) {
+      const fingerprint = await computeIdentityFingerprint(identityRaw)
+      if (peerIdentitiesRef.current.get(senderId) !== identityKey) return
+      identityFingerprintsRef.current.set(senderId, fingerprint)
+      setIdentityFingerprints(new Map(identityFingerprintsRef.current))
+    }
+    if (!safetyNumbersRef.current.has(senderId) && identityPublicRawRef.current) {
+      const safetyNumber = await computeSafetyNumber(identityPublicRawRef.current, identityRaw)
+      if (peerIdentitiesRef.current.get(senderId) !== identityKey) return
+      safetyNumbersRef.current.set(senderId, safetyNumber)
+      updateSafetyNumbers()
+    }
+  }, [updateSafetyNumbers])
+
+  const holdIdentityChange = useCallback(async (senderId: string, identityKey: string, publicKey: string) => {
+    heldIdentitiesRef.current.set(senderId, { identityKey, publicKey })
+    const identityRaw = fromBase64(identityKey)
+    const fingerprint = await computeIdentityFingerprint(identityRaw)
+    const safetyNumber = identityPublicRawRef.current
+      ? await computeSafetyNumber(identityPublicRawRef.current, identityRaw)
+      : ''
+    if (heldIdentitiesRef.current.get(senderId)?.identityKey !== identityKey) return
+    identityChangesRef.current.set(senderId, {
+      safetyNumber,
+      fingerprint,
+      rejoined: departedSincePinRef.current.has(senderId),
+    })
+    setIdentityChanges(new Map(identityChangesRef.current))
+  }, [])
+
+  const dropIdentityChange = useCallback((senderId: string) => {
+    heldIdentitiesRef.current.delete(senderId)
+    if (identityChangesRef.current.delete(senderId)) {
+      setIdentityChanges(new Map(identityChangesRef.current))
+    }
+  }, [])
+
+  // `identityKey` is the identity that signed `publicKey`. Each step checks
+  // it is still the pinned one, so a key that lost its pin while this ran is
+  // neither stored nor answered with our sender key.
+  const applyPublicKey = useCallback(async (senderId: string, identityKey: string, publicKey: string) => {
+    const stillPinned = () => peerIdentitiesRef.current.get(senderId) === identityKey
+
+    const peerPubKey = await importPublicKey(publicKey)
+    if (!stillPinned()) return
+    peerPublicKeysRef.current.set(senderId, peerPubKey)
+
+    if (!ecdhKeyPairRef.current) return
+    const sharedSecret = await deriveSharedSecret(ecdhKeyPairRef.current.privateKey, peerPubKey)
+    if (!stillPinned()) return
+    sharedSecretsRef.current.set(senderId, sharedSecret)
+
+    // Drain any sender_key messages that arrived before the shared secret
+    // was ready (e.g. interleaved between the awaits above, or simply
+    // out-of-order on the wire).
+    await drainPendingSenderKeys(senderId)
+    if (!stillPinned()) return
+
+    // Do NOT broadcast our pubkey here. Our pubkey is broadcast on three
+    // explicit triggers: WS-open (broadcast effect), peer_joined
+    // (onPeerJoined), and DH ratchet. Auto-replying here creates an
+    // unbounded ping-pong: peer receives our reply → replies → we receive
+    // → reply → ... flooding signaling and tripping the SFU's
+    // e2ee_required deadline on Alice's side as the loop saturates.
+
+    // Send our current sender key immediately — no rotation here.
+    // Forward secrecy is already ensured: the new peer never had
+    // our previous sender key so they cannot decrypt historical
+    // frames. Rotating here would cause a race condition where one
+    // peer starts encrypting with the new key before the other has
+    // received it, leading to an asymmetric video freeze.
+    // Key rotation is handled by the DH ratchet (every 2 min) and
+    // on peer departure.
+    await sendSenderKeyTo(senderId)
+  }, [drainPendingSenderKeys, sendSenderKeyTo])
+
+  const acceptIdentity = useCallback(async (peerId: string) => {
+    if (!enabled) return
+    const held = heldIdentitiesRef.current.get(peerId)
+    if (!held) return
+    dropIdentityChange(peerId)
+    departedSincePinRef.current.delete(peerId)
+    peerIdentitiesRef.current.set(peerId, held.identityKey)
+
+    // Nothing negotiated with the previous identity carries over.
+    peerPublicKeysRef.current.delete(peerId)
+    sharedSecretsRef.current.delete(peerId)
+    peerSenderKeysRef.current.delete(peerId)
+    workerRef.current?.postMessage({ type: 'removeKeys', participantId: peerId })
+    const state = peerStatesRef.current.get(peerId)
+    if (state) {
+      peerStatesRef.current.set(peerId, { ...state, ready: false })
+      updatePeerStates()
+    }
+    safetyNumbersRef.current.delete(peerId)
+    identityFingerprintsRef.current.delete(peerId)
+    await showIdentity(peerId, held.identityKey)
+
+    // The new session may never have received our public key: without it,
+    // it cannot open the sender key sent below.
+    await broadcastPublicKey()
+    await applyPublicKey(peerId, held.identityKey, held.publicKey)
+  }, [enabled, dropIdentityChange, showIdentity, broadcastPublicKey, applyPublicKey, updatePeerStates])
+
   const handleMessage = useCallback(async (msg: SignalingMessage) => {
     if (!enabled) return
 
@@ -646,48 +792,16 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
         console.warn(`[E2EE] ignoring unsigned or badly signed public key from ${senderId.slice(0, 8)}`)
         return
       }
-      if (peerIdentitiesRef.current.get(senderId) !== msg.identity_key) {
-        peerIdentitiesRef.current.set(senderId, msg.identity_key)
-        identityFingerprintsRef.current.set(senderId, await computeIdentityFingerprint(fromBase64(msg.identity_key)))
-        setIdentityFingerprints(new Map(identityFingerprintsRef.current))
-        if (identityPublicRawRef.current) {
-          const safetyNumber = await computeSafetyNumber(identityPublicRawRef.current, fromBase64(msg.identity_key))
-          safetyNumbersRef.current.set(senderId, safetyNumber)
-          updateSafetyNumbers()
-        }
+      const pinned = peerIdentitiesRef.current.get(senderId)
+      if (pinned !== undefined && pinned !== msg.identity_key) {
+        console.warn(`[E2EE] ${senderId.slice(0, 8)} presents another identity key, held until accepted`)
+        await holdIdentityChange(senderId, msg.identity_key, msg.public_key)
+        return
       }
-
-      // Import their public key
-      const peerPubKey = await importPublicKey(msg.public_key)
-      peerPublicKeysRef.current.set(senderId, peerPubKey)
-
-      // Derive shared secret
-      if (ecdhKeyPairRef.current) {
-        const sharedSecret = await deriveSharedSecret(ecdhKeyPairRef.current.privateKey, peerPubKey)
-        sharedSecretsRef.current.set(senderId, sharedSecret)
-
-        // Drain any sender_key messages that arrived before the shared secret
-        // was ready (e.g. interleaved between the awaits above, or simply
-        // out-of-order on the wire).
-        await drainPendingSenderKeys(senderId)
-
-        // Do NOT broadcast our pubkey here. Our pubkey is broadcast on three
-        // explicit triggers: WS-open (broadcast effect), peer_joined
-        // (onPeerJoined), and DH ratchet. Auto-replying here creates an
-        // unbounded ping-pong: peer receives our reply → replies → we receive
-        // → reply → ... flooding signaling and tripping the SFU's
-        // e2ee_required deadline on Alice's side as the loop saturates.
-
-        // Send our current sender key immediately — no rotation here.
-        // Forward secrecy is already ensured: the new peer never had
-        // our previous sender key so they cannot decrypt historical
-        // frames. Rotating here would cause a race condition where one
-        // peer starts encrypting with the new key before the other has
-        // received it, leading to an asymmetric video freeze.
-        // Key rotation is handled by the DH ratchet (every 2 min) and
-        // on peer departure.
-        await sendSenderKeyTo(senderId)
-      }
+      if (pinned === undefined) pinIdentity(senderId, msg.identity_key)
+      departedSincePinRef.current.delete(senderId)
+      await showIdentity(senderId, msg.identity_key)
+      await applyPublicKey(senderId, msg.identity_key, msg.public_key)
     }
 
     if (msg.type === 'e2ee_sender_key') {
@@ -724,7 +838,7 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
         updatePeerStates()
       }
     }
-  }, [enabled, participantId, sendSenderKeyTo, processSenderKey, drainPendingSenderKeys, updatePeerStates, updateSafetyNumbers])
+  }, [enabled, participantId, processSenderKey, updatePeerStates, pinIdentity, showIdentity, holdIdentityChange, applyPublicKey])
 
   // ── Peer lifecycle callbacks ───────────────────────────────────────
 
@@ -752,7 +866,8 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
     sharedSecretsRef.current.delete(peerId)
     peerSenderKeysRef.current.delete(peerId)
     safetyNumbersRef.current.delete(peerId)
-    peerIdentitiesRef.current.delete(peerId)
+    if (peerIdentitiesRef.current.has(peerId)) departedSincePinRef.current.add(peerId)
+    dropIdentityChange(peerId)
     pendingSenderKeysRef.current.delete(peerId)
     if (identityFingerprintsRef.current.delete(peerId)) {
       setIdentityFingerprints(new Map(identityFingerprintsRef.current))
@@ -772,7 +887,7 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
     // No sender-key rotation on departure: the periodic DH ratchet (every 2
     // minutes) provides forward secrecy without the per-departure freeze that
     // hit existing peers when a tile left mid-call. See M2 in the spec.
-  }, [enabled, updatePeerStates, updateSafetyNumbers])
+  }, [enabled, updatePeerStates, updateSafetyNumbers, dropIdentityChange])
 
   const onAppAttached = useCallback(async (appId: string) => {
     if (!enabled) return
@@ -789,6 +904,7 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
     peerPublicKeysRef.current.delete(appId)
     sharedSecretsRef.current.delete(appId)
     peerIdentitiesRef.current.delete(appId)
+    dropIdentityChange(appId)
     pendingSenderKeysRef.current.delete(appId)
     peerSenderKeysRef.current.delete(appId)
     safetyNumbersRef.current.delete(appId)
@@ -796,7 +912,7 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
     if (identityFingerprintsRef.current.delete(appId)) {
       setIdentityFingerprints(new Map(identityFingerprintsRef.current))
     }
-  }, [enabled, updateSafetyNumbers])
+  }, [enabled, updateSafetyNumbers, dropIdentityChange])
 
   // ── Chat encryption / decryption ──────────────────────────────────
 
@@ -857,6 +973,8 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
     decryptChat,
     safetyNumbers,
     identityFingerprints,
+    identityChanges,
+    acceptIdentity,
     e2eeNotReady,
   }
 }

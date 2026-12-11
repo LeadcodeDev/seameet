@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom'
 import { useSignaling } from '@/hooks/useSignaling'
 import { useMediaDevices, type MediaKind, type VideoSettings } from '@/hooks/useMediaDevices'
 import { useWebRTC, isMediaSessionEnded, type RemotePeer } from '@/hooks/useWebRTC'
-import { useE2EE, type E2EEPeerState } from '@/hooks/useE2EE'
+import { useE2EE, type E2EEPeerState, type IdentityChange } from '@/hooks/useE2EE'
 import type { ChatMessage } from '@/components/ChatPanel'
 import type { SignalingMessage } from '@/types'
 import { reduceConnectedApps, type ConnectedApps } from '@/lib/connectedApps'
@@ -44,6 +44,11 @@ interface CallContextValue {
   e2eePeerStates: Map<string, E2EEPeerState>
   e2eeSafetyNumbers: Map<string, string>
   e2eeIdentityFingerprints: Map<string, string>
+  /** Participants and apps that now present another identity key than the
+   *  one first seen. No key is sent to the new identity until accepted. */
+  e2eeIdentityChanges: Map<string, IdentityChange>
+  /** Trust the identity key a participant or app now presents. */
+  acceptPeerIdentity: (peerId: string) => void
   connectedApps: ConnectedApps
   recording: RecordingState | null
   recordingNotice: string | null
@@ -424,6 +429,10 @@ export function CallProvider({ participantId, displayName, roomId, authToken, in
 
   const dismissRecordingNotice = useCallback(() => setRecordingNotice(null), [])
 
+  const acceptPeerIdentity = useCallback((peerId: string) => {
+    e2eeRef.current.acceptIdentity(peerId).catch(console.error)
+  }, [])
+
   const leave = useCallback(() => {
     signaling.close()
     navigate('/')
@@ -457,6 +466,8 @@ export function CallProvider({ participantId, displayName, roomId, authToken, in
     e2eePeerStates: e2ee.peerStates,
     e2eeSafetyNumbers: e2ee.safetyNumbers,
     e2eeIdentityFingerprints: e2ee.identityFingerprints,
+    e2eeIdentityChanges: e2ee.identityChanges,
+    acceptPeerIdentity,
     connectedApps,
     recording,
     recordingNotice,

@@ -332,7 +332,15 @@ describe('useE2EE', () => {
 
     const other = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']) as CryptoKeyPair
     const afterIdentityChange = await send(await signedPublicKey('peer-9', await freshEcdhPublicKey(), other))
-    expect(afterIdentityChange).not.toBe(first)
+    expect(afterIdentityChange).toBe(first)
+    const held = result.current.identityChanges.get('peer-9')
+    expect(held?.safetyNumber).toMatch(/^(\d{5} ){11}\d{5}$/)
+    expect(held?.safetyNumber).not.toBe(first)
+
+    await act(async () => { await result.current.acceptIdentity('peer-9') })
+    await flushAsync()
+    expect(result.current.safetyNumbers.get('peer-9')).toBe(held?.safetyNumber)
+    expect(result.current.identityChanges.has('peer-9')).toBe(false)
   })
 
   it('ignores a public key that is unsigned or signed for another sender (#37)', async () => {
@@ -700,6 +708,152 @@ describe('useE2EE', () => {
         expect(t.view.result.current.localKeyId).toBe(1)
         expect(t.keysToPeer().at(-1)!.key_id).toBe(1)
       } finally { t.spy.mockRestore() }
+    })
+  })
+
+  describe('identity pinning', () => {
+    async function setup() {
+      const sig = createSignaling()
+      let hook: { current: ReturnType<typeof useE2EE> } | null = null
+      await act(async () => {
+        hook = renderHook(() => useE2EE(defaultOptions({ signaling: sig as unknown as UseE2EEOptions['signaling'] }))).result
+      })
+      await flushAsync()
+      const result = hook!
+      const receive = async (msg: Awaited<ReturnType<typeof publicKeyFrom>>) => {
+        await act(async () => { await result.current.handleMessage(msg) })
+        await flushAsync()
+      }
+      const keysTo = (to: string) => sentOf(sig, 'e2ee_sender_key').filter(m => m.to === to)
+      const otherIdentity = () =>
+        crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']) as Promise<CryptoKeyPair>
+      return { sig, result, receive, keysTo, otherIdentity }
+    }
+
+    it('does not send the sender key to another identity of a known peer', async () => {
+      const t = await setup()
+      await act(async () => { await t.result.current.onPeerJoined('peer-1') })
+      await t.receive(await publicKeyFrom('peer-1'))
+      expect(t.keysTo('peer-1')).toHaveLength(1)
+      const fingerprint = t.result.current.identityFingerprints.get('peer-1')
+
+      await t.receive(await publicKeyFrom('peer-1', await t.otherIdentity()))
+
+      expect(t.keysTo('peer-1')).toHaveLength(1)
+      expect(t.result.current.identityFingerprints.get('peer-1')).toBe(fingerprint)
+      const change = t.result.current.identityChanges.get('peer-1')
+      expect(change?.rejoined).toBe(false)
+      expect(change?.fingerprint).not.toBe(fingerprint)
+    })
+
+    it('keeps answering the pinned identity while another one is held', async () => {
+      const t = await setup()
+      await act(async () => { await t.result.current.onPeerJoined('peer-1') })
+      await t.receive(await publicKeyFrom('peer-1'))
+      await t.receive(await publicKeyFrom('peer-1', await t.otherIdentity()))
+      await t.receive(await publicKeyFrom('peer-1'))
+      expect(t.keysTo('peer-1')).toHaveLength(2)
+      expect(t.result.current.identityChanges.has('peer-1')).toBe(true)
+    })
+
+    it('does not rotate the sender key to a held identity', async () => {
+      let ratchet: (() => Promise<void>) | null = null
+      const orig = globalThis.setInterval.bind(globalThis)
+      const spy = vi.spyOn(globalThis, 'setInterval').mockImplementation(
+        (fn: TimerHandler, delay?: number, ...args: unknown[]) => {
+          if (delay === 2 * 60 * 1000) ratchet = fn as () => Promise<void>
+          return orig(fn, delay, ...args)
+        },
+      )
+      try {
+        const t = await setup()
+        await act(async () => { await t.result.current.onPeerJoined('peer-1') })
+        await t.receive(await publicKeyFrom('peer-1'))
+        await act(async () => { await t.result.current.onPeerLeft('peer-1') })
+        await act(async () => { await t.result.current.onPeerJoined('peer-1') })
+        await t.receive(await publicKeyFrom('peer-1', await t.otherIdentity()))
+        const before = t.keysTo('peer-1').length
+
+        await act(async () => { await ratchet!() })
+
+        expect(t.keysTo('peer-1')).toHaveLength(before)
+      } finally { spy.mockRestore() }
+    })
+
+    it('holds the identity of a peer that left and came back with another one', async () => {
+      const t = await setup()
+      await act(async () => { await t.result.current.onPeerJoined('peer-1') })
+      await t.receive(await publicKeyFrom('peer-1'))
+      await act(async () => { await t.result.current.onPeerLeft('peer-1') })
+      await act(async () => { await t.result.current.onPeerJoined('peer-1') })
+
+      await t.receive(await publicKeyFrom('peer-1', await t.otherIdentity()))
+
+      expect(t.keysTo('peer-1')).toHaveLength(1)
+      expect(t.result.current.safetyNumbers.has('peer-1')).toBe(false)
+      expect(t.result.current.identityChanges.get('peer-1')?.rejoined).toBe(true)
+    })
+
+    it('answers a peer that left and came back with the same identity', async () => {
+      const t = await setup()
+      await act(async () => { await t.result.current.onPeerJoined('peer-1') })
+      await t.receive(await publicKeyFrom('peer-1'))
+      const number = t.result.current.safetyNumbers.get('peer-1')
+      await act(async () => { await t.result.current.onPeerLeft('peer-1') })
+      await act(async () => { await t.result.current.onPeerJoined('peer-1') })
+
+      await t.receive(await publicKeyFrom('peer-1'))
+
+      expect(t.keysTo('peer-1')).toHaveLength(2)
+      expect(t.result.current.identityChanges.size).toBe(0)
+      expect(t.result.current.safetyNumbers.get('peer-1')).toBe(number)
+    })
+
+    it('sends the sender key to the new identity once it is accepted', async () => {
+      const t = await setup()
+      await act(async () => { await t.result.current.onPeerJoined('peer-1') })
+      await t.receive(await publicKeyFrom('peer-1'))
+      await act(async () => { await t.result.current.onPeerLeft('peer-1') })
+      await act(async () => { await t.result.current.onPeerJoined('peer-1') })
+      const reloaded = await t.otherIdentity()
+      await t.receive(await publicKeyFrom('peer-1', reloaded))
+      const publicKeysBefore = sentOf(t.sig, 'e2ee_public_key').length
+
+      await act(async () => { await t.result.current.acceptIdentity('peer-1') })
+      await flushAsync()
+
+      expect(t.keysTo('peer-1')).toHaveLength(2)
+      expect(sentOf(t.sig, 'e2ee_public_key').length).toBeGreaterThan(publicKeysBefore)
+      expect(t.result.current.identityChanges.size).toBe(0)
+      const raw = new Uint8Array(await crypto.subtle.exportKey('raw', reloaded.publicKey))
+      expect(t.result.current.identityFingerprints.get('peer-1')).toBe(await computeIdentityFingerprint(raw))
+
+      await t.receive(await publicKeyFrom('peer-1', reloaded))
+      expect(t.keysTo('peer-1')).toHaveLength(3)
+      expect(t.result.current.identityChanges.size).toBe(0)
+    })
+
+    it('drops the keys of the previous identity when the new one is accepted', async () => {
+      const t = await setup()
+      await act(async () => { await t.result.current.onPeerJoined('peer-1') })
+      await t.receive(await publicKeyFrom('peer-1'))
+      await t.receive(await publicKeyFrom('peer-1', await t.otherIdentity()))
+
+      await act(async () => { await t.result.current.acceptIdentity('peer-1') })
+      await flushAsync()
+
+      expect(lastWorker!.messages.some(m => m.type === 'removeKeys' && m.participantId === 'peer-1')).toBe(true)
+      expect(t.result.current.peerStates.get('peer-1')?.ready).toBe(false)
+    })
+
+    it('treats an unknown participant id as a new session', async () => {
+      const t = await setup()
+      await act(async () => { await t.result.current.onPeerJoined('peer-1') })
+      await t.receive(await publicKeyFrom('peer-1'))
+      await act(async () => { await t.result.current.onPeerJoined('peer-2') })
+      await t.receive(await publicKeyFrom('peer-2'))
+      expect(t.keysTo('peer-2')).toHaveLength(1)
+      expect(t.result.current.identityChanges.size).toBe(0)
     })
   })
 

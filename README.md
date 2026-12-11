@@ -318,11 +318,13 @@ We assume four kinds of adversary and design accordingly:
 | External attacker | Join a room they don't own; flood the SFU. | `build()` refuses to start without an auth policy; `on_rate_check` hook available. | Implement `on_authenticate` (JWT, OAuth, …) and `on_rate_check`. Terminate TLS upstream. |
 | Malicious peer | Impersonate another participant, inject media frames. | E2EE AAD binds frames to a `sender_id` (cross-sender forgery fails). | Verify safety numbers out-of-band when the threat is real. |
 | Honest-but-curious SFU operator | Read media; build a social graph. | Media is E2EE (AES-256-GCM, ECDH P-256, DH ratchet every 2 minutes). | Enable E2EE in the client. Understand metadata leakage (below). |
-| Compromised signaling / MITM | Substitute peers' E2EE public keys. | Each ECDH key is signed by a per-session ECDSA identity key; safety numbers (SHA-256 of both identity keys) are computed client-side and stay stable across rotations. | Surface safety numbers in your UI and require user verification for high-stakes calls. |
+| Compromised signaling / MITM | Substitute peers' E2EE public keys. | Each ECDH key is signed by a per-session ECDSA identity key; safety numbers (SHA-256 of both identity keys) are computed client-side and stay stable across rotations. The example client pins the first identity key seen for a participant id: a different one gets no sender key and its media stays hidden until the user accepts it. | Surface safety numbers in your UI and require user verification for high-stakes calls. Pinning only detects a change; it does not protect the first exchange (below). |
 
 ### What E2EE protects — and what it doesn't
 
 **Protected:** audio frame contents, video frame contents (apart from codec headers), chat message contents (when E2EE is enabled).
+
+**Unverified E2EE does not resist an active (malicious) signaling server.** Public keys reach the other participants through the server. A server that replaces them from the first exchange, or adds a participant of its own to the room, receives the sender keys like any other member and can decrypt the call. Identity pinning only detects a key that changes after that first exchange. The only protection is to compare safety numbers out of band, which is why the example client shows a green shield only when every participant has been verified.
 
 **Not protected** — the SFU operator can still observe:
 - the participant graph (who is in which room with whom);
@@ -336,6 +338,7 @@ We assume four kinds of adversary and design accordingly:
 - **Insider impersonation.** All peers in a room share the same symmetric `senderKey` per participant. A peer who obtains another peer's key (e.g. via a compromised endpoint) can encrypt frames that pass MAC validation. There is no per-frame signing key today; this is a deliberate design choice we may revisit.
 - **No rotation on leave.** A departing peer is not rotated out immediately: the DH ratchet every 2 minutes provides forward secrecy. At each rotation the new key is sent to every room member, media switches to it 1.5 s later, and the previous key is dropped 5 s after that.
 - **No rotation on join.** A joining peer cannot decrypt past frames (they never had the old key) but is not given a fresh key generation; rotation happens on the regular DH ratchet (every 2 minutes) instead.
+- **A page reload creates a new identity.** The identity key lives in memory for one page load, while the participant id is reused after a reload. The other participants then see an identity change for that participant: they send it nothing and its media stays hidden until each of them accepts the new identity in the banner or in the E2EE panel.
 - **E2EE is forced on in the demo.** The lobby enables it for every participant and the example server calls `require_e2ee(true)`, which only checks that each participant announced a well-formed key: the SFU cannot see whether media is encrypted.
 
 ## Load test
