@@ -88,6 +88,9 @@ pub(crate) async fn run<S: RecordingSink>(
             Some(request) = requests.recv() => controller.on_request(request).await,
             else => return,
         }
+        if controller.drained() {
+            return;
+        }
     }
 }
 
@@ -142,8 +145,12 @@ impl<S: RecordingSink> Controller<S> {
         self.notify_drained();
     }
 
+    fn drained(&self) -> bool {
+        self.closing && self.live.is_empty() && self.finalizing.is_empty()
+    }
+
     fn notify_drained(&mut self) {
-        if self.closing && self.live.is_empty() && self.finalizing.is_empty() {
+        if self.drained() {
             for done in self.drained.drain(..) {
                 let _ = done.send(());
             }

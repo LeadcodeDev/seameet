@@ -530,6 +530,28 @@ async fn shutdown_finalises_active_recordings() {
 }
 
 #[tokio::test]
+async fn controller_task_ends_once_shutdown_has_drained() {
+    let dir = TempDir::new().unwrap();
+    let server = recorded(&dir).await;
+    let mut a = Peer::join(&server).await;
+    server.start_recording(ROOM).await.unwrap();
+    started(&mut a).await;
+    let commands = server.recordings().commands.expect("recorder");
+    assert!(!commands.is_closed());
+
+    timeout(
+        Duration::from_secs(5),
+        server.run_until(std::future::ready(())),
+    )
+    .await
+    .expect("run_until did not return");
+
+    timeout(Duration::from_secs(5), commands.closed())
+        .await
+        .expect("controller still running after shutdown");
+}
+
+#[tokio::test]
 async fn last_participant_leaving_stops_and_finalises() {
     let dir = TempDir::new().unwrap();
     let server = recorded(&dir).await;
