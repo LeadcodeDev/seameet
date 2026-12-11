@@ -10,8 +10,11 @@ import { reduceConnectedApps, type ConnectedApps } from '@/lib/connectedApps'
 import { reduceRecording, isRecordingNotice, type RecordingState } from '@/lib/recording'
 import { pushRecentSpeaker } from '@/lib/roomMode'
 import { useVerification, type VerificationStatus } from '@/hooks/useVerification'
+import { appKeyStatus, parseExpectedFingerprint, type AppKeyStatus } from '@/lib/appTrust'
 
 const FATAL_ERROR_CODES = new Set([401, 403])
+
+const EXPECTED_APP_FINGERPRINT = parseExpectedFingerprint(import.meta.env.VITE_APP_IDENTITY_FINGERPRINT)
 
 interface CallContextValue {
   participantId: string
@@ -50,6 +53,14 @@ interface CallContextValue {
   /** Trust the identity key a participant or app now presents. */
   acceptPeerIdentity: (peerId: string) => void
   connectedApps: ConnectedApps
+  /** Whether a server app receives this participant's E2EE keys. */
+  appKeyAccess: (appId: string) => AppKeyStatus
+  /** True when the deployment configured the fingerprint apps must present. */
+  appFingerprintExpected: boolean
+  /** Send the E2EE keys to an app, now and at every rotation. */
+  allowAppKeys: (appId: string) => void
+  /** Keep the E2EE keys from an app. The participant stays in the call. */
+  refuseAppKeys: (appId: string) => void
   recording: RecordingState | null
   recordingNotice: string | null
   dismissRecordingNotice: () => void
@@ -200,6 +211,7 @@ export function CallProvider({ participantId, displayName, roomId, authToken, in
     roomId,
     signaling,
     joined,
+    expectedAppFingerprint: EXPECTED_APP_FINGERPRINT,
   })
 
   const verification = useVerification(e2ee.safetyNumbers)
@@ -433,6 +445,19 @@ export function CallProvider({ participantId, displayName, roomId, authToken, in
     e2eeRef.current.acceptIdentity(peerId).catch(console.error)
   }, [])
 
+  const { appAccess, identityFingerprints } = e2ee
+  const appKeyAccess = useCallback((appId: string): AppKeyStatus => appKeyStatus(
+    appAccess.get(appId) ?? 'pending', identityFingerprints.get(appId), EXPECTED_APP_FINGERPRINT,
+  ), [appAccess, identityFingerprints])
+
+  const allowAppKeys = useCallback((appId: string) => {
+    e2eeRef.current.acceptApp(appId).catch(console.error)
+  }, [])
+
+  const refuseAppKeys = useCallback((appId: string) => {
+    e2eeRef.current.refuseApp(appId)
+  }, [])
+
   const leave = useCallback(() => {
     signaling.close()
     navigate('/')
@@ -469,6 +494,10 @@ export function CallProvider({ participantId, displayName, roomId, authToken, in
     e2eeIdentityChanges: e2ee.identityChanges,
     acceptPeerIdentity,
     connectedApps,
+    appKeyAccess,
+    appFingerprintExpected: EXPECTED_APP_FINGERPRINT !== null,
+    allowAppKeys,
+    refuseAppKeys,
     recording,
     recordingNotice,
     dismissRecordingNotice,

@@ -13,6 +13,9 @@ interface MockCallValues {
   e2eeIdentityFingerprints: Map<string, string>
   e2eeIdentityChanges: Map<string, { safetyNumber: string; fingerprint: string; rejoined: boolean }>
   acceptPeerIdentity: (peerId: string) => void
+  appKeyAccess: (appId: string) => 'waiting' | 'pending' | 'mismatch' | 'accepted' | 'refused'
+  allowAppKeys: (appId: string) => void
+  refuseAppKeys: (appId: string) => void
   connectedApps: Map<string, { id: string; name: string; purpose: string }>
 }
 
@@ -38,6 +41,9 @@ function setup(overrides: Partial<MockCallValues> = {}) {
     e2eeIdentityFingerprints: new Map(),
     e2eeIdentityChanges: new Map(),
     acceptPeerIdentity: vi.fn(),
+    appKeyAccess: () => 'pending',
+    allowAppKeys: vi.fn(),
+    refuseAppKeys: vi.fn(),
     connectedApps: new Map(),
     ...overrides,
   }
@@ -196,5 +202,90 @@ describe('SafetyNumberPanel', () => {
     expect(entries).toHaveLength(1)
     expect(entries[0].textContent).toContain('page reload')
     expect(getByTestId('btn-accept-identity')).toBeTruthy()
+  })
+
+  describe('applications', () => {
+    const recorder = new Map([['a1', { id: 'a1', name: 'Recorder', purpose: 'Records the call' }]])
+
+    it('is not green while an application holds the keys, even with every participant verified', () => {
+      setup({
+        verificationStatus: () => 'verified',
+        connectedApps: recorder,
+        e2eeIdentityFingerprints: new Map([['a1', '12345 67890']]),
+        appKeyAccess: () => 'accepted',
+      })
+      const { getByTestId } = render(<SafetyNumberPanel />)
+      const indicator = getByTestId('e2ee-indicator')
+      expect(indicator.getAttribute('data-state')).toBe('apps')
+      expect(indicator.className).not.toContain('green')
+      fireEvent.click(indicator)
+      expect(getByTestId('e2ee-apps-summary').textContent).toContain('Recorder')
+      expect(getByTestId('e2ee-summary').querySelector('.text-green-400')).toBeNull()
+    })
+
+    it('stays green with a refused application', () => {
+      setup({
+        verificationStatus: () => 'verified',
+        connectedApps: recorder,
+        appKeyAccess: () => 'refused',
+      })
+      const { getByTestId } = render(<SafetyNumberPanel />)
+      expect(getByTestId('e2ee-indicator').getAttribute('data-state')).toBe('verified')
+    })
+
+    it('shows name, purpose, fingerprint and lets the participant allow or refuse', () => {
+      const allowAppKeys = vi.fn()
+      const refuseAppKeys = vi.fn()
+      setup({
+        connectedApps: recorder,
+        e2eeIdentityFingerprints: new Map([['a1', '12345 67890']]),
+        appKeyAccess: () => 'pending',
+        allowAppKeys,
+        refuseAppKeys,
+      })
+      const { getByTestId } = render(<SafetyNumberPanel />)
+      fireEvent.click(getByTestId('e2ee-indicator'))
+      const entry = getByTestId('app-safety-entry')
+      expect(entry.getAttribute('data-access')).toBe('pending')
+      expect(entry.textContent).toContain('Recorder')
+      expect(entry.textContent).toContain('Records the call')
+      expect(entry.textContent).toContain('12345 67890')
+      fireEvent.click(getByTestId('btn-app-allow'))
+      expect(allowAppKeys).toHaveBeenCalledWith('a1')
+      fireEvent.click(getByTestId('btn-app-refuse'))
+      expect(refuseAppKeys).toHaveBeenCalledWith('a1')
+    })
+
+    it('cannot allow an application before its key arrived', () => {
+      setup({ connectedApps: recorder, appKeyAccess: () => 'waiting' })
+      const { getByTestId } = render(<SafetyNumberPanel />)
+      fireEvent.click(getByTestId('e2ee-indicator'))
+      expect((getByTestId('btn-app-allow') as HTMLButtonElement).disabled).toBe(true)
+    })
+
+    it('warns about an unexpected fingerprint and offers no way to allow it', () => {
+      setup({
+        connectedApps: recorder,
+        e2eeIdentityFingerprints: new Map([['a1', '12345 67890']]),
+        appKeyAccess: () => 'mismatch',
+      })
+      const { getByTestId, queryByTestId } = render(<SafetyNumberPanel />)
+      const indicator = getByTestId('e2ee-indicator')
+      expect(indicator.getAttribute('data-state')).toBe('warning')
+      fireEvent.click(indicator)
+      expect(getByTestId('app-access').textContent).toContain('not the one configured')
+      expect(queryByTestId('btn-app-allow')).toBeNull()
+    })
+
+    it('offers to stop sharing with an accepted application', () => {
+      const refuseAppKeys = vi.fn()
+      setup({ connectedApps: recorder, appKeyAccess: () => 'accepted', refuseAppKeys })
+      const { getByTestId, queryByTestId } = render(<SafetyNumberPanel />)
+      fireEvent.click(getByTestId('e2ee-indicator'))
+      expect(queryByTestId('btn-app-allow')).toBeNull()
+      expect(getByTestId('btn-app-refuse').textContent).toBe('Stop sharing')
+      fireEvent.click(getByTestId('btn-app-refuse'))
+      expect(refuseAppKeys).toHaveBeenCalledWith('a1')
+    })
   })
 })

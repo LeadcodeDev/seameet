@@ -1,11 +1,12 @@
 import { useState, useRef, useEffect } from 'react'
 import { useCall } from '@/context/CallContext'
-import { Shield, ShieldCheck, ShieldAlert, X, Check, AlertTriangle } from 'lucide-react'
+import { Eye, Shield, ShieldCheck, ShieldAlert, X, Check, AlertTriangle } from 'lucide-react'
 
-type IndicatorState = 'warning' | 'pending' | 'unverified' | 'verified'
+type IndicatorState = 'warning' | 'apps' | 'pending' | 'unverified' | 'verified'
 
 const INDICATOR_STYLE: Record<IndicatorState, string> = {
   warning: 'bg-red-500/20 text-red-400 hover:bg-red-500/30',
+  apps: 'bg-amber-500/20 text-amber-400 hover:bg-amber-500/30',
   pending: 'bg-orange-500/20 text-orange-400 hover:bg-orange-500/30',
   unverified: 'bg-zinc-700/50 text-zinc-200 hover:bg-zinc-700',
   verified: 'bg-green-500/20 text-green-400 hover:bg-green-500/30',
@@ -13,6 +14,7 @@ const INDICATOR_STYLE: Record<IndicatorState, string> = {
 
 const INDICATOR_TITLE: Record<IndicatorState, string> = {
   warning: 'An identity key or a verified safety number has changed',
+  apps: 'Encrypted — a server application holds your keys',
   pending: 'E2EE active — some participants not yet secured',
   unverified: 'End-to-end encrypted — participants not verified',
   verified: 'End-to-end encrypted — all participants verified',
@@ -31,6 +33,9 @@ export function SafetyNumberPanel() {
     e2eeIdentityFingerprints,
     e2eeIdentityChanges,
     acceptPeerIdentity,
+    appKeyAccess,
+    allowAppKeys,
+    refuseAppKeys,
   } = useCall()
   const [open, setOpen] = useState(false)
   const panelRef = useRef<HTMLDivElement>(null)
@@ -54,9 +59,16 @@ export function SafetyNumberPanel() {
   // until that identity is accepted, and must still be listed.
   const participantIds = [...new Set([...e2eeSafetyNumbers.keys(), ...e2eeIdentityChanges.keys()])]
     .filter(id => !connectedApps.has(id))
+  const apps = [...connectedApps.values()].map(app => ({ app, access: appKeyAccess(app.id) }))
+  const appsWithKeys = apps.filter(({ access }) => access === 'accepted').map(({ app }) => app.name)
   const hasWarning = e2eeIdentityChanges.size > 0
     || [...e2eeSafetyNumbers.keys()].some(id => verificationStatus(id) === 'changed')
-  const state: IndicatorState = hasWarning ? 'warning' : !allReady ? 'pending' : allVerified ? 'verified' : 'unverified'
+    || apps.some(({ access }) => access === 'mismatch')
+  const state: IndicatorState = hasWarning ? 'warning'
+    : appsWithKeys.length > 0 ? 'apps'
+    : !allReady ? 'pending'
+    : allVerified ? 'verified'
+    : 'unverified'
 
   return (
     <div className="relative">
@@ -69,6 +81,8 @@ export function SafetyNumberPanel() {
       >
         {state === 'warning' ? (
           <AlertTriangle className="h-5 w-5" />
+        ) : state === 'apps' ? (
+          <Eye className="h-5 w-5" />
         ) : state === 'pending' ? (
           <ShieldAlert className="h-5 w-5" />
         ) : state === 'verified' ? (
@@ -97,10 +111,15 @@ export function SafetyNumberPanel() {
                   <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-orange-400" />
                   <span>Some participants not yet secured</span>
                 </>
-              ) : allVerified ? (
+              ) : allVerified && appsWithKeys.length === 0 ? (
                 <>
                   <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-green-400" />
                   <span>All participants verified and secured with AES-256-GCM</span>
+                </>
+              ) : allVerified ? (
+                <>
+                  <Shield className="h-3.5 w-3.5 shrink-0 text-zinc-300" />
+                  <span>All participants verified, encrypted with AES-256-GCM</span>
                 </>
               ) : (
                 <>
@@ -112,6 +131,15 @@ export function SafetyNumberPanel() {
                 </>
               )}
             </div>
+
+            {appsWithKeys.length > 0 && (
+              <div data-testid="e2ee-apps-summary" className="flex items-start gap-2 text-xs text-amber-400">
+                <Eye className="h-3.5 w-3.5 shrink-0" />
+                <span>
+                  A server application holds your keys and can decrypt your audio and video: {appsWithKeys.join(', ')}
+                </span>
+              </div>
+            )}
 
             {participantIds.length > 0 && (
               <div className="space-y-2">
@@ -235,19 +263,58 @@ export function SafetyNumberPanel() {
             {connectedApps.size > 0 && (
               <div className="space-y-2">
                 <h4 className="text-xs font-medium text-zinc-300">Applications</h4>
-                {[...connectedApps.values()].map(app => {
+                {apps.map(({ app, access }) => {
                   const identityChange = e2eeIdentityChanges.get(app.id)
                   return (
                     <div
                       key={app.id}
                       data-testid="app-safety-entry"
                       data-app={app.id}
-                      className={`bg-zinc-800 rounded-md p-2.5 ${identityChange ? 'ring-1 ring-red-500/60' : ''}`}
+                      data-access={access}
+                      className={`bg-zinc-800 rounded-md p-2.5 ${
+                        identityChange || access === 'mismatch' ? 'ring-1 ring-red-500/60' : ''
+                      }`}
                     >
                       <span className="text-xs font-medium text-zinc-200">{app.name}</span>
+                      <p className="text-[11px] text-zinc-400">{app.purpose}</p>
                       <p className="font-mono text-[11px] leading-relaxed text-zinc-400 select-all break-all">
                         {e2eeIdentityFingerprints.get(app.id) ?? 'Waiting for the application key…'}
                       </p>
+                      <p
+                        data-testid="app-access"
+                        className={`mt-1.5 text-[11px] ${
+                          access === 'mismatch' ? 'text-red-400' : access === 'accepted' ? 'text-amber-400' : 'text-zinc-400'
+                        }`}
+                      >
+                        {access === 'accepted' && 'Holds your keys: it can decrypt your audio and video.'}
+                        {access === 'refused' && 'Refused: it receives no key and cannot decrypt you.'}
+                        {access === 'mismatch'
+                          && 'Its fingerprint is not the one configured for this deployment. No key is sent to it.'}
+                        {(access === 'pending' || access === 'waiting') && 'Asks for your keys. Nothing is sent until you allow it.'}
+                      </p>
+                      {access !== 'mismatch' && (
+                        <div className="mt-2 flex gap-2">
+                          {access !== 'accepted' && (
+                            <button
+                              data-testid="btn-app-allow"
+                              disabled={access === 'waiting'}
+                              onClick={() => allowAppKeys(app.id)}
+                              className="text-[11px] px-2 py-1 rounded bg-zinc-700 text-zinc-200 hover:bg-zinc-600 disabled:opacity-50"
+                            >
+                              Allow
+                            </button>
+                          )}
+                          {access !== 'refused' && (
+                            <button
+                              data-testid="btn-app-refuse"
+                              onClick={() => refuseAppKeys(app.id)}
+                              className="text-[11px] px-2 py-1 rounded bg-zinc-700 text-zinc-200 hover:bg-zinc-600"
+                            >
+                              {access === 'accepted' ? 'Stop sharing' : 'Refuse'}
+                            </button>
+                          )}
+                        </div>
+                      )}
                       {identityChange && (
                         <div data-testid="identity-change" className="mt-2 space-y-1.5">
                           <p className="text-[11px] text-red-400">

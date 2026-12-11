@@ -12,6 +12,7 @@ RUN pnpm install --frozen-lockfile
 
 COPY . .
 ARG VITE_ICE_SERVERS=
+ARG VITE_APP_IDENTITY_FINGERPRINT=
 RUN pnpm run build
 
 # ---

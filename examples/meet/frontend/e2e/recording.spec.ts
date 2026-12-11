@@ -66,6 +66,10 @@ test('three participants are recorded with one decrypted track each', async ({ b
       await expect(page.locator('[data-testid="recording-banner"]')).toBeVisible({ timeout: 10_000 })
     }
     await expect(alice.locator('[data-testid="btn-record"]')).toHaveAttribute('data-recording', 'on')
+    for (const page of pages) {
+      await page.click('[data-testid="app-key-request"] [data-testid="btn-app-allow"]', { timeout: 10_000 })
+      await expect(page.locator('[data-testid="app-key-notice"][data-status="accepted"]')).toBeVisible()
+    }
 
     await alice.waitForTimeout(6000)
     await alice.click('[data-testid="btn-record"]')

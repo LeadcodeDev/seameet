@@ -19,6 +19,8 @@ import {
   IDENTITY_SIGN_PARAMS,
 } from '@/lib/e2ee-keys'
 
+import { appKeyStatus, fingerprintMatches, type AppDecision } from '@/lib/appTrust'
+
 export { publicKeySigningPayload } from '@/lib/e2ee-keys'
 
 // ── Constants ──────────────────────────────────────────────────────────
@@ -71,6 +73,9 @@ export interface UseE2EEOptions {
    *  E2eePublicKey arrives — otherwise it is dropped and the e2ee_required
    *  deadline (5s after Join) fires, kicking the participant. */
   joined: boolean
+  /** Digits of the identity fingerprint every app must present. An app with
+   *  another fingerprint never receives a key. Null or absent: no check. */
+  expectedAppFingerprint?: string | null
 }
 
 export interface UseE2EEReturn {
@@ -86,10 +91,20 @@ export interface UseE2EEReturn {
   onPeerLeft: (peerId: string) => void
   /** Notify E2EE of a new peer arrival */
   onPeerJoined: (peerId: string) => void
-  /** Start delivering our sender key to a connected app (never a WebRTC peer) */
+  /** Register a connected app (never a WebRTC peer). It receives no key
+   *  until `acceptApp`. */
   onAppAttached: (appId: string) => Promise<void>
   /** Stop delivering our sender key to a departed app */
   onAppDetached: (appId: string) => void
+  /** Decision of the participant for each attached app. */
+  appAccess: Map<string, AppDecision>
+  /** Send our sender key, and every later one, to an attached app. Ignored
+   *  until the app's key is known and while its fingerprint is not the
+   *  expected one. */
+  acceptApp: (appId: string) => Promise<void>
+  /** Never send a key to this app. After `acceptApp`, also rotates the key
+   *  the app already holds. */
+  refuseApp: (appId: string) => void
   /** Current local key ID */
   localKeyId: number
   /** Encrypt a chat message with our sender key. Returns null if E2EE not ready. */
@@ -116,7 +131,7 @@ export interface UseE2EEReturn {
 
 // ── Hook ───────────────────────────────────────────────────────────────
 
-export function useE2EE({ enabled, participantId, roomId, signaling, joined }: UseE2EEOptions): UseE2EEReturn {
+export function useE2EE({ enabled, participantId, roomId, signaling, joined, expectedAppFingerprint }: UseE2EEOptions): UseE2EEReturn {
   const workerRef = useRef<Worker | null>(null)
   // Bumping this triggers the worker-lifecycle effect to tear down the dead
   // worker and create a fresh one. Each crash increments by 1; there is no
@@ -177,6 +192,10 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
   useEffect(() => {
     joinedRef.current = joined
   }, [joined])
+  const expectedAppFingerprintRef = useRef(expectedAppFingerprint ?? null)
+  useEffect(() => {
+    expectedAppFingerprintRef.current = expectedAppFingerprint ?? null
+  }, [expectedAppFingerprint])
 
   // Mirror of e2eeNotReady kept fresh on every render so interval closures
   // don't capture a stale value.
@@ -367,6 +386,10 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
       // ready. Without this, the remote peer has our pubkey (and can send us
       // their sender key) but never receives ours — asymmetric decrypt fail.
       for (const peerId of pendingPeers) {
+        if (!roomMembersRef.current.has(peerId)) {
+          awaitingMembershipRef.current.add(peerId)
+          continue
+        }
         const sharedSecret = sharedSecretsRef.current.get(peerId)
         if (!sharedSecret || !senderKeyRawRef.current) continue
         const encrypted = await encryptSenderKey(sharedSecret, senderKeyRawRef.current)
@@ -411,8 +434,19 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
   // them; a public key from anyone else waits until they appear there.
   const roomMembersRef = useRef<Set<string>>(new Set())
   const awaitingMembershipRef = useRef<Set<string>>(new Set())
+  // Attached apps and what the participant decided for each. An app is in
+  // roomMembersRef, and so receives sender keys, only while accepted.
+  const appAccessRef = useRef<Map<string, AppDecision>>(new Map())
+  const [appAccess, setAppAccess] = useState<Map<string, AppDecision>>(new Map())
+  const ratchetRef = useRef<(() => Promise<void>) | null>(null)
+
+  const appMayReceiveKeys = useCallback((appId: string, decision: AppDecision) => appKeyStatus(
+    decision, identityFingerprintsRef.current.get(appId), expectedAppFingerprintRef.current,
+  ) === 'accepted', [])
 
   const sendSenderKeyTo = useCallback(async (peerId: string) => {
+    const appDecision = appAccessRef.current.get(peerId)
+    if (appDecision !== undefined && !appMayReceiveKeys(peerId, appDecision)) return
     if (!roomMembersRef.current.has(peerId)) {
       awaitingMembershipRef.current.add(peerId)
       console.warn(`[E2EE] sender key for ${peerId.slice(0, 8)} held until it is listed in room_status`)
@@ -435,7 +469,7 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
       encrypted_key: encrypted,
       key_id: localKeyIdRef.current,
     } as SignalingMessage)
-  }, [participantId, roomId])
+  }, [participantId, roomId, appMayReceiveKeys])
 
   useEffect(() => {
     if (!enabled || workerGeneration === 0 || !senderKeyRawRef.current) return
@@ -479,7 +513,7 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
     // every e2ee message sent on a closed socket is dropped.
     const reachable = () => signalingRef.current.state === 'open' && joinedRef.current
 
-    const interval = setInterval(async () => {
+    const ratchet = async () => {
       if (!senderKeyRawRef.current) return
       if (!reachable()) {
         console.log('[E2EE] DH ratchet skipped, signaling is not connected')
@@ -538,9 +572,26 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
       }, KEY_SWITCH_DELAY_MS)
 
       console.log(`[E2EE] DH ratchet completed, new keyId=${newKeyId}`)
-    }, 2 * 60 * 1000)
+    }
 
-    return () => clearInterval(interval)
+    // The timer and a revoked app can both ask for a rotation.
+    let rotating = false
+    const ratchetOnce = async () => {
+      if (rotating) return
+      rotating = true
+      try {
+        await ratchet()
+      } finally {
+        rotating = false
+      }
+    }
+    ratchetRef.current = ratchetOnce
+    const interval = setInterval(ratchetOnce, 2 * 60 * 1000)
+
+    return () => {
+      clearInterval(interval)
+      ratchetRef.current = null
+    }
   }, [enabled, participantId, roomId, broadcastPublicKey, sendSenderKeyTo])
 
   // ── Not-ready recovery watchdog ───────────────────────────────────
@@ -756,6 +807,10 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
     if (!enabled) return
     const held = heldIdentitiesRef.current.get(peerId)
     if (!held) return
+    if (appAccessRef.current.has(peerId)) {
+      const change = identityChangesRef.current.get(peerId)
+      if (!change || !fingerprintMatches(expectedAppFingerprintRef.current, change.fingerprint)) return
+    }
     dropIdentityChange(peerId)
     departedSincePinRef.current.delete(peerId)
     peerIdentitiesRef.current.set(peerId, held.identityKey)
@@ -889,16 +944,42 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
     // hit existing peers when a tile left mid-call. See M2 in the spec.
   }, [enabled, updatePeerStates, updateSafetyNumbers, dropIdentityChange])
 
+  const setAppDecision = useCallback((appId: string, decision: AppDecision | null) => {
+    if (decision === null) {
+      if (!appAccessRef.current.delete(appId)) return
+    } else {
+      appAccessRef.current.set(appId, decision)
+    }
+    setAppAccess(new Map(appAccessRef.current))
+  }, [])
+
   const onAppAttached = useCallback(async (appId: string) => {
     if (!enabled) return
+    awaitingMembershipRef.current.delete(appId)
+    if (!appAccessRef.current.has(appId)) setAppDecision(appId, 'pending')
+  }, [enabled, setAppDecision])
+
+  const acceptApp = useCallback(async (appId: string) => {
+    if (!enabled || !appAccessRef.current.has(appId)) return
+    if (!appMayReceiveKeys(appId, 'accepted')) return
+    setAppDecision(appId, 'accepted')
     roomMembersRef.current.add(appId)
-    if (awaitingMembershipRef.current.delete(appId)) {
-      await sendSenderKeyTo(appId)
-    }
-  }, [enabled, sendSenderKeyTo])
+    await sendSenderKeyTo(appId)
+  }, [enabled, appMayReceiveKeys, setAppDecision, sendSenderKeyTo])
+
+  const refuseApp = useCallback((appId: string) => {
+    if (!enabled) return
+    const previous = appAccessRef.current.get(appId)
+    if (previous === undefined || previous === 'refused') return
+    setAppDecision(appId, 'refused')
+    roomMembersRef.current.delete(appId)
+    // The app holds the current key: rotate so it cannot decrypt what follows.
+    if (previous === 'accepted') void ratchetRef.current?.()
+  }, [enabled, setAppDecision])
 
   const onAppDetached = useCallback((appId: string) => {
     if (!enabled) return
+    setAppDecision(appId, null)
     roomMembersRef.current.delete(appId)
     awaitingMembershipRef.current.delete(appId)
     peerPublicKeysRef.current.delete(appId)
@@ -912,7 +993,7 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
     if (identityFingerprintsRef.current.delete(appId)) {
       setIdentityFingerprints(new Map(identityFingerprintsRef.current))
     }
-  }, [enabled, updateSafetyNumbers, dropIdentityChange])
+  }, [enabled, updateSafetyNumbers, dropIdentityChange, setAppDecision])
 
   // ── Chat encryption / decryption ──────────────────────────────────
 
@@ -968,6 +1049,9 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
     onPeerJoined,
     onAppAttached,
     onAppDetached,
+    appAccess,
+    acceptApp,
+    refuseApp,
     localKeyId,
     encryptChat,
     decryptChat,

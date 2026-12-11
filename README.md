@@ -156,6 +156,10 @@ With the `system-apps` feature, the server can attach in-process apps (a recorde
 
 Each app announces an ECDH key signed by the server's system identity key. Participants send it their E2EE sender keys, and the app decrypts their media frames with a `FrameDecryptor`. Participants compare `system_identity_fingerprint()` to trust the app. Inject a stable key with `system_identity_key(...)`, otherwise a new one is generated at each start.
 
+An app can decrypt everything a participant sends, so the example client asks first. When an app is attached, each participant sees its name, purpose and fingerprint and chooses to allow or refuse it. No sender key is sent before they allow it, and later key rotations follow the same decision. A participant who refuses stays in the call; the app simply cannot decrypt them. While an app holds the keys, a notice stays on screen and the E2EE shield is not green.
+
+Set `VITE_APP_IDENTITY_FINGERPRINT` at build time to the value of `system_identity_fingerprint()` (12 groups of 5 digits, spaces optional) to pin the apps of your deployment. An app that presents another fingerprint is shown as a warning and never receives a key. This needs a stable `system_identity_key(...)` on the server. Without the variable, participants have to compare the fingerprint themselves.
+
 ```rust,ignore
 use seameet::AppSpec;
 
@@ -483,6 +487,7 @@ Build-time variables for the frontend (read by Vite, passed as `--build-arg` to 
 | Variable           | Default | Description |
 | ------------------ | ------- | ----------- |
 | `VITE_ICE_SERVERS` | empty   | JSON array of `RTCIceServer` entries, e.g. `[{"urls":"turn:turn.example.com:3478","username":"u","credential":"c"}]`. Empty means no STUN or TURN server. The value is shipped in the bundle, so any credential in it is public |
+| `VITE_APP_IDENTITY_FINGERPRINT` | empty | Fingerprint that server apps (recorder, transcriber) must present before a participant can send them E2EE keys, as returned by `system_identity_fingerprint()`. Empty means no check: participants compare the fingerprint themselves |
 
 ## Feature flags
 
