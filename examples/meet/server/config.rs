@@ -1,4 +1,5 @@
 use std::str::FromStr;
+use std::time::Duration;
 
 use uuid::Uuid;
 
@@ -47,6 +48,27 @@ pub enum ConfigError {
         "SEAMEET_HOST_TOKEN must differ from SEAMEET_AUTH_TOKEN, or every participant is host"
     )]
     HostTokenIsAuthToken,
+    #[error("{name} must be a whole number of seconds, got {value:?}")]
+    InvalidSeconds { name: &'static str, value: String },
+}
+
+pub const RECORDING_SHUTDOWN_GRACE_SECS: &str = "SEAMEET_RECORDING_SHUTDOWN_GRACE_SECS";
+
+/// How long recordings get to finalise at shutdown, from
+/// `SEAMEET_RECORDING_SHUTDOWN_GRACE_SECS`. `None` keeps the library default.
+pub fn recording_shutdown_grace(
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<Option<Duration>, ConfigError> {
+    let Some(value) = env(RECORDING_SHUTDOWN_GRACE_SECS).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    match value.trim().parse() {
+        Ok(secs) => Ok(Some(Duration::from_secs(secs))),
+        Err(_) => Err(ConfigError::InvalidSeconds {
+            name: RECORDING_SHUTDOWN_GRACE_SECS,
+            value,
+        }),
+    }
 }
 
 /// Reads the authentication settings through `env`, which returns the value
@@ -283,6 +305,26 @@ mod tests {
             Err(ConfigError::InvalidFlag {
                 name: ALLOW_UNAUTHENTICATED,
                 value: "yes please".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn recording_shutdown_grace_is_a_number_of_seconds() {
+        assert_eq!(recording_shutdown_grace(env(&[])), Ok(None));
+        assert_eq!(
+            recording_shutdown_grace(env(&[(RECORDING_SHUTDOWN_GRACE_SECS, "")])),
+            Ok(None)
+        );
+        assert_eq!(
+            recording_shutdown_grace(env(&[(RECORDING_SHUTDOWN_GRACE_SECS, "120")])),
+            Ok(Some(Duration::from_secs(120)))
+        );
+        assert_eq!(
+            recording_shutdown_grace(env(&[(RECORDING_SHUTDOWN_GRACE_SECS, "2m")])),
+            Err(ConfigError::InvalidSeconds {
+                name: RECORDING_SHUTDOWN_GRACE_SECS,
+                value: "2m".to_owned()
             })
         );
     }

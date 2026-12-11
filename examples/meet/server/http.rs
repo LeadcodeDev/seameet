@@ -5,7 +5,7 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use seameet::{Admission, ParticipantId, Role};
+use seameet::{Admission, ParticipantId, Role, ShutdownHandle};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tower_http::cors::{AllowOrigin, CorsLayer};
@@ -51,6 +51,17 @@ pub struct AppState {
     pub auth: Arc<dyn AuthProvider>,
     /// Browser origins allowed to call the HTTP API.
     pub allowed_origins: Vec<HeaderValue>,
+    /// The SFU's shutdown handle. Once shutdown is requested `/healthz`
+    /// answers 503 so that a load balancer stops sending new clients while
+    /// connections drain and recordings finalise.
+    pub shutdown: Option<ShutdownHandle>,
+}
+
+async fn healthz(State(state): State<AppState>) -> StatusCode {
+    match &state.shutdown {
+        Some(shutdown) if shutdown.is_shutdown() => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::OK,
+    }
 }
 
 /// Origins of the example frontend in development.
@@ -92,7 +103,7 @@ pub struct ParticipantDto {
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/rooms/:room_id/participants", post(create_participant))
-        .route("/healthz", get(|| async { StatusCode::OK }))
+        .route("/healthz", get(healthz))
         .layer(
             CorsLayer::new()
                 .allow_origin(AllowOrigin::list(state.allowed_origins.clone()))
@@ -235,6 +246,7 @@ mod tests {
         let app = router(AppState {
             auth: Arc::new(Fixed(AuthOutcome::Anonymous { role: Role::Member })),
             allowed_origins: parse_allowed_origins("https://meet.example.com"),
+            shutdown: None,
         });
         let request = axum::http::Request::builder()
             .method(Method::OPTIONS)
@@ -288,6 +300,7 @@ mod tests {
         let app = router(AppState {
             auth: Arc::new(Fixed(AuthOutcome::Rejected("no".to_owned()))),
             allowed_origins: Vec::new(),
+            shutdown: None,
         });
         let request = axum::http::Request::builder()
             .method(Method::GET)
@@ -296,5 +309,36 @@ mod tests {
             .unwrap();
         let response = app.oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn healthz_reports_the_drain() {
+        use tower::ServiceExt;
+        let server = seameet::SeaMeetServer::builder()
+            .without_listener()
+            .udp_port(0)
+            .allow_unauthenticated_joins()
+            .build()
+            .await
+            .unwrap();
+        let shutdown = server.shutdown_handle();
+        let app = router(AppState {
+            auth: Arc::new(Fixed(AuthOutcome::Rejected("no".to_owned()))),
+            allowed_origins: Vec::new(),
+            shutdown: Some(shutdown.clone()),
+        });
+        let status = |app: Router| async move {
+            let request = axum::http::Request::builder()
+                .method(Method::GET)
+                .uri("/healthz")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            app.oneshot(request).await.unwrap().status()
+        };
+        assert_eq!(status(app.clone()).await, StatusCode::OK);
+
+        shutdown.shutdown();
+
+        assert_eq!(status(app).await, StatusCode::SERVICE_UNAVAILABLE);
     }
 }

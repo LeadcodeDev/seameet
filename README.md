@@ -414,7 +414,7 @@ docker build -t seameet-frontend examples/meet/frontend
 docker run -p 8080:8080 seameet-frontend
 ```
 
-Both images run as a non-root user. The server image is built with the `s3` feature and checks `GET /healthz` on port 3002; recordings go to `/var/lib/meet/recordings` unless `SEAMEET_RECORDING_DIR` is set. The image sets no authentication mode: the container exits at startup unless one is passed, as `SEAMEET_ALLOW_UNAUTHENTICATED=true` does above for a local test.
+Both images run as a non-root user. The server image is built with the `s3` feature and checks `GET /healthz` on port 3002, which answers 503 once shutdown has started; recordings go to `/var/lib/meet/recordings` unless `SEAMEET_RECORDING_DIR` is set. The image sets no authentication mode: the container exits at startup unless one is passed, as `SEAMEET_ALLOW_UNAUTHENTICATED=true` does above for a local test.
 
 Environment variables for the server:
 
@@ -428,6 +428,7 @@ Environment variables for the server:
 | `SEAMEET_AUTH_TOKEN` | unset                  | Shared-secret mode: the secret is checked on `POST /rooms/:id/participants` and on the WebSocket `Join`. Ignored when JWKS is configured |
 | `SEAMEET_ALLOW_UNAUTHENTICATED` | `false`     | `true` starts the server in open mode, where anyone can join as a member. Refused together with JWKS or `SEAMEET_AUTH_TOKEN`. **With no JWKS, no `SEAMEET_AUTH_TOKEN` and this unset, the server exits at startup** |
 | `SEAMEET_HOST_TOKEN` | unset                  | Shared-secret and open modes: a participant who presents this secret joins as host. Must differ from `SEAMEET_AUTH_TOKEN`; refused with JWKS. When unset, nobody is host |
+| `SEAMEET_RECORDING_SHUTDOWN_GRACE_SECS` | `30` | Seconds given to recordings to stop and finalise after SIGTERM, apart from the 5 s given to connections. Set it below the orchestrator's termination grace period |
 | `SEAMEET_ALLOWED_ORIGINS` | local dev origins | Comma-separated browser origins allowed by CORS on the HTTP API (ports 3000 and 5173 on localhost by default) |
 | `RUST_LOG`           | `meet=info,str0m=warn` | Log filter                                                                                   |
 

@@ -18,7 +18,7 @@ use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 
 use crate::auth_jwks::JwksAuth;
-use crate::config::{auth_config, AuthConfig};
+use crate::config::{auth_config, recording_shutdown_grace, AuthConfig};
 use crate::http::{
     authorize_join, parse_allowed_origins, router, AppState, AuthOutcome, AuthProvider,
     DEFAULT_ALLOWED_ORIGINS,
@@ -294,6 +294,15 @@ async fn main() -> ExitCode {
         builder = fs_recording(builder);
     }
 
+    match recording_shutdown_grace(|name| var(name).ok()) {
+        Ok(Some(grace)) => builder = builder.recording_shutdown_grace(grace),
+        Ok(None) => {}
+        Err(error) => {
+            error!(%error, "invalid configuration, not starting");
+            return ExitCode::FAILURE;
+        }
+    }
+
     let server = builder.build().await.expect("server init");
 
     info!("HTTP → http://{http_addr}");
@@ -310,6 +319,7 @@ async fn main() -> ExitCode {
     let app = router(AppState {
         auth: auth.clone(),
         allowed_origins: parse_allowed_origins(&origins),
+        shutdown: Some(server.shutdown_handle()),
     });
     let listener = tokio::net::TcpListener::bind(http_addr)
         .await
