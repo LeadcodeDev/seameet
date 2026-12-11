@@ -15,7 +15,7 @@ import {
   computeIdentityFingerprint,
   toBase64,
   fromBase64,
-  IDENTITY_KEY_PARAMS,
+  loadOrCreateIdentityKeyPair,
   IDENTITY_SIGN_PARAMS,
 } from '@/lib/e2ee-keys'
 
@@ -301,7 +301,7 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined, exp
 
     async function genKeys() {
       if (!identityKeyPairRef.current) {
-        identityKeyPairRef.current = await crypto.subtle.generateKey(IDENTITY_KEY_PARAMS, true, ['sign', 'verify'])
+        identityKeyPairRef.current = await loadOrCreateIdentityKeyPair(participantId)
         identityPublicRawRef.current = new Uint8Array(
           await crypto.subtle.exportKey('raw', identityKeyPairRef.current.publicKey),
         )
