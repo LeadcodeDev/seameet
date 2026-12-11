@@ -6,14 +6,17 @@ use futures_util::{SinkExt, StreamExt};
 use std::net::SocketAddr;
 
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
-use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, warn};
 
 use crate::signaling::transport::{
-    ConnectionReader, IncomingConnection, TransportListener, WsSink, OUTBOUND_QUEUE_CAP,
+    Close, CloseListener, ConnectionReader, IncomingConnection, TransportListener, WsSink,
+    OUTBOUND_QUEUE_CAP,
 };
 
 /// Largest WebSocket message or frame accepted from a client, in bytes.
@@ -130,33 +133,11 @@ async fn handshake(
     };
 
     let (ws_sink, ws_stream) = ws.split();
-    let (tx, mut rx) = WsSink::channel(OUTBOUND_QUEUE_CAP);
+    let (tx, rx, closing) = WsSink::channel_with_close(OUTBOUND_QUEUE_CAP);
 
-    // Writer task: pumps from the mpsc channel into the WS sink, and
-    // periodically sends Ping frames so the read-side idle timer does
-    // not expire on live-but-quiet connections.
-    let mut sink = ws_sink;
     let writer_task = tokio::spawn(async move {
         let _permit = permit;
-        let mut ping = tokio::time::interval(PING_INTERVAL);
-        ping.tick().await;
-        loop {
-            tokio::select! {
-                maybe = rx.recv() => match maybe {
-                    Some(text) => {
-                        if sink.send(Message::Text(text)).await.is_err() {
-                            break;
-                        }
-                    }
-                    None => break,
-                },
-                _ = ping.tick() => {
-                    if sink.send(Message::Ping(Vec::new())).await.is_err() {
-                        break;
-                    }
-                }
-            }
-        }
+        write_loop(ws_sink, rx, closing).await;
     });
 
     Some(IncomingConnection {
@@ -167,6 +148,66 @@ async fn handshake(
         writer: tx.with_overflow_abort(writer_task.abort_handle()),
         writer_handle: Some(writer_task.abort_handle()),
     })
+}
+
+/// Pumps queued messages into the WebSocket and sends a Ping every
+/// [`PING_INTERVAL`] so the read-side idle timer does not expire on a
+/// live-but-quiet connection. Ends on a write error, when every sink is
+/// dropped, or after carrying out a close request.
+async fn write_loop<S>(mut sink: S, mut rx: mpsc::Receiver<String>, mut closing: CloseListener)
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    let mut ping = tokio::time::interval(PING_INTERVAL);
+    ping.tick().await;
+    loop {
+        tokio::select! {
+            biased;
+            close = closing.requested() => {
+                rx.close();
+                send_close(&mut sink, &mut rx, close).await;
+                break;
+            }
+            _ = ping.tick() => {
+                if sink.send(Message::Ping(Vec::new())).await.is_err() {
+                    break;
+                }
+            }
+            maybe = rx.recv() => match maybe {
+                Some(text) => {
+                    if sink.send(Message::Text(text)).await.is_err() {
+                        break;
+                    }
+                }
+                None => break,
+            },
+        }
+    }
+}
+
+async fn send_close<S>(sink: &mut S, rx: &mut mpsc::Receiver<String>, close: Close)
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    match close.last_message {
+        Some(text) => {
+            if sink.send(Message::Text(text)).await.is_err() {
+                return;
+            }
+        }
+        None => {
+            while let Some(text) = rx.recv().await {
+                if sink.send(Message::Text(text)).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+    let frame = CloseFrame {
+        code: CloseCode::from(close.code),
+        reason: close.reason.into(),
+    };
+    let _ = sink.send(Message::Close(Some(frame))).await;
 }
 
 impl TransportListener for WsListener {
@@ -287,6 +328,63 @@ mod tests {
         assert_eq!(reader.recv().await, None);
         assert!(started.elapsed() < Duration::from_millis(400));
         pinger.abort();
+    }
+
+    async fn written_after_close(close: Close) -> Vec<Message> {
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let server_ws =
+            tokio_tungstenite::WebSocketStream::from_raw_socket(server_io, Role::Server, None)
+                .await;
+        let mut client_ws =
+            tokio_tungstenite::WebSocketStream::from_raw_socket(client_io, Role::Client, None)
+                .await;
+        let (server_sink, _server_stream) = server_ws.split();
+        let (tx, rx, closing) = WsSink::channel_with_close(8);
+        assert!(tx.send("queued 1".into()));
+        assert!(tx.send("queued 2".into()));
+        assert!(tx.close(close));
+
+        tokio::time::timeout(Duration::from_secs(2), write_loop(server_sink, rx, closing))
+            .await
+            .expect("writer ends after the close");
+        assert!(tx.is_closed());
+
+        let mut seen = Vec::new();
+        while let Some(Ok(msg)) = client_ws.next().await {
+            let last = msg.is_close();
+            seen.push(msg);
+            if last {
+                break;
+            }
+        }
+        seen
+    }
+
+    #[tokio::test]
+    async fn close_with_a_last_message_skips_the_backlog() {
+        let seen = written_after_close(Close::new(4403, "kicked", Some("bye".into()))).await;
+        let Some((Message::Close(Some(frame)), before)) = seen.split_last() else {
+            panic!("no close frame: {seen:?}");
+        };
+        assert_eq!(before, [Message::Text("bye".into())]);
+        assert_eq!(u16::from(frame.code), 4403);
+        assert_eq!(frame.reason, "kicked");
+    }
+
+    #[tokio::test]
+    async fn close_without_a_last_message_flushes_the_queue() {
+        let seen = written_after_close(Close::new(1008, "join refused", None)).await;
+        let Some((Message::Close(Some(frame)), before)) = seen.split_last() else {
+            panic!("no close frame: {seen:?}");
+        };
+        assert_eq!(
+            before,
+            [
+                Message::Text("queued 1".into()),
+                Message::Text("queued 2".into())
+            ]
+        );
+        assert_eq!(u16::from(frame.code), 1008);
     }
 
     #[tokio::test]

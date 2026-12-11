@@ -1421,6 +1421,79 @@ pub(crate) mod tests {
             .unwrap();
     }
 
+    #[tokio::test]
+    async fn kicked_websocket_client_gets_the_reason_and_a_close_frame() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let server = SeaMeetServer::builder()
+            .ws_addr("127.0.0.1:0")
+            .udp_port(0)
+            .allow_unauthenticated_joins()
+            .build()
+            .await
+            .unwrap();
+        let addr = server.ws_local_addr().unwrap();
+        let control = server.room_control();
+        let shutdown = server.shutdown_handle();
+        let run = tokio::spawn(server.run());
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .unwrap();
+        let pid = ParticipantId::new(uuid::Uuid::from_u128(1));
+        let join = SdpMessage::Join {
+            participant: pid,
+            room_id: "r".into(),
+            display_name: None,
+            token: None,
+        };
+        ws.send(Message::Text(serde_json::to_string(&join).unwrap()))
+            .await
+            .unwrap();
+        type Ws = tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >;
+        async fn next(ws: &mut Ws) -> Message {
+            tokio::time::timeout(Duration::from_secs(2), ws.next())
+                .await
+                .expect("timed out")
+                .expect("closed without a close frame")
+                .unwrap()
+        }
+        loop {
+            if let Message::Text(t) = next(&mut ws).await {
+                if let Ok(SdpMessage::Ready { .. }) = serde_json::from_str(&t) {
+                    break;
+                }
+            }
+        }
+
+        assert!(control.kick("r", pid).await);
+
+        let mut last_error = None;
+        let frame = loop {
+            match next(&mut ws).await {
+                Message::Text(t) => {
+                    if let Ok(SdpMessage::Error { code, message }) = serde_json::from_str(&t) {
+                        last_error = Some((code, message));
+                    }
+                }
+                Message::Close(frame) => break frame.expect("close frame without a reason"),
+                _ => {}
+            }
+        };
+        assert_eq!(last_error, Some((403, "kicked".to_owned())));
+        assert_eq!(u16::from(frame.code), 4403);
+        assert_eq!(frame.reason, "kicked");
+
+        shutdown.shutdown();
+        tokio::time::timeout(Duration::from_secs(2), run)
+            .await
+            .expect("run did not return")
+            .unwrap();
+    }
+
     fn join_room(server: &SeaMeetServer, id: u128) -> mpsc::Receiver<String> {
         let handler = server.connection_handler();
         let (conn, in_tx, out_rx) = mock_connection();

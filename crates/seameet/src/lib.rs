@@ -82,7 +82,9 @@ pub use crate::signaling::SdpMessage;
 // ── Transport, for connections accepted by the host ─────────────────────
 
 #[cfg(feature = "sfu")]
-pub use crate::signaling::transport::{ConnectionReader, IncomingConnection, WsSink};
+pub use crate::signaling::transport::{
+    Close, CloseListener, ConnectionReader, IncomingConnection, WsSink,
+};
 
 // ── WebSocket client ────────────────────────────────────────────────────
 

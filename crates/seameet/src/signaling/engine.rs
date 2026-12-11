@@ -17,9 +17,9 @@ use crate::signaling::apps::{AppSignal, KeyAnnouncement};
 use crate::signaling::message::AppStatus;
 use crate::signaling::message::{ParticipantStatus, SdpMessage};
 use crate::signaling::recording::{RecordingAction, RecordingRequest, RoomRecordingState};
-use crate::signaling::transport::IncomingConnection;
 #[cfg(test)]
 use crate::signaling::transport::OUTBOUND_QUEUE_CAP;
+use crate::signaling::transport::{Close, IncomingConnection};
 use serde::{Deserialize, Serialize};
 
 pub use crate::signaling::transport::WsSink;
@@ -27,8 +27,18 @@ pub use crate::signaling::transport::WsSink;
 /// How long a connection may stay open without an admitted join.
 const JOIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// How long a final error is given to reach the socket before it closes.
+/// How long the writer of a transport without graceful close is given to
+/// put a final error on the wire before it is aborted.
 const CLOSE_FLUSH_DELAY: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// How long a transport may take to carry out a close request.
+const CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// WebSocket close code for a join the server refused.
+const CLOSE_POLICY_VIOLATION: u16 = 1008;
+
+/// Offset of the application close codes: `4000 + status`.
+const CLOSE_CODE_BASE: u16 = 4000;
 
 /// Messages a connection may send before its join is admitted.
 const MAX_MESSAGES_BEFORE_JOIN: u32 = 8;
@@ -1225,6 +1235,8 @@ const ID_TAKEN: &str = "participant id is taken";
 /// Why the server ends a connection that the client did not close.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Closing {
+    /// The join was refused and the reason is already queued.
+    JoinRefused,
     Unauthorized,
     IdTaken,
     Shutdown,
@@ -1243,8 +1255,9 @@ impl Closing {
         }
     }
 
-    fn error(self) -> (u16, &'static str) {
-        match self {
+    fn error(self) -> Option<(u16, &'static str)> {
+        Some(match self {
+            Self::JoinRefused => return None,
             Self::Unauthorized => (401, "unauthorized"),
             Self::IdTaken => (409, ID_TAKEN),
             Self::Shutdown => (503, SERVER_SHUTDOWN),
@@ -1252,8 +1265,44 @@ impl Closing {
             Self::RoomClosed => (410, "room closed"),
             Self::Superseded => (409, SUPERSEDED),
             Self::E2eeRequired => (403, "e2ee_required"),
-        }
+        })
     }
+}
+
+/// Tells the client why the connection ends, then closes it: with a close
+/// frame when the transport supports it, otherwise by leaving its writer a
+/// short delay before the caller aborts it.
+async fn close_connection(tx: &WsSink, closing: Closing) {
+    let (close, error) = match closing.error() {
+        Some((code, message)) => {
+            let error = serde_json::to_string(&SdpMessage::Error {
+                code,
+                message: message.to_owned(),
+            })
+            .ok();
+            (
+                Close::new(CLOSE_CODE_BASE + code, message, error.clone()),
+                error,
+            )
+        }
+        None => (
+            Close::new(CLOSE_POLICY_VIOLATION, "join refused", None),
+            None,
+        ),
+    };
+    if tx.close(close) {
+        if tokio::time::timeout(CLOSE_TIMEOUT, tx.closed())
+            .await
+            .is_err()
+        {
+            warn!("connection did not close in time, dropping it");
+        }
+        return;
+    }
+    if let Some(json) = error {
+        let _ = tx.send(json);
+    }
+    tokio::time::sleep(CLOSE_FLUSH_DELAY).await;
 }
 
 /// Ends a connection's membership when the connection ends for any reason,
@@ -1560,8 +1609,7 @@ pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
                         .is_some_and(|member| member.sink.same_channel(&tx));
                 if !admitted {
                     warn!(participant = %pid, room = room_id, "join not admitted, closing connection");
-                    tokio::time::sleep(CLOSE_FLUSH_DELAY).await;
-                    break None;
+                    break Some(Closing::JoinRefused);
                 }
 
                 joined_room = room_id.clone();
@@ -1649,12 +1697,8 @@ pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
     };
 
     if let Some(closing) = closing {
-        let (code, message) = closing.error();
-        warn!(participant = ?participant_id, reason = message, "closing connection");
-        send_error(&tx, code, message);
-        // Lets the writer task put the error on the wire before it is
-        // aborted below.
-        tokio::time::sleep(CLOSE_FLUSH_DELAY).await;
+        warn!(participant = ?participant_id, reason = ?closing, "closing connection");
+        close_connection(&tx, closing).await;
     }
 
     if let Some(cleanup) = guard.release() {
