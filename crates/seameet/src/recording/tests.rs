@@ -519,7 +519,8 @@ async fn shutdown_finalises_active_recordings() {
         server.run_until(std::future::ready(())),
     )
     .await
-    .expect("run_until did not return");
+    .expect("run_until did not return")
+    .unwrap();
 
     assert_eq!(manifest(dir.path(), id).status, ManifestStatus::Complete);
     assert!(matches!(

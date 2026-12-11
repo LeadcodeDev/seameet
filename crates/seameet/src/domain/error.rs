@@ -30,6 +30,9 @@ pub enum SeaMeetError {
 
     #[error("invalid configuration: {0}")]
     Config(String),
+
+    #[error("media error: {0}")]
+    Media(String),
 }
 
 #[cfg(test)]

@@ -33,7 +33,7 @@ use str0m::net::Protocol;
 use str0m::{Candidate, Output, RtcConfig};
 use tap::{room_tap, TapRegistry};
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, oneshot, RwLock};
+use tokio::sync::{mpsc, oneshot, watch, RwLock};
 use tracing::{debug, error, info, warn};
 
 // ── Configuration ─────────────────────────────────────────────────────
@@ -130,10 +130,33 @@ pub struct SfuServer {
     public_ip: Option<std::net::IpAddr>,
     allow_private_ice: bool,
     reader_abort: tokio::task::AbortHandle,
+    /// Set to true when the UDP reader ends without being asked to.
+    reader_stopped: watch::Sender<bool>,
     media_tasks: std::sync::Mutex<tokio::task::JoinSet<()>>,
     taps: TapRegistry,
     signaling: Arc<RwLock<SignalingState>>,
     counters: Arc<Counters>,
+}
+
+/// Reports a UDP reader that ended on its own: every room loses its media
+/// when it does. A reader aborted by `shutdown` is not reported.
+fn watch_reader(reader: tokio::task::JoinHandle<()>, stopped: watch::Sender<bool>) {
+    tokio::spawn(async move {
+        match reader.await {
+            Err(e) if e.is_cancelled() => return,
+            Err(e) => error!(error = %e, "UDP reader panicked, media is down for every room"),
+            Ok(()) => error!("UDP reader returned, media is down for every room"),
+        }
+        stopped.send_replace(true);
+    });
+}
+
+fn log_task_panic(ended: Result<(), tokio::task::JoinError>) {
+    if let Err(e) = ended {
+        if e.is_panic() {
+            error!(error = %e, "media task panicked");
+        }
+    }
 }
 
 impl SfuServer {
@@ -164,6 +187,9 @@ impl SfuServer {
             Arc::clone(&all_peers),
             Arc::clone(&routes),
         ));
+        let reader_abort = reader.abort_handle();
+        let reader_stopped = watch::Sender::new(false);
+        watch_reader(reader, reader_stopped.clone());
 
         Ok(Arc::new(Self {
             rooms: Arc::new(RwLock::new(HashMap::new())),
@@ -177,7 +203,8 @@ impl SfuServer {
             host_ip,
             public_ip: config.public_ip,
             allow_private_ice: config.allow_private_ice_candidates,
-            reader_abort: reader.abort_handle(),
+            reader_abort,
+            reader_stopped,
             media_tasks: std::sync::Mutex::new(tokio::task::JoinSet::new()),
             taps: TapRegistry::default(),
             signaling: Arc::new(RwLock::new(SignalingState::new())),
@@ -192,6 +219,20 @@ impl SfuServer {
 
     pub(crate) fn counters(&self) -> &Counters {
         &self.counters
+    }
+
+    /// Resolves when the UDP reader ended without being asked to. Never
+    /// resolves otherwise.
+    pub(crate) async fn reader_stopped(&self) {
+        let mut stopped = self.reader_stopped.subscribe();
+        if stopped.wait_for(|stopped| *stopped).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn report_reader_stopped(&self) {
+        self.reader_stopped.send_replace(true);
     }
 
     pub(crate) fn shutdown(&self) {
@@ -216,7 +257,9 @@ impl SfuServer {
         F: std::future::Future<Output = ()> + Send + 'static,
     {
         let mut tasks = self.media_tasks.lock().unwrap_or_else(|e| e.into_inner());
-        while tasks.try_join_next().is_some() {}
+        while let Some(ended) = tasks.try_join_next() {
+            log_task_panic(ended);
+        }
         tasks.spawn(fut);
     }
 
@@ -225,7 +268,9 @@ impl SfuServer {
         F: std::future::Future<Output = MediaExit> + Send + 'static,
     {
         let mut tasks = self.media_tasks.lock().unwrap_or_else(|e| e.into_inner());
-        while tasks.try_join_next().is_some() {}
+        while let Some(ended) = tasks.try_join_next() {
+            log_task_panic(ended);
+        }
         tasks.spawn(async move {
             let mut guard = guard;
             if let MediaExit::PathLost(ws_tx) = fut.await {
@@ -1138,6 +1183,7 @@ mod tests {
                 public_ip: None,
                 allow_private_ice: false,
                 reader_abort: tokio::spawn(std::future::pending::<()>()).abort_handle(),
+                reader_stopped: watch::Sender::new(false),
                 media_tasks: std::sync::Mutex::new(tokio::task::JoinSet::new()),
                 taps: TapRegistry::default(),
                 signaling: Arc::new(RwLock::new(SignalingState::new())),

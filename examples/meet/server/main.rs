@@ -307,9 +307,13 @@ async fn main() {
     });
 
     // ── Run SFU until shutdown ─────────────────────────────────────────
-    server.run_until(shutdown_signal()).await;
+    let stopped = server.run_until(shutdown_signal()).await;
 
     http_handle.abort();
+    if let Err(e) = stopped {
+        tracing::error!(error = %e, "server stopped on a failure");
+        std::process::exit(1);
+    }
 }
 
 async fn shutdown_signal() {

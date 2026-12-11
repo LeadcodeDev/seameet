@@ -896,7 +896,8 @@ impl SeaMeetServer {
     }
 
     /// Run the accept loop until [`ShutdownHandle::shutdown`] is called.
-    pub async fn run(self) {
+    /// See [`Self::run_until`] for the error.
+    pub async fn run(self) -> Result<(), SeaMeetError> {
         self.run_until(std::future::pending()).await
     }
 
@@ -906,8 +907,16 @@ impl SeaMeetServer {
     /// after the shutdown grace period, and recordings are stopped and
     /// finalised within the recording shutdown grace period. Then the SFU
     /// media tasks and the UDP reader are stopped.
-    pub async fn run_until<F: Future<Output = ()>>(mut self, signal: F) {
+    ///
+    /// The server also stops, in the same way, when the task that reads the
+    /// UDP media socket ends on its own: no room has media without it. The
+    /// call then returns [`SeaMeetError::Media`].
+    pub async fn run_until<F: Future<Output = ()>>(
+        mut self,
+        signal: F,
+    ) -> Result<(), SeaMeetError> {
         let mut tasks: JoinSet<()> = JoinSet::new();
+        let mut media_down = false;
         tokio::pin!(signal);
         loop {
             while let Some(ended) = tasks.try_join_next() {
@@ -922,6 +931,10 @@ impl SeaMeetServer {
             tokio::select! {
                 _ = &mut signal => break,
                 _ = self.shutdown.wait() => break,
+                _ = self.handler.hooks.inner.reader_stopped() => {
+                    media_down = true;
+                    break;
+                }
                 conn = accepted => match conn {
                     Some(conn) => {
                         let handler = self.handler.clone();
@@ -974,6 +987,12 @@ impl SeaMeetServer {
         #[cfg(not(feature = "recording"))]
         connections.await;
         self.handler.hooks.inner.shutdown();
+        if media_down {
+            return Err(SeaMeetError::Media(
+                "the UDP reader task ended, the server was stopped".to_owned(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -1125,6 +1144,7 @@ pub(crate) mod tests {
         tokio::time::timeout(Duration::from_secs(1), run)
             .await
             .expect("run_until did not return")
+            .unwrap()
             .unwrap();
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
@@ -1158,7 +1178,8 @@ pub(crate) mod tests {
             server.run_until(std::future::ready(())),
         )
         .await
-        .expect("run_until did not return");
+        .expect("run_until did not return")
+        .unwrap();
     }
 
     #[tokio::test]
@@ -1372,7 +1393,8 @@ pub(crate) mod tests {
             server.run_until(std::future::ready(())),
         )
         .await
-        .expect("run_until did not return");
+        .expect("run_until did not return")
+        .unwrap();
 
         let mut closed_with = None;
         while let Some(raw) = out_rx.recv().await {
@@ -1413,6 +1435,7 @@ pub(crate) mod tests {
         tokio::time::timeout(Duration::from_secs(1), run)
             .await
             .expect("run did not return")
+            .unwrap()
             .unwrap();
     }
 
@@ -1470,6 +1493,7 @@ pub(crate) mod tests {
         tokio::time::timeout(Duration::from_secs(1), run)
             .await
             .expect("run did not return")
+            .unwrap()
             .unwrap();
     }
 
@@ -1543,6 +1567,7 @@ pub(crate) mod tests {
         tokio::time::timeout(Duration::from_secs(2), run)
             .await
             .expect("run did not return")
+            .unwrap()
             .unwrap();
     }
 
@@ -1612,7 +1637,8 @@ pub(crate) mod tests {
             server.run_until(std::future::ready(())),
         )
         .await
-        .expect("run_until did not return");
+        .expect("run_until did not return")
+        .unwrap();
 
         let raw = std::fs::read(stored).unwrap();
         let manifest: serde_json::Value = serde_json::from_slice(&raw).unwrap();
@@ -1635,6 +1661,28 @@ pub(crate) mod tests {
             stored_status_after_shutdown(Duration::from_millis(100)).await,
             "recording"
         );
+    }
+
+    #[tokio::test]
+    async fn dead_udp_reader_stops_the_server_with_an_error() {
+        let server = unbound().build().await.unwrap();
+        let shutdown = server.shutdown_handle();
+        let mut peer = join_room(&server, 1);
+        wait_for_ids(&server, "r", &[1]).await;
+        let sfu = Arc::clone(&server.handler.hooks.inner);
+        let run = tokio::spawn(server.run());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!run.is_finished());
+
+        sfu.report_reader_stopped();
+
+        let stopped = tokio::time::timeout(Duration::from_secs(2), run)
+            .await
+            .expect("run did not return")
+            .unwrap();
+        assert!(matches!(stopped, Err(SeaMeetError::Media(_))));
+        assert!(shutdown.is_shutdown());
+        assert_eq!(next_error(&mut peer).await, 503);
     }
 
     fn lifecycle(events: &mut broadcast::Receiver<ServerEvent>) -> Vec<String> {

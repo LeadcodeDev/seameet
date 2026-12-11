@@ -26,7 +26,7 @@
 //!     })
 //!     .build()
 //!     .await?;
-//! server.run().await;
+//! server.run().await?;
 //! # Ok(())
 //! # }
 //! ```

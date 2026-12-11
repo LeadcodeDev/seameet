@@ -113,7 +113,7 @@ async fn main() {
         }
     });
 
-    server.run().await;
+    server.run().await.expect("server stopped on a failure");
 }
 ```
 
