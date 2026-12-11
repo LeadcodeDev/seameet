@@ -146,6 +146,10 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
 
   const signalingRef = useRef(signaling)
   signalingRef.current = signaling
+  const joinedRef = useRef(joined)
+  useEffect(() => {
+    joinedRef.current = joined
+  }, [joined])
 
   // Mirror of e2eeNotReady kept fresh on every render so interval closures
   // don't capture a stale value.
@@ -295,6 +299,15 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
     if (broadcastedRef.current) return
     broadcastedRef.current = true
 
+    // After a reconnect the room may have missed a key sent while the socket
+    // was down. The secrets are read now: the `ready` that follows the join
+    // drops every peer before they would be read again.
+    const knownMembers: Array<[string, CryptoKey]> = []
+    for (const peerId of roomMembersRef.current) {
+      const secret = sharedSecretsRef.current.get(peerId)
+      if (secret) knownMembers.push([peerId, secret])
+    }
+
     async function broadcast() {
       // Derive shared secrets for any pubkeys received before keys were ready.
       // The handleMessage callback stored them in peerPublicKeysRef but couldn't
@@ -329,6 +342,19 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
       for (const peerId of pendingPeers) {
         const sharedSecret = sharedSecretsRef.current.get(peerId)
         if (!sharedSecret || !senderKeyRawRef.current) continue
+        const encrypted = await encryptSenderKey(sharedSecret, senderKeyRawRef.current)
+        signalingRef.current.send({
+          type: 'e2ee_sender_key',
+          from: participantId,
+          to: peerId,
+          room_id: roomId,
+          encrypted_key: encrypted,
+          key_id: localKeyIdRef.current,
+        } as SignalingMessage)
+      }
+
+      for (const [peerId, sharedSecret] of knownMembers) {
+        if (pendingPeers.includes(peerId) || !senderKeyRawRef.current) continue
         const encrypted = await encryptSenderKey(sharedSecret, senderKeyRawRef.current)
         signalingRef.current.send({
           type: 'e2ee_sender_key',
@@ -422,8 +448,16 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
 
   useEffect(() => {
     if (!enabled) return
+    // A key rotated while the room cannot be reached is never delivered:
+    // every e2ee message sent on a closed socket is dropped.
+    const reachable = () => signalingRef.current.state === 'open' && joinedRef.current
+
     const interval = setInterval(async () => {
       if (!senderKeyRawRef.current) return
+      if (!reachable()) {
+        console.log('[E2EE] DH ratchet skipped, signaling is not connected')
+        return
+      }
 
       // 1. Fresh ECDH keypair and fresh random sender key (PCS).
       const newKeyPair = await generateECDHKeyPair()
@@ -436,6 +470,7 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined }: U
       for (const [peerId, peerPubKey] of peerPublicKeysRef.current) {
         newSecrets.set(peerId, await deriveSharedSecret(newKeyPair.privateKey, peerPubKey))
       }
+      if (!reachable()) return
       ecdhKeyPairRef.current = newKeyPair
       sharedSecretsRef.current = newSecrets
       senderKeyRawRef.current = newSenderKey

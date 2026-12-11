@@ -110,6 +110,21 @@ async function waitForLocalPublicKey(sig: { sent: unknown[] }): Promise<any> {
   return undefined
 }
 
+type Sent = { type: string; from?: string; to?: string; key_id?: number }
+
+function sentOf(sig: { sent: unknown[] }, type: string): Sent[] {
+  return (sig.sent as Sent[]).filter(m => m.type === type)
+}
+
+async function publicKeyFrom(from: string, identity?: CryptoKeyPair) {
+  return {
+    type: 'e2ee_public_key' as const,
+    from,
+    room_id: 'room-1',
+    ...(await signedPublicKey(from, await freshEcdhPublicKey(), identity)),
+  }
+}
+
 async function flushAsync(): Promise<void> {
   await act(async () => {
     await new Promise(r => setTimeout(r, 50))
@@ -595,6 +610,97 @@ describe('useE2EE', () => {
     } finally {
       setIntervalSpy.mockRestore()
     }
+  })
+
+  describe('signaling outage', () => {
+    type Props = { state: 'connecting' | 'open' | 'closed'; joined: boolean }
+
+    async function setup() {
+      const sig = createSignaling()
+      let ratchet: (() => Promise<void>) | null = null
+      const orig = globalThis.setInterval.bind(globalThis)
+      const spy = vi.spyOn(globalThis, 'setInterval').mockImplementation(
+        (fn: TimerHandler, delay?: number, ...args: unknown[]) => {
+          if (delay === 2 * 60 * 1000) ratchet = fn as () => Promise<void>
+          return orig(fn, delay, ...args)
+        },
+      )
+      let view: ReturnType<typeof renderHook<ReturnType<typeof useE2EE>, Props>> | null = null
+      await act(async () => {
+        view = renderHook(
+          (props: Props) => useE2EE(defaultOptions({
+            signaling: { ...sig, state: props.state } as unknown as UseE2EEOptions['signaling'],
+            joined: props.joined,
+          })),
+          { initialProps: { state: 'open', joined: true } },
+        )
+      })
+      await flushAsync()
+      await act(async () => {
+        await view!.result.current.onPeerJoined('peer-1')
+        await view!.result.current.handleMessage(await publicKeyFrom('peer-1'))
+      })
+      await flushAsync()
+      const set = async (props: Props) => {
+        await act(async () => { view!.rerender(props) })
+        await flushAsync()
+      }
+      const keysToPeer = () => sentOf(sig, 'e2ee_sender_key').filter(m => m.to === 'peer-1')
+      return { sig, view: view!, ratchet: () => ratchet!, spy, set, keysToPeer }
+    }
+
+    it('does not rotate the key while the socket is closed', async () => {
+      const t = await setup()
+      try {
+        await t.set({ state: 'closed', joined: false })
+        const sentBefore = t.sig.sent.length
+        const setKeysBefore = lastWorker!.messages.filter(m => m.type === 'setKey').length
+
+        await act(async () => { await t.ratchet()() })
+        await act(async () => { await new Promise(r => setTimeout(r, KEY_SWITCH_DELAY_MS + 100)) })
+
+        expect(t.view.result.current.localKeyId).toBe(0)
+        expect(t.sig.sent).toHaveLength(sentBefore)
+        expect(lastWorker!.messages.filter(m => m.type === 'setKey')).toHaveLength(setKeysBefore)
+      } finally { t.spy.mockRestore() }
+    })
+
+    it('does not rotate the key before the room is joined again', async () => {
+      const t = await setup()
+      try {
+        await t.set({ state: 'closed', joined: false })
+        await t.set({ state: 'open', joined: false })
+        await act(async () => { await t.ratchet()() })
+        expect(t.view.result.current.localKeyId).toBe(0)
+        expect(sentOf(t.sig, 'e2ee_key_rotation')).toHaveLength(0)
+      } finally { t.spy.mockRestore() }
+    })
+
+    it('sends the current keys again after a reconnect', async () => {
+      const t = await setup()
+      try {
+        expect(t.keysToPeer()).toHaveLength(1)
+        const publicKeysBefore = sentOf(t.sig, 'e2ee_public_key').length
+
+        await t.set({ state: 'closed', joined: false })
+        await t.set({ state: 'open', joined: true })
+
+        expect(sentOf(t.sig, 'e2ee_public_key')).toHaveLength(publicKeysBefore + 1)
+        expect(t.keysToPeer()).toHaveLength(2)
+        expect(t.keysToPeer()[1].key_id).toBe(t.view.result.current.localKeyId)
+      } finally { t.spy.mockRestore() }
+    })
+
+    it('rotates again once the room is joined', async () => {
+      const t = await setup()
+      try {
+        await t.set({ state: 'closed', joined: false })
+        await t.set({ state: 'open', joined: true })
+        await act(async () => { await t.ratchet()() })
+        expect(t.view.result.current.localKeyId).toBe(1)
+        expect(t.keysToPeer().at(-1)!.key_id).toBe(1)
+      } finally { t.spy.mockRestore() }
+    })
   })
 
   it('re-broadcasts our public key to recover a peer stuck not-ready (D-INV-2)', async () => {
