@@ -8,14 +8,20 @@ const JWKS_URL: &str = "SEAMEET_JWKS_URL";
 const OIDC_ISSUER: &str = "SEAMEET_OIDC_ISSUER";
 const OIDC_AUDIENCE: &str = "SEAMEET_OIDC_AUDIENCE";
 const AUTH_TOKEN: &str = "SEAMEET_AUTH_TOKEN";
+const HOST_TOKEN: &str = "SEAMEET_HOST_TOKEN";
 const ALLOW_UNAUTHENTICATED: &str = "SEAMEET_ALLOW_UNAUTHENTICATED";
 
 /// How joins are authenticated, as configured by the environment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthConfig {
     Jwks(JwksConfig),
-    SharedSecret { token: String },
-    Open,
+    SharedSecret {
+        token: String,
+        host_token: Option<String>,
+    },
+    Open {
+        host_token: Option<String>,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -32,6 +38,15 @@ pub enum ConfigError {
     OpenWithAuthentication(&'static str),
     #[error("{name} must be `true` or `false`, got {value:?}")]
     InvalidFlag { name: &'static str, value: String },
+    #[error(
+        "SEAMEET_HOST_TOKEN is not used with JWKS: grant the host role with the \
+         seameet_role and seameet_room claims and unset it"
+    )]
+    HostTokenWithJwks,
+    #[error(
+        "SEAMEET_HOST_TOKEN must differ from SEAMEET_AUTH_TOKEN, or every participant is host"
+    )]
+    HostTokenIsAuthToken,
 }
 
 /// Reads the authentication settings through `env`, which returns the value
@@ -41,6 +56,9 @@ pub enum ConfigError {
 /// `SEAMEET_OIDC_AUDIENCE` together and takes precedence over
 /// `SEAMEET_AUTH_TOKEN`. Without either, the server only starts when
 /// `SEAMEET_ALLOW_UNAUTHENTICATED` is true.
+///
+/// `SEAMEET_HOST_TOKEN` is the bearer that grants the host role in the
+/// shared-secret and open modes. JWKS tokens carry the role themselves.
 pub fn auth_config(env: impl Fn(&str) -> Option<String>) -> Result<AuthConfig, ConfigError> {
     let get = |name: &str| env(name).filter(|value| !value.trim().is_empty());
 
@@ -70,13 +88,18 @@ pub fn auth_config(env: impl Fn(&str) -> Option<String>) -> Result<AuthConfig, C
     };
 
     let token = get(AUTH_TOKEN);
+    let host_token = get(HOST_TOKEN);
     let open = flag(get(ALLOW_UNAUTHENTICATED), ALLOW_UNAUTHENTICATED)?;
     match (jwks, token, open) {
         (Some(_), _, true) => Err(ConfigError::OpenWithAuthentication(JWKS_URL)),
         (None, Some(_), true) => Err(ConfigError::OpenWithAuthentication(AUTH_TOKEN)),
+        (Some(_), _, false) if host_token.is_some() => Err(ConfigError::HostTokenWithJwks),
         (Some(jwks), _, false) => Ok(AuthConfig::Jwks(jwks)),
-        (None, Some(token), false) => Ok(AuthConfig::SharedSecret { token }),
-        (None, None, true) => Ok(AuthConfig::Open),
+        (None, Some(token), false) if host_token.as_ref() == Some(&token) => {
+            Err(ConfigError::HostTokenIsAuthToken)
+        }
+        (None, Some(token), false) => Ok(AuthConfig::SharedSecret { token, host_token }),
+        (None, None, true) => Ok(AuthConfig::Open { host_token }),
         (None, None, false) => Err(ConfigError::NoAuthentication),
     }
 }
@@ -180,8 +203,56 @@ mod tests {
         assert_eq!(
             auth_config(env(&[(AUTH_TOKEN, "s3cret")])),
             Ok(AuthConfig::SharedSecret {
-                token: "s3cret".to_owned()
+                token: "s3cret".to_owned(),
+                host_token: None
             })
+        );
+    }
+
+    #[test]
+    fn host_token_is_kept_in_shared_secret_and_open_modes() {
+        assert_eq!(
+            auth_config(env(&[(AUTH_TOKEN, "s3cret"), (HOST_TOKEN, "h0st")])),
+            Ok(AuthConfig::SharedSecret {
+                token: "s3cret".to_owned(),
+                host_token: Some("h0st".to_owned())
+            })
+        );
+        assert_eq!(
+            auth_config(env(&[
+                (ALLOW_UNAUTHENTICATED, "true"),
+                (HOST_TOKEN, "h0st")
+            ])),
+            Ok(AuthConfig::Open {
+                host_token: Some("h0st".to_owned())
+            })
+        );
+        assert_eq!(
+            auth_config(env(&[(ALLOW_UNAUTHENTICATED, "true"), (HOST_TOKEN, "")])),
+            Ok(AuthConfig::Open { host_token: None })
+        );
+    }
+
+    #[test]
+    fn host_token_equal_to_the_shared_secret_is_refused() {
+        assert_eq!(
+            auth_config(env(&[(AUTH_TOKEN, "s3cret"), (HOST_TOKEN, "s3cret")])),
+            Err(ConfigError::HostTokenIsAuthToken)
+        );
+    }
+
+    #[test]
+    fn host_token_is_refused_with_jwks() {
+        let mut vars = JWKS.to_vec();
+        vars.push((HOST_TOKEN, "h0st"));
+        assert_eq!(auth_config(env(&vars)), Err(ConfigError::HostTokenWithJwks));
+    }
+
+    #[test]
+    fn host_token_alone_is_not_an_auth_mode() {
+        assert_eq!(
+            auth_config(env(&[(HOST_TOKEN, "h0st")])),
+            Err(ConfigError::NoAuthentication)
         );
     }
 
@@ -204,7 +275,7 @@ mod tests {
         for value in ["true", "TRUE", "1"] {
             assert_eq!(
                 auth_config(env(&[(ALLOW_UNAUTHENTICATED, value)])),
-                Ok(AuthConfig::Open)
+                Ok(AuthConfig::Open { host_token: None })
             );
         }
         assert_eq!(

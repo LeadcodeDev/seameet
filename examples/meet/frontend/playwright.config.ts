@@ -24,6 +24,7 @@ export default defineConfig({
         HTTP_ADDR: '0.0.0.0:3002',
         HOST_IP: '127.0.0.1',
         SEAMEET_ALLOW_UNAUTHENTICATED: 'true',
+        SEAMEET_HOST_TOKEN: 'e2e-host-token',
         SEAMEET_RECORDING_DIR: 'target/e2e-recordings',
       },
     },

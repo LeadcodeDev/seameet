@@ -29,25 +29,33 @@ const JWKS_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 const RATE_LIMIT_MSGS: u32 = 200;
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(1);
 
-/// Permissive provider for development: every request is accepted as an
-/// anonymous member, the server mints a random ParticipantId.
-struct OpenAuth;
+/// Permissive provider for development: every request is accepted as
+/// anonymous, the server mints a random ParticipantId. The bearer only
+/// matters when it is the host secret.
+struct OpenAuth {
+    host_token: Option<String>,
+}
 
 impl AuthProvider for OpenAuth {
     fn authorize(
         &self,
-        _bearer: Option<&str>,
+        bearer: Option<&str>,
         _room_id: &str,
         _display_name: Option<&str>,
     ) -> AuthOutcome {
-        AuthOutcome::Anonymous { role: Role::Member }
+        let host = bearer.is_some_and(|token| is_host_token(self.host_token.as_deref(), token));
+        AuthOutcome::Anonymous {
+            role: if host { Role::Host } else { Role::Member },
+        }
     }
 }
 
-/// Shared-secret auth: the bearer token must match `SEAMEET_AUTH_TOKEN`.
+/// Shared-secret auth: the bearer token must match `SEAMEET_AUTH_TOKEN` to
+/// join as a member, or `SEAMEET_HOST_TOKEN` to join as a host.
 /// Useful for closed deployments and local testing without a real IdP.
 struct SharedSecretAuth {
     expected: String,
+    host_token: Option<String>,
 }
 
 impl AuthProvider for SharedSecretAuth {
@@ -57,14 +65,21 @@ impl AuthProvider for SharedSecretAuth {
         _room_id: &str,
         _display_name: Option<&str>,
     ) -> AuthOutcome {
-        match bearer {
-            Some(token) if secrets_match(self.expected.as_bytes(), token.as_bytes()) => {
-                AuthOutcome::Anonymous { role: Role::Member }
-            }
-            Some(_) => AuthOutcome::Rejected("invalid token".to_owned()),
-            None => AuthOutcome::Rejected("missing token".to_owned()),
+        let Some(token) = bearer else {
+            return AuthOutcome::Rejected("missing token".to_owned());
+        };
+        let host = is_host_token(self.host_token.as_deref(), token);
+        let member = secrets_match(self.expected.as_bytes(), token.as_bytes());
+        match (host, member) {
+            (true, _) => AuthOutcome::Anonymous { role: Role::Host },
+            (false, true) => AuthOutcome::Anonymous { role: Role::Member },
+            (false, false) => AuthOutcome::Rejected("invalid token".to_owned()),
         }
     }
+}
+
+fn is_host_token(host_token: Option<&str>, bearer: &str) -> bool {
+    host_token.is_some_and(|expected| secrets_match(expected.as_bytes(), bearer.as_bytes()))
 }
 
 fn secrets_match(expected: &[u8], given: &[u8]) -> bool {
@@ -143,6 +158,14 @@ fn fs_recording(builder: SeaMeetServerBuilder) -> SeaMeetServerBuilder {
     builder.recording_sink(FsSink::new(dir))
 }
 
+fn log_host_token(set: bool) {
+    if set {
+        info!("auth: SEAMEET_HOST_TOKEN grants the host role");
+    } else {
+        warn!("SEAMEET_HOST_TOKEN not set; nobody is host and clients cannot record");
+    }
+}
+
 const DEFAULT_LOG_FILTER: &str =
     "meet=info,seameet=info,tower_http=info,str0m=warn,str0m::rtp_=error";
 
@@ -196,16 +219,21 @@ async fn main() -> ExitCode {
             Arc::clone(&arc).spawn_refresh_loop(JWKS_REFRESH_INTERVAL);
             arc
         }
-        AuthConfig::SharedSecret { token } => {
+        AuthConfig::SharedSecret { token, host_token } => {
             info!("auth: shared-secret enabled via SEAMEET_AUTH_TOKEN");
-            Arc::new(SharedSecretAuth { expected: token })
+            log_host_token(host_token.is_some());
+            Arc::new(SharedSecretAuth {
+                expected: token,
+                host_token,
+            })
         }
-        AuthConfig::Open => {
+        AuthConfig::Open { host_token } => {
             warn!(
                 "SEAMEET_ALLOW_UNAUTHENTICATED is set; running in OPEN mode. \
                  Do not expose this on a public network."
             );
-            Arc::new(OpenAuth)
+            log_host_token(host_token.is_some());
+            Arc::new(OpenAuth { host_token })
         }
     };
 
@@ -376,6 +404,7 @@ mod tests {
     fn shared_secret_auth_accepts_only_the_secret() {
         let auth = SharedSecretAuth {
             expected: "s3cret".to_owned(),
+            host_token: None,
         };
         assert!(matches!(
             auth.authorize(Some("s3cret"), "r", None),
@@ -387,16 +416,56 @@ mod tests {
         ));
     }
 
+    const MEMBER: AuthOutcome = AuthOutcome::Anonymous { role: Role::Member };
+    const HOST: AuthOutcome = AuthOutcome::Anonymous { role: Role::Host };
+
     #[test]
-    fn open_auth_admits_members_only() {
-        assert_eq!(
-            OpenAuth.authorize(None, "r", None),
-            AuthOutcome::Anonymous { role: Role::Member }
-        );
-        assert_eq!(
-            OpenAuth.authorize(Some("anything"), "r", None),
-            AuthOutcome::Anonymous { role: Role::Member }
-        );
+    fn shared_secret_auth_grants_host_to_the_host_token_only() {
+        let auth = SharedSecretAuth {
+            expected: "s3cret".to_owned(),
+            host_token: Some("h0st".to_owned()),
+        };
+        assert_eq!(auth.authorize(Some("h0st"), "r", None), HOST);
+        assert_eq!(auth.authorize(Some("s3cret"), "r", None), MEMBER);
+        assert!(matches!(
+            auth.authorize(Some("h0s"), "r", None),
+            AuthOutcome::Rejected(_)
+        ));
+        assert!(matches!(
+            auth.authorize(None, "r", None),
+            AuthOutcome::Rejected(_)
+        ));
+    }
+
+    #[test]
+    fn shared_secret_auth_without_host_token_has_no_host() {
+        let auth = SharedSecretAuth {
+            expected: "s3cret".to_owned(),
+            host_token: None,
+        };
+        assert_eq!(auth.authorize(Some("s3cret"), "r", None), MEMBER);
+        assert!(matches!(
+            auth.authorize(Some(""), "r", None),
+            AuthOutcome::Rejected(_)
+        ));
+    }
+
+    #[test]
+    fn open_auth_without_host_token_admits_members_only() {
+        let auth = OpenAuth { host_token: None };
+        assert_eq!(auth.authorize(None, "r", None), MEMBER);
+        assert_eq!(auth.authorize(Some("anything"), "r", None), MEMBER);
+        assert_eq!(auth.authorize(Some(""), "r", None), MEMBER);
+    }
+
+    #[test]
+    fn open_auth_grants_host_to_the_host_token_only() {
+        let auth = OpenAuth {
+            host_token: Some("h0st".to_owned()),
+        };
+        assert_eq!(auth.authorize(Some("h0st"), "r", None), HOST);
+        assert_eq!(auth.authorize(Some("h0sT"), "r", None), MEMBER);
+        assert_eq!(auth.authorize(None, "r", None), MEMBER);
     }
 
     #[test]

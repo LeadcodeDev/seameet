@@ -1,3 +1,5 @@
+const TOKEN_KEY = 'seameet-auth-token'
+
 /**
  * Returns the bearer credential the frontend will send to seameet (in the
  * `Authorization` header on `POST /rooms/:room_id/participants`, and as
@@ -12,9 +14,24 @@
  * The seameet server's `on_authenticate` hook receives this exact string
  * and is the place where signature/issuer/audience/exp are validated.
  *
- * The example server only checks that the token is non-empty, so this
- * stub is enough to exercise the integration contract end-to-end.
+ * This stub returns the token given in a `#token=...` URL fragment (see
+ * `rememberTokenFromUrl`), which is how the example server's
+ * `SEAMEET_AUTH_TOKEN` or `SEAMEET_HOST_TOKEN` reaches it. Without one it
+ * returns a random placeholder, enough for a server in open mode.
  */
 export async function getAuthToken(): Promise<string> {
-  return `seameet-dev-${crypto.randomUUID()}`
+  return sessionStorage.getItem(TOKEN_KEY) ?? `seameet-dev-${crypto.randomUUID()}`
+}
+
+/**
+ * Keeps the token of a `#token=...` URL fragment for this tab and removes
+ * the fragment from the address bar. A fragment is not sent to the web
+ * server, so the token stays out of its logs.
+ */
+export function rememberTokenFromUrl(): void {
+  const token = new URLSearchParams(window.location.hash.slice(1)).get('token')
+  if (!token) return
+  sessionStorage.setItem(TOKEN_KEY, token)
+  const { pathname, search } = window.location
+  window.history.replaceState(window.history.state, '', pathname + search)
 }

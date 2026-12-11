@@ -51,6 +51,8 @@ test('three participants are recorded with one decrypted track each', async ({ b
   const pages = await Promise.all(contexts.map((c) => c.newPage()))
 
   try {
+    // Matches SEAMEET_HOST_TOKEN in playwright.config.ts: Alice joins as host.
+    await pages[0].goto('/#token=e2e-host-token')
     for (let i = 0; i < names.length; i++) {
       await joinRoomWithMedia(pages[i], room, names[i], { camera: true, mic: true })
     }

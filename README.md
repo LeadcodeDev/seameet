@@ -398,7 +398,7 @@ npm run dev
 
 The server listens on `ws://localhost:3001` (signaling) and UDP port `10000` (media). The frontend dev server runs on `http://localhost:5173`.
 
-The server refuses to start until an authentication mode is configured. `SEAMEET_ALLOW_UNAUTHENTICATED=true` admits anyone and is meant for a local machine only; see the variables below for the other modes.
+The server refuses to start until an authentication mode is configured. `SEAMEET_ALLOW_UNAUTHENTICATED=true` admits anyone and is meant for a local machine only; see the variables below for the other modes, and [Authentication and roles](#authentication-and-roles) to join as host and record.
 
 ### Docker
 
@@ -427,8 +427,52 @@ Environment variables for the server:
 | `SEAMEET_PID_NAMESPACE` | built-in UUID      | JWKS mode: UUID v5 namespace used to derive the participant id from the token `sub`           |
 | `SEAMEET_AUTH_TOKEN` | unset                  | Shared-secret mode: the secret is checked on `POST /rooms/:id/participants` and on the WebSocket `Join`. Ignored when JWKS is configured |
 | `SEAMEET_ALLOW_UNAUTHENTICATED` | `false`     | `true` starts the server in open mode, where anyone can join as a member. Refused together with JWKS or `SEAMEET_AUTH_TOKEN`. **With no JWKS, no `SEAMEET_AUTH_TOKEN` and this unset, the server exits at startup** |
+| `SEAMEET_HOST_TOKEN` | unset                  | Shared-secret and open modes: a participant who presents this secret joins as host. Must differ from `SEAMEET_AUTH_TOKEN`; refused with JWKS. When unset, nobody is host |
 | `SEAMEET_ALLOWED_ORIGINS` | local dev origins | Comma-separated browser origins allowed by CORS on the HTTP API (ports 3000 and 5173 on localhost by default) |
 | `RUST_LOG`           | `meet=info,str0m=warn` | Log filter                                                                                   |
+
+#### Authentication and roles
+
+The example server runs in exactly one of three modes. A participant is a `member` unless the mode's single rule below makes them `host`. Only a host can start and stop a recording from the client, and the Record button is shown to hosts only.
+
+| Mode | Selected by | Who can join | Who is host |
+| ---- | ----------- | ------------ | ----------- |
+| JWKS (OIDC) | `SEAMEET_JWKS_URL`, `SEAMEET_OIDC_ISSUER` and `SEAMEET_OIDC_AUDIENCE` | Holders of a valid token | A token with `seameet_role: "host"` and `seameet_room` equal to the room being joined |
+| Shared secret | `SEAMEET_AUTH_TOKEN` | Whoever presents `SEAMEET_AUTH_TOKEN` or `SEAMEET_HOST_TOKEN` | Whoever presents `SEAMEET_HOST_TOKEN` |
+| Open | `SEAMEET_ALLOW_UNAUTHENTICATED=true` | Anyone | Whoever presents `SEAMEET_HOST_TOKEN` |
+
+The token is sent as `Authorization: Bearer <token>` on `POST /rooms/:id/participants` and as the `token` field of the WebSocket `join` message.
+
+**Host secret.** `SEAMEET_HOST_TOKEN` is one secret for the whole server: whoever holds it is host of every room they join, and several holders can be host of the same room. Use a long random value and give it only to people allowed to record. When one host per room matters, use JWKS, where the token names the room. The demo frontend takes its token from the URL fragment, which the browser does not send to the web server:
+
+```bash
+SEAMEET_ALLOW_UNAUTHENTICATED=true SEAMEET_HOST_TOKEN=change-me cargo run -p meet
+# host:    http://localhost:5173/#token=change-me
+# members: http://localhost:5173/
+```
+
+In shared-secret mode members open the page with `#token=<SEAMEET_AUTH_TOKEN>` in the same way. The token is kept in `sessionStorage` for the tab and removed from the address bar.
+
+**JWT claims.** In JWKS mode the token is an RS256 JWT whose header `kid` names a key of the JWKS document. `exp` is required and must be in the future; `nbf`, when present, must be in the past. `iss` and `aud` are compared with the configured issuer and audience, but a token that omits one of them is not refused for it, so have the identity provider set both. The server reads these claims:
+
+| Claim | Required | Meaning |
+| ----- | -------- | ------- |
+| `sub` | yes | Identity. The participant id is the UUID v5 of `sub` in `SEAMEET_PID_NAMESPACE`, so the same user keeps the same id across sessions, and a `join` that claims another id is refused |
+| `name` | no | Display name; it replaces the one the client sends |
+| `seameet_role` | no | `"host"` or `"member"`. Absent or any other value means member |
+| `seameet_room` | no | Room id the role applies to. `"host"` is granted only when this equals the room being joined, so a host token for one room is a member token in any other |
+
+```json
+{
+  "iss": "https://idp.example.com/realms/meet",
+  "aud": "seameet",
+  "sub": "user-42",
+  "exp": 1790000000,
+  "name": "Ada",
+  "seameet_role": "host",
+  "seameet_room": "calm-fox-k3x9q2m7p4r8t"
+}
+```
 
 Build-time variables for the frontend (read by Vite, passed as `--build-arg` to the Docker build):
 
