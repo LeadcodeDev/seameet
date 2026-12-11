@@ -511,14 +511,25 @@ impl ForwardDrops {
         Some(dropped)
     }
 
-    fn no_slot(&mut self, source: ParticipantId, discarded: bool, counters: &Counters) {
-        if self.enter(source, Lane::Slot, DropCause::NoSlot, discarded, counters) {
+    /// Returns true when `source` was not known to lack a slot.
+    fn no_slot(&mut self, source: ParticipantId, discarded: bool, counters: &Counters) -> bool {
+        let entered = self.enter(source, Lane::Slot, DropCause::NoSlot, discarded, counters);
+        if entered {
             warn!(
                 participant = %self.receiver,
                 %source,
                 "no free mids for source, its media waits for a renegotiation"
             );
         }
+        entered
+    }
+
+    /// Sources that have media for this receiver and no slot.
+    fn slotless(&self) -> usize {
+        self.streams
+            .keys()
+            .filter(|(_, lane)| *lane == Lane::Slot)
+            .count()
     }
 
     fn has_slot(&mut self, source: ParticipantId) {
@@ -533,7 +544,9 @@ impl ForwardDrops {
                 self.leave(source, lane);
             }
             Forwarded::NoScreenMid => {}
-            Forwarded::NoSlot => self.no_slot(source, true, counters),
+            Forwarded::NoSlot => {
+                self.no_slot(source, true, counters);
+            }
             Forwarded::NoTxStream(mid) => {
                 if self.enter(source, lane, DropCause::NoTxStream(mid), true, counters) {
                     warn!(
@@ -557,6 +570,77 @@ impl ForwardDrops {
 
     fn forget(&mut self, source: ParticipantId) {
         self.streams.retain(|(pid, _), _| *pid != source);
+    }
+}
+
+/// How long a `request_renegotiation` may stay unanswered before the slots
+/// it asked for are requested again.
+const SLOT_REQUEST_RETRY: Duration = Duration::from_secs(10);
+
+/// Slots asked from the client and not negotiated yet. The client adds
+/// transceivers each time it receives `request_renegotiation`, so a missing
+/// slot is asked once, however many packets find it missing, and again only
+/// when no offer brought it within `SLOT_REQUEST_RETRY`.
+#[derive(Default)]
+struct SlotRequests {
+    outstanding: u32,
+    asked_at: Option<Instant>,
+    /// The deficit may differ from the one last computed.
+    stale: bool,
+}
+
+impl SlotRequests {
+    fn deficit_changed(&mut self) {
+        self.stale = true;
+    }
+
+    /// Whether the deficit is worth computing again.
+    fn check_due(&self, now: Instant) -> bool {
+        self.stale || self.expired(now)
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        self.asked_at
+            .is_some_and(|at| now.saturating_duration_since(at) >= SLOT_REQUEST_RETRY)
+    }
+
+    /// How many slots to ask for now, given how many are missing.
+    fn ask(&mut self, deficit: u32, now: Instant) -> Option<u32> {
+        self.stale = false;
+        if self.expired(now) {
+            self.outstanding = 0;
+        }
+        let needed = deficit.saturating_sub(self.outstanding);
+        if needed == 0 {
+            return None;
+        }
+        self.asked(needed, now);
+        Some(needed)
+    }
+
+    /// Records slots requested for a deficit computed elsewhere.
+    fn asked(&mut self, slots: u32, now: Instant) {
+        self.outstanding += slots;
+        self.asked_at = Some(now);
+    }
+
+    /// A renegotiation added `pairs` audio and video mids.
+    fn renegotiated(&mut self, pairs: u32) {
+        self.outstanding = self.outstanding.saturating_sub(pairs);
+        if self.outstanding == 0 {
+            self.asked_at = None;
+        }
+        self.stale = true;
+    }
+}
+
+fn request_slots(ws_tx: &WsSink, room_id: &str, needed_slots: u32) {
+    let msg = SdpMessage::RequestRenegotiation {
+        room_id: room_id.to_owned(),
+        needed_slots,
+    };
+    if let Ok(json) = serde_json::to_string(&msg) {
+        let _ = ws_tx.send(json);
     }
 }
 
@@ -859,6 +943,7 @@ pub async fn run_media(
     let mut rtp_tx_count: u64 = 0;
     let mut pending_media: HashMap<ParticipantId, Vec<ForwardedMedia>> = HashMap::new();
     let mut forward_drops = ForwardDrops::new(pid);
+    let mut slot_requests = SlotRequests::default();
     let mut source_routes = SourceRoutes::new(routes, pid, my_gen);
     let mut announced_slots: HashMap<ParticipantId, (Mid, Mid)> = HashMap::new();
     let mut source_keyframe_pending: HashMap<ParticipantId, Instant> = HashMap::new();
@@ -1063,7 +1148,28 @@ pub async fn run_media(
                             // Buffer media while waiting for renegotiation.
                             let buf = pending_media.entry(m.source_pid).or_default();
                             let buffered = buf.len() < MEDIA_BUFFER_CAP;
-                            forward_drops.no_slot(m.source_pid, !buffered, &counters);
+                            if forward_drops.no_slot(m.source_pid, !buffered, &counters) {
+                                slot_requests.deficit_changed();
+                            }
+                            // The join-time count misses peers that joined
+                            // together: the slots are asked where one is missing.
+                            if slot_requests.check_due(m.wallclock) {
+                                let own_count = 2 + usize::from(own_screen_mid.is_some());
+                                let with_media = source_slots.len() + forward_drops.slotless();
+                                let deficit = needs_renegotiation(
+                                    &all_mids, own_count, &source_slots, with_media,
+                                )
+                                .unwrap_or(0);
+                                if let Some(needed) = slot_requests.ask(deficit, m.wallclock) {
+                                    request_slots(&ws_tx, &room_id, needed);
+                                    info!(
+                                        participant = %pid,
+                                        needed,
+                                        deficit,
+                                        "requested renegotiation for sources without a slot"
+                                    );
+                                }
+                            }
                             if buffered {
                                 buf.push(m);
                             }
@@ -1163,6 +1269,12 @@ pub async fn run_media(
                             }
                         }
 
+                        let new_of = |wanted: MediaKind| {
+                            new_mids.iter().filter(|(_, kind)| *kind == wanted).count()
+                        };
+                        let new_pairs = new_of(MediaKind::Audio).min(new_of(MediaKind::Video));
+                        slot_requests.renegotiated(u32::try_from(new_pairs).unwrap_or(u32::MAX));
+
                         info!(
                             participant = %pid,
                             existing_slots = source_slots.len(),
@@ -1197,6 +1309,7 @@ pub async fn run_media(
                                     }
                                     // Request keyframe for flushed source.
                                     if source_slots.contains_key(&source_pid) {
+                                        forward_drops.has_slot(source_pid);
                                         let p = peers.read().await;
                                         if let Some(peer) = p.get(&source_pid) {
                                             let _ = peer.cmd_tx.send(PeerCmd::RequestKeyframe);
@@ -1290,13 +1403,8 @@ pub async fn run_media(
                         if let Some(deficit) = needs_renegotiation(
                             &all_mids, own_count, &source_slots, remote_peer_count,
                         ) {
-                            let msg = SdpMessage::RequestRenegotiation {
-                                room_id: room_id.clone(),
-                                needed_slots: deficit,
-                            };
-                            if let Ok(json) = serde_json::to_string(&msg) {
-                                let _ = ws_tx.send(json);
-                            }
+                            request_slots(&ws_tx, &room_id, deficit);
+                            slot_requests.asked(deficit, Instant::now());
                             info!(
                                 participant = %pid,
                                 deficit,
@@ -4993,5 +5101,81 @@ a=mid:3\r\n";
         assert!(!routes.contains(&refused));
         assert_eq!(routes.routes_of(pid(1)), MAX_ROUTES_PER_PARTICIPANT);
         assert_eq!(counters.snapshot(0, 0).route_refusals, 1);
+    }
+
+    #[test]
+    fn missing_slots_are_asked_once_until_the_retry_delay() {
+        let t0 = Instant::now();
+        let mut requests = SlotRequests::default();
+        assert!(!requests.check_due(t0));
+
+        requests.deficit_changed();
+        assert!(requests.check_due(t0));
+        assert_eq!(requests.ask(1, t0), Some(1));
+        // Every later packet of the starved source finds nothing to do.
+        let soon = t0 + SLOT_REQUEST_RETRY - Duration::from_millis(1);
+        assert!(!requests.check_due(soon));
+        assert_eq!(requests.ask(1, soon), None);
+
+        // A second source without a slot is asked for on top of the first.
+        requests.deficit_changed();
+        assert_eq!(requests.ask(2, soon), Some(1));
+        assert_eq!(requests.outstanding, 2);
+
+        // The client never offered: the whole deficit is asked again.
+        let late = soon + SLOT_REQUEST_RETRY;
+        assert!(requests.check_due(late));
+        assert_eq!(requests.ask(2, late), Some(2));
+        assert_eq!(requests.ask(2, late), None);
+    }
+
+    #[test]
+    fn renegotiated_slots_are_no_longer_outstanding() {
+        let t0 = Instant::now();
+        let mut requests = SlotRequests::default();
+        requests.asked(2, t0);
+
+        // An offer that adds no audio and video pair answers nothing.
+        requests.renegotiated(0);
+        assert_eq!(requests.ask(2, t0), None);
+
+        requests.renegotiated(1);
+        assert!(requests.check_due(t0));
+        assert_eq!(requests.ask(1, t0), None);
+        assert_eq!(requests.ask(2, t0), Some(1));
+
+        requests.renegotiated(5);
+        assert_eq!(requests.outstanding, 0);
+        assert!(!requests.expired(t0 + SLOT_REQUEST_RETRY));
+    }
+
+    fn slot_requests(ws_rx: &mut mpsc::Receiver<String>) -> Vec<u32> {
+        let mut needed = Vec::new();
+        while let Ok(json) = ws_rx.try_recv() {
+            if let Ok(SdpMessage::RequestRenegotiation { needed_slots, .. }) =
+                serde_json::from_str(&json)
+            {
+                needed.push(needed_slots);
+            }
+        }
+        needed
+    }
+
+    #[tokio::test]
+    async fn media_without_a_slot_asks_for_one_renegotiation_per_source() {
+        let mut media = spawn_media_loop().await;
+        let (third, _third_rx) = test_peer();
+        let (fourth, _fourth_rx) = test_peer();
+        media.peers.write().await.insert(pid(3), third);
+        media.peers.write().await.insert(pid(4), fourth);
+
+        send_video(&media, pid(3), MEDIA_BUFFER_CAP + 100);
+        unrouted_reaches(&media.counters, 100).await;
+        assert_eq!(slot_requests(&mut media.ws_rx), vec![1]);
+
+        send_video(&media, pid(4), MEDIA_BUFFER_CAP + 100);
+        send_video(&media, pid(3), 100);
+        unrouted_reaches(&media.counters, 300).await;
+        assert_eq!(slot_requests(&mut media.ws_rx), vec![1]);
     }
 }

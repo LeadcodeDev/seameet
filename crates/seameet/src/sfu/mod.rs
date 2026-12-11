@@ -2412,6 +2412,159 @@ mod tests {
         assert_eq!(ctx.hooks.routes.ufrag_count(), 0);
     }
 
+    /// A client with its own `Rtc`, able to add transceivers and offer again
+    /// when the SFU sends `request_renegotiation`.
+    struct MediaClient {
+        rtc: str0m::Rtc,
+        pending: Option<str0m::change::SdpPendingOffer>,
+    }
+
+    impl MediaClient {
+        fn new() -> Self {
+            Self {
+                rtc: RtcConfig::new().build(),
+                pending: None,
+            }
+        }
+
+        /// Offers `pairs` more audio and video transceivers.
+        fn offer(&mut self, pairs: u32) -> String {
+            use str0m::media::{Direction, MediaKind};
+            let mut changes = self.rtc.sdp_api();
+            for _ in 0..pairs {
+                changes.add_media(MediaKind::Audio, Direction::SendRecv, None, None);
+                changes.add_media(MediaKind::Video, Direction::SendRecv, None, None);
+            }
+            let (offer, pending) = changes.apply().unwrap();
+            self.pending = Some(pending);
+            offer.to_sdp_string()
+        }
+
+        fn accept(&mut self, answer: &str) {
+            let answer = str0m::change::SdpAnswer::from_sdp_string(answer).unwrap();
+            let pending = self.pending.take().expect("answer without an offer");
+            self.rtc.sdp_api().accept_answer(pending, answer).unwrap();
+        }
+    }
+
+    fn send_offer(peer: &TestPeer, id: ParticipantId, room_id: &str, sdp: String) {
+        peer.send(&SdpMessage::Offer {
+            from: id,
+            to: None,
+            room_id: room_id.into(),
+            sdp,
+        });
+    }
+
+    /// Queues one video packet from `from` at `to`'s media task, as the
+    /// fan-out of `from`'s task does.
+    async fn forward_video(ctx: &TestCtx, from: ParticipantId, to: ParticipantId, seq_no: u64) {
+        let peers = ctx.hooks.all_peers.read().await;
+        let peer = peers.get(&to).expect("receiver has a media task");
+        peer.video_inflight
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let media = ForwardedMedia {
+            seq_no,
+            time: 90_000,
+            marker: true,
+            payload: vec![0u8; 100].into(),
+            is_audio: false,
+            is_screen: false,
+            source_pid: from,
+            wallclock: std::time::Instant::now(),
+            ext_vals: Arc::default(),
+        };
+        assert!(peer.cmd_tx.send(PeerCmd::Media(media)).is_ok());
+    }
+
+    /// Plays the client of `id`: answers every `request_renegotiation` with
+    /// an offer, until the sources in `expected` are all routed. Returns the
+    /// slots that were requested.
+    async fn renegotiate_until_routed(
+        peer: &mut TestPeer,
+        client: &mut MediaClient,
+        id: ParticipantId,
+        expected: &[ParticipantId],
+    ) -> Vec<u32> {
+        let mut requested = Vec::new();
+        let mut routed = HashSet::new();
+        let pump = async {
+            while !expected.iter().all(|source| routed.contains(source)) {
+                let json = peer.out_rx.recv().await.expect("connection closed");
+                match serde_json::from_str(&json).unwrap() {
+                    SdpMessage::RequestRenegotiation { needed_slots, .. } => {
+                        requested.push(needed_slots);
+                        send_offer(peer, id, "r", client.offer(needed_slots));
+                    }
+                    SdpMessage::Answer { sdp, .. } => client.accept(&sdp),
+                    SdpMessage::SourceRouted { from, .. } => {
+                        routed.insert(from);
+                    }
+                    _ => {}
+                }
+            }
+        };
+        if tokio::time::timeout(std::time::Duration::from_secs(5), pump)
+            .await
+            .is_err()
+        {
+            panic!("routed {routed:?} after requests {requested:?}, expected {expected:?}");
+        }
+        requested
+    }
+
+    #[tokio::test]
+    async fn test_joins_close_together_both_get_a_slot_at_a_full_receiver() {
+        let ctx = TestCtx::new().await;
+        let (mut a, _ha) = ctx.connect_peer();
+        let (mut b, _hb) = ctx.connect_peer();
+        let (mut c, _hc) = ctx.connect_peer();
+        let (mut d, _hd) = ctx.connect_peer();
+
+        // A pre-allocates one slot and B takes it: the room uses every slot.
+        let mut client = MediaClient::new();
+        join_plain(&mut a, pid(1), "r").await;
+        send_offer(&a, pid(1), "r", client.offer(2));
+        join_plain(&mut b, pid(2), "r").await;
+        start_media(&mut b, pid(2), "r").await;
+        forward_video(&ctx, pid(2), pid(1), 1).await;
+        let requested = renegotiate_until_routed(&mut a, &mut client, pid(1), &[pid(2)]).await;
+        assert_eq!(requested, Vec::<u32>::new());
+
+        // C and D join before either sends its offer. Both joins report the
+        // same peer count, so A is asked for C's slot only, and has
+        // negotiated it by the time D joins.
+        join_plain(&mut c, pid(3), "r").await;
+        let asked_at_join = loop {
+            let json = a.out_rx.recv().await.unwrap();
+            match serde_json::from_str(&json).unwrap() {
+                SdpMessage::RequestRenegotiation { needed_slots, .. } => break needed_slots,
+                SdpMessage::Answer { sdp, .. } => client.accept(&sdp),
+                _ => {}
+            }
+        };
+        assert_eq!(asked_at_join, 1);
+        send_offer(&a, pid(1), "r", client.offer(asked_at_join));
+        loop {
+            if let SdpMessage::Answer { sdp, .. } = a.recv().await {
+                client.accept(&sdp);
+                break;
+            }
+        }
+        join_plain(&mut d, pid(4), "r").await;
+        start_media(&mut c, pid(3), "r").await;
+        start_media(&mut d, pid(4), "r").await;
+
+        // Both send media. D finds no slot at A: many packets, one request.
+        forward_video(&ctx, pid(3), pid(1), 1).await;
+        for seq_no in 1..=200 {
+            forward_video(&ctx, pid(4), pid(1), seq_no).await;
+        }
+        let requested =
+            renegotiate_until_routed(&mut a, &mut client, pid(1), &[pid(3), pid(4)]).await;
+        assert_eq!(requested, vec![1]);
+    }
+
     /// The SFU hooks behind a policy that proves the claimed identity, so a
     /// second connection supersedes the first one.
     struct Identified(Arc<SfuServer>);
