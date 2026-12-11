@@ -649,6 +649,11 @@ pub trait SignalingHooks: Send + Sync + 'static {
         state: &Arc<RwLock<SignalingState>>,
     ) -> impl Future<Output = bool> + Send;
 
+    /// Called once the join of `pid` into `room_id` is admitted and the
+    /// member is in the room. `room_created` is true when this join created
+    /// the room.
+    fn on_joined(&self, _pid: ParticipantId, _room_id: &str, _room_created: bool) {}
+
     /// Called when a participant disconnects from all rooms.
     fn on_disconnect(
         &self,
@@ -906,6 +911,13 @@ async fn check_bound_to_connection(
 
 // ── Dispatch ────────────────────────────────────────────────────────────
 
+/// An admitted join.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Joined {
+    /// Whether the room did not exist before this join.
+    pub room_created: bool,
+}
+
 /// Dispatches a single signaling message through the engine's default logic.
 ///
 /// The `max_chat_history` parameter controls how many chat messages are
@@ -913,6 +925,8 @@ async fn check_bound_to_connection(
 /// The `max_room_members` parameter is re-checked atomically under the write
 /// lock in the `Join` branch to close the TOCTOU race with the pre-check in
 /// `run_connection`.
+///
+/// Returns `Some` when the message was a join and it was admitted.
 #[allow(clippy::too_many_arguments)]
 pub async fn dispatch(
     sdp: &SdpMessage,
@@ -923,7 +937,7 @@ pub async fn dispatch(
     state: &Arc<RwLock<SignalingState>>,
     max_chat_history: usize,
     max_room_members: usize,
-) {
+) -> Option<Joined> {
     match sdp {
         SdpMessage::Join {
             participant,
@@ -938,7 +952,7 @@ pub async fn dispatch(
             if st.claimed_by_another_connection(participant, self_tx) {
                 warn!(participant = %participant, room = %room_id, "join from a superseded connection refused");
                 send_error(self_tx, 409, SUPERSEDED);
-                return;
+                return None;
             }
 
             // Prune zombie members whose WS connection closed but whose
@@ -959,7 +973,7 @@ pub async fn dispatch(
             if st.room(room_id).is_some_and(|r| r.has_app(participant)) {
                 warn!(participant = %participant, room = %room_id, "join with an app id refused");
                 send_error(self_tx, 409, ID_TAKEN);
-                return;
+                return None;
             }
             if full {
                 warn!(participant = %participant, room = %room_id, "room full (atomic re-check)");
@@ -970,8 +984,10 @@ pub async fn dispatch(
                 if let Ok(json) = serde_json::to_string(&err) {
                     let _ = self_tx.send(json);
                 }
-                return;
+                return None;
             }
+
+            let room_created = st.room(room_id).is_none();
 
             // Collect existing peer IDs and display names *before* joining.
             let existing_peers: Vec<ParticipantId> = st
@@ -1016,6 +1032,7 @@ pub async fn dispatch(
             drop(st);
 
             info!(participant = %participant, room = room_id, "joined");
+            return Some(Joined { room_created });
         }
         SdpMessage::Leave {
             participant,
@@ -1120,12 +1137,8 @@ pub async fn dispatch(
             ..
         } => {
             let mut st = state.write().await;
-            let Some(room) = st.room_mut(room_id) else {
-                return;
-            };
-            let Some(sender) = room.get(&pid) else {
-                return;
-            };
+            let room = st.room_mut(room_id)?;
+            let sender = room.get(&pid)?;
             let rebuilt = SdpMessage::ChatMessage {
                 from: pid,
                 room_id: room_id.clone(),
@@ -1135,9 +1148,7 @@ pub async fn dispatch(
                 encrypted: *encrypted,
                 key_id: *key_id,
             };
-            let Ok(json) = serde_json::to_string(&rebuilt) else {
-                return;
-            };
+            let json = serde_json::to_string(&rebuilt).ok()?;
             room.broadcast_all(&json);
             room.push_chat(&json, max_chat_history);
         }
@@ -1200,7 +1211,7 @@ pub async fn dispatch(
                         encrypted_key: encrypted_key.clone(),
                     },
                 );
-                return;
+                return None;
             }
             if let Some(peer_tx) = st.sink(to) {
                 let _ = peer_tx.send(raw.to_owned());
@@ -1224,6 +1235,7 @@ pub async fn dispatch(
         }
         _ => {}
     }
+    None
 }
 
 // ── Connection lifecycle ────────────────────────────────────────────────
@@ -1586,7 +1598,9 @@ pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
                 let handled = hooks
                     .on_message(&sanitized_sdp, &sanitized_raw, pid, &tx, &state)
                     .await;
-                if !handled {
+                let joined = if handled {
+                    None
+                } else {
                     dispatch(
                         &sanitized_sdp,
                         &sanitized_raw,
@@ -1597,17 +1611,13 @@ pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
                         hooks.max_chat_history(),
                         hooks.max_room_members(),
                     )
-                    .await;
+                    .await
+                };
+                if let Some(joined) = joined {
+                    hooks.on_joined(pid, room_id, joined.room_created);
                 }
 
-                let admitted = handled
-                    || state
-                        .read()
-                        .await
-                        .room(room_id)
-                        .and_then(|room| room.get(&pid))
-                        .is_some_and(|member| member.sink.same_channel(&tx));
-                if !admitted {
+                if !handled && joined.is_none() {
                     warn!(participant = %pid, room = room_id, "join not admitted, closing connection");
                     break Some(Closing::JoinRefused);
                 }

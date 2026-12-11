@@ -150,6 +150,7 @@ pub(crate) struct ClosureHooks<H: SignalingHooks> {
     rate_fn: Option<RateCheckFn>,
     rate_limit: Option<RateLimit>,
     event_tx: broadcast::Sender<ServerEvent>,
+    message_tx: broadcast::Sender<ServerEvent>,
     max_room_members: Option<usize>,
     max_chat_history: Option<usize>,
     max_room_id_len: Option<usize>,
@@ -229,35 +230,29 @@ impl<H: SignalingHooks> SignalingHooks for ClosureHooks<H> {
         self_tx: &crate::signaling::engine::WsSink,
         state: &Arc<RwLock<SignalingState>>,
     ) -> bool {
-        // Snapshot room existence before dispatch for Join messages.
-        let pre_room_exists = if let SdpMessage::Join { room_id, .. } = sdp {
-            let st = state.read().await;
-            st.room(room_id).is_some()
-        } else {
-            false
-        };
-
         let suppressed = self.inner.on_message(sdp, raw, pid, self_tx, state).await;
 
-        // Emit events after inner processing.
-        if let SdpMessage::Join { room_id, .. } = sdp {
-            if !pre_room_exists {
-                let _ = self.event_tx.send(ServerEvent::RoomCreated {
-                    room_id: room_id.clone(),
-                });
-            }
-            let _ = self.event_tx.send(ServerEvent::PeerConnected {
+        if self.message_tx.receiver_count() > 0 {
+            let _ = self.message_tx.send(ServerEvent::MessageReceived {
                 participant: pid,
-                room_id: room_id.clone(),
+                message_type: sdp.kind().to_owned(),
             });
         }
 
-        let _ = self.event_tx.send(ServerEvent::MessageReceived {
-            participant: pid,
-            message_type: sdp.kind().to_owned(),
-        });
-
         suppressed
+    }
+
+    fn on_joined(&self, pid: ParticipantId, room_id: &str, room_created: bool) {
+        self.inner.on_joined(pid, room_id, room_created);
+        if room_created {
+            let _ = self.event_tx.send(ServerEvent::RoomCreated {
+                room_id: room_id.to_owned(),
+            });
+        }
+        let _ = self.event_tx.send(ServerEvent::PeerConnected {
+            participant: pid,
+            room_id: room_id.to_owned(),
+        });
     }
 
     async fn on_disconnect(
@@ -268,11 +263,14 @@ impl<H: SignalingHooks> SignalingHooks for ClosureHooks<H> {
     ) {
         self.inner.on_disconnect(pid, affected_rooms, state).await;
 
-        let rooms: Vec<String> = affected_rooms.iter().map(|(r, _)| r.clone()).collect();
-        let _ = self.event_tx.send(ServerEvent::PeerDisconnected {
-            participant: pid,
-            rooms,
-        });
+        // A connection whose join was refused was never announced.
+        if !affected_rooms.is_empty() {
+            let rooms: Vec<String> = affected_rooms.iter().map(|(r, _)| r.clone()).collect();
+            let _ = self.event_tx.send(ServerEvent::PeerDisconnected {
+                participant: pid,
+                rooms,
+            });
+        }
 
         for (room_id, emptied) in affected_rooms {
             if *emptied {
@@ -485,8 +483,8 @@ impl SeaMeetServerBuilder {
 
     // ── Events ───────────────────────────────────────────────────────
 
-    /// Events buffered per [`SeaMeetServer::events`] receiver. Must be at
-    /// least 1.
+    /// Events buffered per [`SeaMeetServer::events`] and
+    /// [`SeaMeetServer::message_events`] receiver. Must be at least 1.
     pub fn event_capacity(mut self, cap: usize) -> Self {
         self.event_capacity = cap;
         self
@@ -684,6 +682,7 @@ impl SeaMeetServerBuilder {
         let udp_port = sfu.udp_local_addr().port();
 
         let (event_tx, _) = broadcast::channel::<ServerEvent>(self.event_capacity);
+        let (message_tx, _) = broadcast::channel::<ServerEvent>(self.event_capacity);
 
         let hooks = Arc::new(ClosureHooks {
             inner: sfu,
@@ -691,6 +690,7 @@ impl SeaMeetServerBuilder {
             rate_fn: self.rate_fn,
             rate_limit: self.rate_limit,
             event_tx: event_tx.clone(),
+            message_tx: message_tx.clone(),
             max_room_members: self.max_room_members,
             max_chat_history: self.max_chat_history,
             max_room_id_len: self.max_room_id_len,
@@ -737,6 +737,7 @@ impl SeaMeetServerBuilder {
             shutdown,
             shutdown_grace: self.shutdown_grace,
             event_tx,
+            message_tx,
             udp_port,
             room_control,
             #[cfg(feature = "system-apps")]
@@ -754,6 +755,7 @@ pub struct SeaMeetServer {
     shutdown: ShutdownHandle,
     shutdown_grace: std::time::Duration,
     event_tx: broadcast::Sender<ServerEvent>,
+    message_tx: broadcast::Sender<ServerEvent>,
     udp_port: u16,
     room_control: RoomControl,
     #[cfg(feature = "system-apps")]
@@ -768,8 +770,19 @@ impl SeaMeetServer {
     }
 
     /// Subscribe to server events. Multiple receivers are supported.
+    ///
+    /// A receiver that falls more than `event_capacity` events behind loses
+    /// the oldest ones. [`ServerEvent::MessageReceived`] is not sent here:
+    /// see [`Self::message_events`].
     pub fn events(&self) -> broadcast::Receiver<ServerEvent> {
         self.event_tx.subscribe()
+    }
+
+    /// Subscribe to [`ServerEvent::MessageReceived`], one event per client
+    /// message. It has its own queue so that message traffic cannot push
+    /// lifecycle events out of [`Self::events`].
+    pub fn message_events(&self) -> broadcast::Receiver<ServerEvent> {
+        self.message_tx.subscribe()
     }
 
     /// The actual UDP port the SFU is listening on.
@@ -1492,6 +1505,75 @@ pub(crate) mod tests {
             .await
             .expect("run did not return")
             .unwrap();
+    }
+
+    fn lifecycle(events: &mut broadcast::Receiver<ServerEvent>) -> Vec<String> {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .map(|event| match event {
+                ServerEvent::RoomCreated { room_id } => format!("created {room_id}"),
+                ServerEvent::RoomDestroyed { room_id } => format!("destroyed {room_id}"),
+                ServerEvent::PeerConnected { participant, .. } => {
+                    format!("connected {}", participant.as_uuid().as_u128())
+                }
+                ServerEvent::PeerDisconnected { participant, .. } => {
+                    format!("disconnected {}", participant.as_uuid().as_u128())
+                }
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn refused_join_emits_no_lifecycle_event() {
+        let server = unbound().max_room_members(1).build().await.unwrap();
+        let mut events = server.events();
+        let _first = join_room(&server, 1);
+        wait_for_ids(&server, "r", &[1]).await;
+
+        let mut refused = join_room(&server, 2);
+        assert_eq!(next_error(&mut refused).await, 403);
+        drop(refused);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        assert_eq!(lifecycle(&mut events), ["created r", "connected 1"]);
+        server.shutdown_handle().shutdown();
+    }
+
+    #[tokio::test]
+    async fn simultaneous_first_joins_create_the_room_once() {
+        let server = unbound().build().await.unwrap();
+        let mut events = server.events();
+        let _peers: Vec<_> = (1..=8).map(|id| join_room(&server, id)).collect();
+        wait_for_ids(&server, "r", &[1, 2, 3, 4, 5, 6, 7, 8]).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let seen = lifecycle(&mut events);
+        assert_eq!(seen.iter().filter(|e| *e == "created r").count(), 1);
+        assert_eq!(seen[0], "created r");
+        assert_eq!(seen.len(), 9);
+        server.shutdown_handle().shutdown();
+    }
+
+    #[tokio::test]
+    async fn message_events_have_their_own_queue() {
+        let server = unbound().build().await.unwrap();
+        let mut events = server.events();
+        let mut messages = server.message_events();
+        let handler = server.connection_handler();
+        let (conn, in_tx, mut out_rx) = mock_connection();
+        tokio::spawn(async move { handler.handle(conn).await });
+        join_and_expect_ready(&in_tx, &mut out_rx).await;
+
+        let received = tokio::time::timeout(Duration::from_secs(1), messages.recv())
+            .await
+            .expect("no message event")
+            .unwrap();
+        assert!(matches!(
+            received,
+            ServerEvent::MessageReceived { ref message_type, .. } if message_type == "join"
+        ));
+        assert_eq!(lifecycle(&mut events), ["created r", "connected 1"]);
+        server.shutdown_handle().shutdown();
     }
 
     fn join_room(server: &SeaMeetServer, id: u128) -> mpsc::Receiver<String> {
