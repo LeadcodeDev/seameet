@@ -27,6 +27,9 @@ pub use crate::signaling::transport::WsSink;
 /// How long a connection may stay open without an admitted join.
 const JOIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How long a final error is given to reach the socket before it closes.
+const CLOSE_FLUSH_DELAY: std::time::Duration = std::time::Duration::from_millis(20);
+
 /// Messages a connection may send before its join is admitted.
 const MAX_MESSAGES_BEFORE_JOIN: u32 = 8;
 
@@ -1218,6 +1221,36 @@ pub async fn dispatch(
 pub(crate) const SERVER_SHUTDOWN: &str = "server shutting down";
 const SUPERSEDED: &str = "superseded by a newer connection";
 
+/// Why the server ends a connection that the client did not close.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Closing {
+    Shutdown,
+    Kicked,
+    RoomClosed,
+    Superseded,
+    E2eeRequired,
+}
+
+impl Closing {
+    fn evicted(evicted: Result<Eviction, oneshot::error::RecvError>) -> Self {
+        match evicted {
+            Ok(Eviction::Kicked) => Self::Kicked,
+            Ok(Eviction::RoomClosed) => Self::RoomClosed,
+            Err(_) => Self::Superseded,
+        }
+    }
+
+    fn error(self) -> (u16, &'static str) {
+        match self {
+            Self::Shutdown => (503, SERVER_SHUTDOWN),
+            Self::Kicked => (403, "kicked"),
+            Self::RoomClosed => (410, "room closed"),
+            Self::Superseded => (409, SUPERSEDED),
+            Self::E2eeRequired => (403, "e2ee_required"),
+        }
+    }
+}
+
 /// Runs the full lifecycle of a single connection through the signaling engine.
 ///
 /// This is the core loop: read → parse → hooks → dispatch → cleanup.
@@ -1261,67 +1294,27 @@ pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
         .map(|limit| TokenBucket::new(limit, Instant::now()));
     let mut last_limit_reply: Option<Instant> = None;
 
-    loop {
+    let closing = loop {
         let msg = tokio::select! {
             biased;
-            _ = &mut stop => {
-                send_error(&tx, 503, SERVER_SHUTDOWN);
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                break;
-            }
+            _ = &mut stop => break Some(Closing::Shutdown),
             _ = &mut join_deadline, if participant_id.is_none() => {
                 warn!("no admitted join before the join timeout — disconnecting");
-                break;
+                break None;
             }
-            _ = tx.closed() => break,
+            _ = tx.closed() => break None,
             evicted = &mut superseded_rx, if participant_id.is_some() => {
-                match evicted {
-                    Ok(Eviction::Kicked) => {
-                        warn!(participant = ?participant_id, "kicked by the host");
-                        send_error(&tx, 403, "kicked");
-                    }
-                    Ok(Eviction::RoomClosed) => {
-                        warn!(participant = ?participant_id, "room closed by the host");
-                        send_error(&tx, 410, "room closed");
-                    }
-                    Err(_) => {
-                        warn!(participant = ?participant_id, "superseded by a newer connection");
-                        send_error(&tx, 409, SUPERSEDED);
-                    }
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                break;
+                break Some(Closing::evicted(evicted));
             }
             _ = async {
                 match e2ee_deadline.as_mut() {
                     Some(deadline) => deadline.await,
                     None => std::future::pending().await,
                 }
-            }, if e2ee_deadline.is_some() => {
-                let pid_str = participant_id
-                    .map(|p| p.to_string())
-                    .unwrap_or_else(|| "<unknown>".to_owned());
-                warn!(
-                    participant = %pid_str,
-                    "E2EE handshake timed out — disconnecting"
-                );
-                let err = SdpMessage::Error {
-                    code: 403,
-                    message: "e2ee_required".into(),
-                };
-                if let Ok(json) = serde_json::to_string(&err) {
-                    let _ = tx.send(json);
-                }
-                // Yield briefly so the writer task drains the buffered
-                // error frame to the WS sink before we abort it on the
-                // disconnect path. Without this the client sees a raw
-                // socket close instead of a structured 403.
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                break;
-            }
+            }, if e2ee_deadline.is_some() => break Some(Closing::E2eeRequired),
             msg = reader.recv() => msg,
         };
-        let Some(msg) = msg else { break };
+        let Some(msg) = msg else { break None };
 
         if let Some(bucket) = bucket.as_mut() {
             let now = Instant::now();
@@ -1336,7 +1329,7 @@ pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
             messages_before_join += 1;
             if messages_before_join > MAX_MESSAGES_BEFORE_JOIN {
                 warn!("too many messages before join — disconnecting");
-                break;
+                break None;
             }
         }
 
@@ -1375,10 +1368,13 @@ pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
                 }
 
                 // ── Authenticate ───────────────────────────────────────
-                let auth = match hooks
-                    .on_authenticate(*participant, room_id, token.as_deref())
-                    .await
-                {
+                let auth = tokio::select! {
+                    biased;
+                    _ = &mut stop => break Some(Closing::Shutdown),
+                    _ = tx.closed() => break None,
+                    auth = hooks.on_authenticate(*participant, room_id, token.as_deref()) => auth,
+                };
+                let auth = match auth {
                     Ok(admission) => match admission.identity {
                         Some(identity) if identity != *participant => {
                             Err("participant id does not match token".to_owned())
@@ -1488,8 +1484,8 @@ pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
                         .is_some_and(|member| member.sink.same_channel(&tx));
                 if !admitted {
                     warn!(participant = %pid, room = room_id, "join not admitted, closing connection");
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                    break;
+                    tokio::time::sleep(CLOSE_FLUSH_DELAY).await;
+                    break None;
                 }
 
                 joined_room = room_id.clone();
@@ -1507,7 +1503,16 @@ pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
 
         let pid = participant_id.expect("set above");
 
-        if !hooks.on_rate_check(pid).await {
+        // The hook belongs to the host and may wait on a remote store:
+        // shutdown and eviction must not wait behind it.
+        let allowed = tokio::select! {
+            biased;
+            _ = &mut stop => break Some(Closing::Shutdown),
+            evicted = &mut superseded_rx => break Some(Closing::evicted(evicted)),
+            _ = tx.closed() => break None,
+            allowed = hooks.on_rate_check(pid) => allowed,
+        };
+        if !allowed {
             warn!(participant = %pid, kind = sdp.kind(), "rate limited");
             reply_rate_limited(&tx, &mut last_limit_reply, Instant::now());
             continue;
@@ -1536,7 +1541,7 @@ pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
 
         if matches!(&sdp, SdpMessage::Leave { .. }) {
             info!(participant = %pid, room = %joined_room, "leave: closing connection");
-            break;
+            break None;
         }
 
         // Past the connection guard, the key comes from this participant
@@ -1565,6 +1570,15 @@ pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
             )
             .await;
         }
+    };
+
+    if let Some(closing) = closing {
+        let (code, message) = closing.error();
+        warn!(participant = ?participant_id, reason = message, "closing connection");
+        send_error(&tx, code, message);
+        // Lets the writer task put the error on the wire before it is
+        // aborted below.
+        tokio::time::sleep(CLOSE_FLUSH_DELAY).await;
     }
 
     // Abort the writer task so its channel receiver is dropped immediately.
@@ -1804,6 +1818,14 @@ pub(crate) mod tests {
             state: &Arc<RwLock<SignalingState>>,
             hooks: H,
         ) -> Self {
+            Self::connect_until(state, hooks, std::future::pending()).0
+        }
+
+        pub(crate) fn connect_until<H: SignalingHooks>(
+            state: &Arc<RwLock<SignalingState>>,
+            hooks: H,
+            stop: impl Future<Output = ()> + Send + 'static,
+        ) -> (Self, tokio::task::JoinHandle<()>) {
             let (input, rx) = mpsc::unbounded_channel();
             let (writer, output) = WsSink::channel(OUTBOUND_QUEUE_CAP);
             let conn = IncomingConnection {
@@ -1811,13 +1833,23 @@ pub(crate) mod tests {
                 writer,
                 writer_handle: None,
             };
-            tokio::spawn(run_connection(
+            let task = tokio::spawn(run_connection(
                 conn,
                 Arc::clone(state),
                 Arc::new(hooks),
-                std::future::pending(),
+                stop,
             ));
-            Self { input, output }
+            (Self { input, output }, task)
+        }
+
+        pub(crate) fn mute(&self, pid: ParticipantId) {
+            let mute = SdpMessage::MuteAudio {
+                from: pid,
+                room_id: "room".to_owned(),
+            };
+            self.input
+                .send(serde_json::to_string(&mute).unwrap())
+                .unwrap();
         }
 
         pub(crate) fn join(&self, pid: ParticipantId, display_name: Option<&str>) {
@@ -2117,6 +2149,72 @@ pub(crate) mod tests {
         assert!(check_bound_to_connection(&msg, a, "room", 1, &state)
             .await
             .is_err());
+    }
+
+    struct StalledRateCheck;
+
+    impl SignalingHooks for StalledRateCheck {
+        async fn on_message(
+            &self,
+            _sdp: &SdpMessage,
+            _raw: &str,
+            _pid: ParticipantId,
+            _self_tx: &WsSink,
+            _state: &Arc<RwLock<SignalingState>>,
+        ) -> bool {
+            false
+        }
+
+        async fn on_disconnect(
+            &self,
+            _pid: ParticipantId,
+            _affected_rooms: &[(String, bool)],
+            _state: &Arc<RwLock<SignalingState>>,
+        ) {
+        }
+
+        async fn on_rate_check(&self, _pid: ParticipantId) -> bool {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_rate_check_does_not_hide_shutdown() {
+        let state = Arc::new(RwLock::new(SignalingState::new()));
+        let a = ParticipantId::random();
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let (mut client, task) = Client::connect_until(&state, StalledRateCheck, async {
+            let _ = stop_rx.await;
+        });
+        client.join(a, None);
+        client.room_status().await;
+        client.mute(a);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        stop_tx.send(()).unwrap();
+
+        assert_eq!(error_code(&mut client).await, 503);
+        tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("connection still waiting on the hook")
+            .unwrap();
+        assert!(state.read().await.room("room").is_none());
+    }
+
+    #[tokio::test]
+    async fn stalled_rate_check_does_not_hide_a_kick() {
+        let state = Arc::new(RwLock::new(SignalingState::new()));
+        let a = ParticipantId::random();
+        let mut client = Client::connect(&state, StalledRateCheck);
+        client.join(a, None);
+        client.room_status().await;
+        client.mute(a);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        assert!(state.write().await.evict(&a, "room", Eviction::Kicked));
+
+        assert_eq!(error_code(&mut client).await, 403);
+        assert!(closed(&mut client).await);
     }
 
     #[tokio::test]

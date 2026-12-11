@@ -140,6 +140,7 @@ impl RoomControl {
 }
 
 const DEFAULT_AUTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const DEFAULT_RATE_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 // ── ClosureHooks<H> ─────────────────────────────────────────────────
 
@@ -156,6 +157,7 @@ pub(crate) struct ClosureHooks<H: SignalingHooks> {
     require_e2ee: bool,
     e2ee_join_timeout: Option<std::time::Duration>,
     auth_timeout: std::time::Duration,
+    rate_check_timeout: std::time::Duration,
 }
 
 impl<H: SignalingHooks> SignalingHooks for ClosureHooks<H> {
@@ -199,7 +201,13 @@ impl<H: SignalingHooks> SignalingHooks for ClosureHooks<H> {
 
     async fn on_rate_check(&self, pid: ParticipantId) -> bool {
         let allowed = if let Some(f) = &self.rate_fn {
-            f(pid).await
+            match tokio::time::timeout(self.rate_check_timeout, f(pid)).await {
+                Ok(allowed) => allowed,
+                Err(_) => {
+                    tracing::warn!(participant = %pid, "rate check timed out, message refused");
+                    false
+                }
+            }
         } else {
             self.inner.on_rate_check(pid).await
         };
@@ -334,6 +342,7 @@ pub struct SeaMeetServerBuilder {
     require_e2ee: bool,
     e2ee_join_timeout: Option<std::time::Duration>,
     auth_timeout: std::time::Duration,
+    rate_check_timeout: std::time::Duration,
     listener: bool,
     max_connections: usize,
     shutdown_grace: std::time::Duration,
@@ -368,6 +377,7 @@ impl SeaMeetServerBuilder {
             require_e2ee: false,
             e2ee_join_timeout: None,
             auth_timeout: DEFAULT_AUTH_TIMEOUT,
+            rate_check_timeout: DEFAULT_RATE_CHECK_TIMEOUT,
             listener: true,
             max_connections: crate::signaling::ws_listener::DEFAULT_MAX_CONNECTIONS,
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
@@ -504,12 +514,22 @@ impl SeaMeetServerBuilder {
         self
     }
 
+    /// Called for every message after the join, on top of
+    /// [`Self::rate_limit`]. Return `false` to refuse the message with a
+    /// 429. A call that takes longer than [`Self::rate_check_timeout`]
+    /// refuses the message.
     pub fn on_rate_check<F, Fut>(mut self, f: F) -> Self
     where
         F: Fn(ParticipantId) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = bool> + Send + 'static,
     {
         self.rate_fn = Some(Box::new(move |pid| Box::pin(f(pid))));
+        self
+    }
+
+    /// How long [`Self::on_rate_check`] may take. Default: 1 second.
+    pub fn rate_check_timeout(mut self, dur: std::time::Duration) -> Self {
+        self.rate_check_timeout = dur;
         self
     }
 
@@ -602,6 +622,9 @@ impl SeaMeetServerBuilder {
         if self.auth_timeout.is_zero() {
             return invalid("auth_timeout must not be zero");
         }
+        if self.rate_check_timeout.is_zero() {
+            return invalid("rate_check_timeout must not be zero");
+        }
         if self.rate_limit.is_some_and(|limit| limit.burst == 0) {
             return invalid("rate_limit burst must be at least 1; pass None to disable the limit");
         }
@@ -675,6 +698,7 @@ impl SeaMeetServerBuilder {
             require_e2ee: self.require_e2ee,
             e2ee_join_timeout: self.e2ee_join_timeout,
             auth_timeout: self.auth_timeout,
+            rate_check_timeout: self.rate_check_timeout,
         });
 
         #[cfg(feature = "system-apps")]
@@ -998,6 +1022,7 @@ pub(crate) mod tests {
             unbound().max_room_id_len(0),
             unbound().max_connections(0),
             unbound().auth_timeout(Duration::ZERO),
+            unbound().rate_check_timeout(Duration::ZERO),
             unbound().rate_limit(Some(RateLimit::new(0, 10))),
         ];
         for builder in rejected {
@@ -1163,6 +1188,42 @@ pub(crate) mod tests {
             .expect("no event")
             .unwrap();
         assert!(matches!(event, ServerEvent::AuthRejected { .. }));
+        server.shutdown_handle().shutdown();
+    }
+
+    #[tokio::test]
+    async fn test_rate_check_hook_is_bounded_and_reported() {
+        let server = SeaMeetServer::builder()
+            .without_listener()
+            .udp_port(0)
+            .allow_unauthenticated_joins()
+            .rate_check_timeout(Duration::from_millis(50))
+            .on_rate_check(|_pid| std::future::pending())
+            .build()
+            .await
+            .unwrap();
+        let mut events = server.events();
+        let handler = server.connection_handler();
+        let (conn, in_tx, mut out_rx) = mock_connection();
+        tokio::spawn(async move { handler.handle(conn).await });
+        join_and_expect_ready(&in_tx, &mut out_rx).await;
+
+        let mute = SdpMessage::MuteAudio {
+            from: ParticipantId::new(uuid::Uuid::from_u128(1)),
+            room_id: "r".into(),
+        };
+        in_tx.send(serde_json::to_string(&mute).unwrap()).unwrap();
+
+        assert_eq!(next_error(&mut out_rx).await, 429);
+        let limited = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let Ok(ServerEvent::RateLimited { .. }) = events.recv().await {
+                    return;
+                }
+            }
+        })
+        .await;
+        assert!(limited.is_ok());
         server.shutdown_handle().shutdown();
     }
 
