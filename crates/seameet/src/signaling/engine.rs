@@ -104,11 +104,17 @@ impl Room {
         }
     }
 
-    /// Appends a raw JSON chat message to the room history.
-    /// If the history exceeds `max_entries`, the oldest message is removed.
+    /// Appends a raw JSON chat message to the room history, dropping the
+    /// oldest ones beyond `max_entries`. With `max_entries == 0` nothing is
+    /// kept.
     pub fn push_chat(&mut self, raw: &str, max_entries: usize) {
-        if self.chat_history.len() >= max_entries && max_entries > 0 {
-            self.chat_history.remove(0);
+        if max_entries == 0 {
+            self.chat_history.clear();
+            return;
+        }
+        if self.chat_history.len() >= max_entries {
+            let excess = self.chat_history.len() + 1 - max_entries;
+            self.chat_history.drain(..excess);
         }
         self.chat_history.push(raw.to_owned());
     }
@@ -884,7 +890,7 @@ async fn check_bound_to_connection(
 /// Dispatches a single signaling message through the engine's default logic.
 ///
 /// The `max_chat_history` parameter controls how many chat messages are
-/// retained per room for late joiners (0 = unlimited, for backward compat).
+/// retained per room for late joiners (0 keeps none).
 /// The `max_room_members` parameter is re-checked atomically under the write
 /// lock in the `Join` branch to close the TOCTOU race with the pre-check in
 /// `run_connection`.
@@ -1596,6 +1602,23 @@ pub(crate) mod tests {
     use crate::domain::{ParticipantId, Role};
     use crate::signaling::transport::ConnectionReader;
     use tokio::sync::mpsc;
+
+    #[test]
+    fn chat_history_keeps_the_newest_entries() {
+        let mut room = Room::new();
+        for n in 0..5 {
+            room.push_chat(&n.to_string(), 3);
+        }
+        assert_eq!(room.chat_history(), ["2", "3", "4"]);
+    }
+
+    #[test]
+    fn chat_history_of_zero_keeps_nothing() {
+        let mut room = Room::new();
+        room.push_chat("a", 0);
+        room.push_chat("b", 0);
+        assert!(room.chat_history().is_empty());
+    }
 
     /// Fill a room to exactly `cap` members via `dispatch`, then verify that
     /// a (cap+1)-th `Join` via `dispatch` is rejected with a 403 and does NOT

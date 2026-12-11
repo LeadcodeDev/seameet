@@ -457,6 +457,7 @@ impl SeaMeetServerBuilder {
         self
     }
 
+    /// Chat messages kept per room for late joiners. `0` keeps none.
     pub fn max_chat_history(mut self, n: usize) -> Self {
         self.max_chat_history = Some(n);
         self
@@ -474,6 +475,8 @@ impl SeaMeetServerBuilder {
 
     // ── Events ───────────────────────────────────────────────────────
 
+    /// Events buffered per [`SeaMeetServer::events`] receiver. Must be at
+    /// least 1.
     pub fn event_capacity(mut self, cap: usize) -> Self {
         self.event_capacity = cap;
         self
@@ -582,7 +585,33 @@ impl SeaMeetServerBuilder {
 
     // ── Build ────────────────────────────────────────────────────────
 
+    fn validate(&self) -> Result<(), SeaMeetError> {
+        let invalid = |what: &str| Err(SeaMeetError::Config(what.to_owned()));
+        if self.event_capacity == 0 || self.event_capacity > usize::MAX / 2 {
+            return invalid("event_capacity must be between 1 and usize::MAX / 2");
+        }
+        if self.max_room_members == Some(0) {
+            return invalid("max_room_members must be at least 1");
+        }
+        if self.max_room_id_len == Some(0) {
+            return invalid("max_room_id_len must be at least 1");
+        }
+        if self.max_connections == 0 {
+            return invalid("max_connections must be at least 1");
+        }
+        if self.auth_timeout.is_zero() {
+            return invalid("auth_timeout must not be zero");
+        }
+        if self.rate_limit.is_some_and(|limit| limit.burst == 0) {
+            return invalid("rate_limit burst must be at least 1; pass None to disable the limit");
+        }
+        Ok(())
+    }
+
+    /// Fails with [`SeaMeetError::Config`] when a setting cannot work, such
+    /// as a zero capacity or limit.
     pub async fn build(self) -> Result<SeaMeetServer, SeaMeetError> {
+        self.validate()?;
         if self.auth_fn.is_none() && !self.allow_unauth_joins {
             return Err(SeaMeetError::Signaling(
                 "no authentication policy configured: call \
@@ -951,6 +980,38 @@ pub(crate) mod tests {
                 return;
             }
         }
+    }
+
+    fn unbound() -> SeaMeetServerBuilder {
+        SeaMeetServer::builder()
+            .without_listener()
+            .udp_port(0)
+            .allow_unauthenticated_joins()
+    }
+
+    #[tokio::test]
+    async fn build_rejects_settings_that_cannot_work() {
+        let rejected = [
+            unbound().event_capacity(0),
+            unbound().event_capacity(usize::MAX),
+            unbound().max_room_members(0),
+            unbound().max_room_id_len(0),
+            unbound().max_connections(0),
+            unbound().auth_timeout(Duration::ZERO),
+            unbound().rate_limit(Some(RateLimit::new(0, 10))),
+        ];
+        for builder in rejected {
+            assert!(matches!(
+                builder.build().await,
+                Err(SeaMeetError::Config(_))
+            ));
+        }
+        assert!(unbound()
+            .max_chat_history(0)
+            .rate_limit(None)
+            .build()
+            .await
+            .is_ok());
     }
 
     #[tokio::test]

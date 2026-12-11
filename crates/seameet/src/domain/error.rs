@@ -27,6 +27,9 @@ pub enum SeaMeetError {
     /// The requested participant was not found.
     #[error("participant not found: {0}")]
     ParticipantNotFound(ParticipantId),
+
+    #[error("invalid configuration: {0}")]
+    Config(String),
 }
 
 #[cfg(test)]
