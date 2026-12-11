@@ -24,7 +24,6 @@ use crate::signaling::engine::{
 };
 use crate::signaling::SdpMessage;
 use counters::Counters;
-use dashmap::DashMap;
 use media::*;
 use speaker::{run_election, RoomSpeakers};
 use str0m::bwe::Bitrate;
@@ -179,7 +178,7 @@ impl SfuServer {
         let udp_local_addr = shared_socket.local_addr()?;
 
         let all_peers: Peers = Arc::new(RwLock::new(HashMap::new()));
-        let routes: RouteTable = Arc::new(DashMap::new());
+        let routes: RouteTable = Arc::default();
 
         // Spawn UDP reader.
         let reader = tokio::spawn(udp_reader(
@@ -512,7 +511,8 @@ impl SignalingHooks for SfuServer {
                 let audio_inflight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 let video_inflight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 let udp_inflight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                let ice_ufrag = media::shared_ufrag(&mut rtc);
+                let ice_ufrag =
+                    media::UfragRegistration::new(&self.routes, &mut rtc, pid, peer_gen);
                 let sfu_peer = SfuPeer {
                     cmd_tx,
                     ws_tx: self_tx.clone(),
@@ -520,7 +520,6 @@ impl SignalingHooks for SfuServer {
                     audio_inflight: std::sync::Arc::clone(&audio_inflight),
                     video_inflight: std::sync::Arc::clone(&video_inflight),
                     udp_inflight: std::sync::Arc::clone(&udp_inflight),
-                    ice_ufrag: Arc::clone(&ice_ufrag),
                 };
                 {
                     let mut p = room_peers.write().await;
@@ -533,7 +532,6 @@ impl SignalingHooks for SfuServer {
                             audio_inflight: std::sync::Arc::clone(&audio_inflight),
                             video_inflight: std::sync::Arc::clone(&video_inflight),
                             udp_inflight: std::sync::Arc::clone(&udp_inflight),
-                            ice_ufrag: Arc::clone(&sfu_peer.ice_ufrag),
                         },
                     );
                 }
@@ -885,7 +883,7 @@ impl SignalingHooks for SfuServer {
             }
             sessions.remove(&pid)
         };
-        self.routes.retain(|_, v| *v != pid);
+        self.routes.remove_participant(pid);
         self.all_peers.write().await.remove(&pid);
 
         for (room_id, _) in affected_rooms {
@@ -984,7 +982,7 @@ impl MediaRelease {
             }
         }
         if release_media_session(&self.sessions, &self.all_peers, self.pid, self.gen).await {
-            self.routes.retain(|_, v| *v != self.pid);
+            self.routes.remove_participant(self.pid);
         }
     }
 }
@@ -1177,7 +1175,7 @@ mod tests {
                 rooms: Arc::new(RwLock::new(HashMap::new())),
                 all_peers: Arc::new(RwLock::new(HashMap::new())),
                 socket,
-                routes: Arc::new(DashMap::new()),
+                routes: Arc::default(),
                 udp_local_addr: addr,
                 sessions: Arc::new(RwLock::new(HashMap::new())),
                 next_peer_gen: std::sync::atomic::AtomicU64::new(1),
@@ -1244,7 +1242,6 @@ mod tests {
                 audio_inflight: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 video_inflight: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 udp_inflight: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                ice_ufrag: std::sync::Arc::new(std::sync::RwLock::new("test".into())),
             };
 
             let rooms = self.hooks.rooms.read().await;
@@ -2200,7 +2197,7 @@ mod tests {
                 if session_free
                     && !ctx.hooks.all_peers.read().await.contains_key(&pid(1))
                     && !room_peers.read().await.contains_key(&pid(1))
-                    && !ctx.hooks.routes.contains_key(&route)
+                    && !ctx.hooks.routes.contains(&route)
                 {
                     break;
                 }
@@ -2391,6 +2388,30 @@ mod tests {
         assert_eq!(error_codes(&b.drain().await), Vec::<u16>::new());
     }
 
+    #[tokio::test]
+    async fn test_ufrag_index_follows_media_sessions() {
+        let ctx = TestCtx::new().await;
+        let (mut a, _ha) = ctx.connect_peer();
+        let (mut b, _hb) = ctx.connect_peer();
+        join_plain(&mut a, pid(1), "r").await;
+        assert_eq!(ctx.hooks.routes.ufrag_count(), 0);
+        start_media(&mut a, pid(1), "r").await;
+        join_plain(&mut b, pid(2), "r").await;
+        start_media(&mut b, pid(2), "r").await;
+        assert_eq!(ctx.hooks.routes.ufrag_count(), 2);
+
+        a.send(&SdpMessage::Leave {
+            participant: pid(1),
+            room_id: "r".into(),
+        });
+        media_tasks_left(&ctx, 1).await;
+        assert_eq!(ctx.hooks.routes.ufrag_count(), 1);
+
+        ctx.hooks.shutdown();
+        media_tasks_left(&ctx, 0).await;
+        assert_eq!(ctx.hooks.routes.ufrag_count(), 0);
+    }
+
     /// The SFU hooks behind a policy that proves the claimed identity, so a
     /// second connection supersedes the first one.
     struct Identified(Arc<SfuServer>);
@@ -2456,6 +2477,7 @@ mod tests {
                 .has_media_task
         );
         assert!(ctx.hooks.all_peers.read().await.contains_key(&pid(1)));
+        assert_eq!(ctx.hooks.routes.ufrag_count(), 1);
     }
 
     #[tokio::test]
@@ -3932,7 +3954,6 @@ mod tests {
                 audio_inflight: Arc::default(),
                 video_inflight: Arc::default(),
                 udp_inflight: Arc::default(),
-                ice_ufrag: Arc::new(std::sync::RwLock::new("u".into())),
             },
         );
         for c in candidates {

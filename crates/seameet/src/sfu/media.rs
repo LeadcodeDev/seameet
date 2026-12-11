@@ -98,15 +98,125 @@ pub struct SfuPeer {
     /// Used to gate video forwarding without affecting control commands or audio.
     pub video_inflight: Arc<AtomicUsize>,
     pub udp_inflight: Arc<AtomicUsize>,
-    pub ice_ufrag: SharedUfrag,
 }
 
-pub type SharedUfrag = Arc<std::sync::RwLock<Arc<str>>>;
-
 pub type Peers = Arc<RwLock<HashMap<ParticipantId, SfuPeer>>>;
-/// Maps remote UDP address → ParticipantId for efficient packet routing.
-/// Uses DashMap for lock-free reads on the hot UDP path.
-pub type RouteTable = Arc<DashMap<SocketAddr, ParticipantId>>;
+
+/// Routing state shared by the UDP reader and the media tasks. Both maps are
+/// read once per datagram and written only when a route or an ICE session
+/// changes.
+#[derive(Default)]
+pub struct Routes {
+    /// Remote address → participant, for datagrams from a known source.
+    by_addr: DashMap<SocketAddr, ParticipantId>,
+    /// Local ICE ufrag → media task, for STUN from a source without a route.
+    by_ufrag: DashMap<Arc<str>, UfragOwner>,
+}
+
+pub type RouteTable = Arc<Routes>;
+
+/// The media task an ICE ufrag belongs to. The generation tells a task
+/// apart from the one that replaces it for the same participant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UfragOwner {
+    pid: ParticipantId,
+    gen: u64,
+}
+
+impl Routes {
+    pub(crate) fn participant_at(&self, source: &SocketAddr) -> Option<ParticipantId> {
+        self.by_addr.get(source).map(|route| *route)
+    }
+
+    pub(crate) fn insert(&self, source: SocketAddr, pid: ParticipantId) {
+        self.by_addr.insert(source, pid);
+    }
+
+    pub(crate) fn remove_participant(&self, pid: ParticipantId) {
+        self.by_addr.retain(|_, owner| *owner != pid);
+    }
+
+    fn ufrag_owner(&self, ufrag: &[u8]) -> Option<UfragOwner> {
+        let ufrag = std::str::from_utf8(ufrag).ok()?;
+        self.by_ufrag.get(ufrag).map(|owner| *owner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains(&self, source: &SocketAddr) -> bool {
+        self.by_addr.contains_key(source)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ufrag_count(&self) -> usize {
+        self.by_ufrag.len()
+    }
+}
+
+/// The entry of one media task in the ufrag index. It is created with the
+/// task's `Rtc`, follows the local ufrag across ICE restarts and leaves the
+/// index when the task ends, whether it returns, panics or is aborted.
+pub(crate) struct UfragRegistration {
+    routes: RouteTable,
+    owner: UfragOwner,
+    current: Arc<str>,
+}
+
+impl UfragRegistration {
+    pub(crate) fn new(routes: &RouteTable, rtc: &mut Rtc, pid: ParticipantId, gen: u64) -> Self {
+        let registration = Self {
+            routes: Arc::clone(routes),
+            owner: UfragOwner { pid, gen },
+            current: rtc.direct_api().local_ice_credentials().ufrag.into(),
+        };
+        registration.claim();
+        registration
+    }
+
+    /// Re-reads the local ufrag, which a remote ICE restart replaces.
+    /// Returns true when it changed.
+    fn sync(&mut self, rtc: &mut Rtc) -> bool {
+        let ufrag = rtc.direct_api().local_ice_credentials().ufrag;
+        if *self.current == *ufrag {
+            return false;
+        }
+        self.release();
+        self.current = ufrag.into();
+        self.claim();
+        true
+    }
+
+    /// A ufrag is 4 random characters, so two live sessions can share one.
+    /// The first keeps it; the other cannot be reached from a new address
+    /// and ends on its path timeout, after which the client offers again.
+    fn claim(&self) {
+        use dashmap::mapref::entry::Entry;
+        match self.routes.by_ufrag.entry(Arc::clone(&self.current)) {
+            Entry::Vacant(entry) => {
+                entry.insert(self.owner);
+            }
+            Entry::Occupied(entry) if *entry.get() != self.owner => {
+                warn!(
+                    participant = %self.owner.pid,
+                    held_by = %entry.get().pid,
+                    "local ICE ufrag already in use, STUN from new addresses will not reach this session"
+                );
+            }
+            Entry::Occupied(_) => {}
+        }
+    }
+
+    fn release(&self) {
+        self.routes
+            .by_ufrag
+            .remove_if(&*self.current, |_, owner| *owner == self.owner);
+    }
+}
+
+impl Drop for UfragRegistration {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
 
 /// Max audio packets in flight per peer before new audio is dropped to bound
 /// memory and isolate a slow/stalled consumer. Audio has a smaller cap so that
@@ -391,28 +501,6 @@ const STUN_PER_SOURCE: u32 = 20;
 const STUN_WINDOW: Duration = Duration::from_secs(1);
 const STUN_SOURCES_CAP: usize = 4096;
 
-pub(crate) fn shared_ufrag(rtc: &mut Rtc) -> SharedUfrag {
-    Arc::new(std::sync::RwLock::new(
-        rtc.direct_api().local_ice_credentials().ufrag.into(),
-    ))
-}
-
-fn ufrag_matches(shared: &std::sync::RwLock<Arc<str>>, ufrag: &[u8]) -> bool {
-    let current = shared
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    current.as_bytes() == ufrag
-}
-
-fn sync_local_ufrag(rtc: &mut Rtc, shared: &std::sync::RwLock<Arc<str>>) {
-    let ufrag = rtc.direct_api().local_ice_credentials().ufrag;
-    if !ufrag_matches(shared, ufrag.as_bytes()) {
-        *shared
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = ufrag.into();
-    }
-}
-
 fn stun_local_ufrag(data: &[u8]) -> Option<&[u8]> {
     let body = usize::from(u16::from_be_bytes(data.get(2..4)?.try_into().ok()?));
     let data = data.get(..STUN_HEADER_LEN + body)?;
@@ -481,6 +569,26 @@ pub(crate) fn send_datagram(
     }
 }
 
+/// Where a datagram goes: the participant and, when the source was matched
+/// by ufrag, the media task generation that owns that ufrag.
+fn route_datagram(
+    routes: &Routes,
+    limiter: &mut StunLimiter,
+    data: &[u8],
+    source: SocketAddr,
+) -> Option<(ParticipantId, Option<u64>)> {
+    if let Some(pid) = routes.participant_at(&source) {
+        return Some((pid, None));
+    }
+    // An unknown source costs nothing beyond its own rate limit: the limiter
+    // runs before the username is parsed and before any shared state is read.
+    if !is_stun(data) || !limiter.allow(source, Instant::now()) {
+        return None;
+    }
+    let owner = routes.ufrag_owner(stun_local_ufrag(data)?)?;
+    Some((owner.pid, Some(owner.gen)))
+}
+
 pub async fn udp_reader(socket: Arc<UdpSocket>, peers: Peers, routes: RouteTable) {
     let mut buf = vec![0u8; 65535];
     let mut limiter = StunLimiter::default();
@@ -493,19 +601,14 @@ pub async fn udp_reader(socket: Arc<UdpSocket>, peers: Peers, routes: RouteTable
             }
         };
         let data = &buf[..n];
-        let target_pid = routes.get(&source).map(|r| *r);
+        let Some((pid, gen)) = route_datagram(&routes, &mut limiter, data, source) else {
+            continue;
+        };
 
         let p = peers.read().await;
-        let peer = match target_pid {
-            Some(pid) => p.get(&pid),
-            None if is_stun(data) => stun_local_ufrag(data)
-                .and_then(|ufrag| {
-                    p.values()
-                        .find(|peer| ufrag_matches(&peer.ice_ufrag, ufrag))
-                })
-                .filter(|_| limiter.allow(source, Instant::now())),
-            None => None,
-        };
+        let peer = p
+            .get(&pid)
+            .filter(|peer| gen.is_none_or(|gen| peer.gen == gen));
         if let Some(peer) = peer {
             if try_reserve_media_slot(&peer.udp_inflight, UDP_INFLIGHT_CAP) {
                 let data = data.to_vec();
@@ -578,7 +681,7 @@ pub async fn run_media(
     audio_inflight: Arc<AtomicUsize>,
     video_inflight: Arc<AtomicUsize>,
     udp_inflight: Arc<AtomicUsize>,
-    ice_ufrag: SharedUfrag,
+    mut ice_ufrag: UfragRegistration,
     peers: Peers,
     routes: RouteTable,
     own_audio_pt: u8,
@@ -783,7 +886,7 @@ pub async fn run_media(
                                 continue;
                             }
                             let _ = rtc.handle_input(input);
-                            if routes.get(&source).map(|r| *r) != Some(pid) {
+                            if routes.participant_at(&source) != Some(pid) {
                                 routes.insert(source, pid);
                                 info!(participant = %pid, %source, "registered UDP route");
                             }
@@ -903,7 +1006,7 @@ pub async fn run_media(
                             &mut rtc, &socket, &pid, sdp,
                             reply_tx, &mut all_mids, &counters,
                         );
-                        sync_local_ufrag(&mut rtc, &ice_ufrag);
+                        ice_ufrag.sync(&mut rtc);
                         // Update own mids if needed.
                         for (mid, kind) in &new_mids {
                             match kind {
@@ -1831,7 +1934,7 @@ mod tests {
         assert!(!is_stun(&big));
     }
 
-    fn test_peer(ufrag: &str) -> (SfuPeer, mpsc::UnboundedReceiver<PeerCmd>) {
+    fn test_peer() -> (SfuPeer, mpsc::UnboundedReceiver<PeerCmd>) {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (ws_tx, _ws_rx) = WsSink::channel(8);
         let peer = SfuPeer {
@@ -1841,7 +1944,6 @@ mod tests {
             audio_inflight: Arc::new(AtomicUsize::new(0)),
             video_inflight: Arc::new(AtomicUsize::new(0)),
             udp_inflight: Arc::new(AtomicUsize::new(0)),
-            ice_ufrag: Arc::new(std::sync::RwLock::new(ufrag.into())),
         };
         (peer, cmd_rx)
     }
@@ -1898,9 +2000,9 @@ mod tests {
                 false,
             );
         }
-        let (own, mut own_rx) = test_peer("own");
-        let (a, mut a_rx) = test_peer("a");
-        let (b, mut b_rx) = test_peer("b");
+        let (own, mut own_rx) = test_peer();
+        let (a, mut a_rx) = test_peer();
+        let (b, mut b_rx) = test_peer();
         let peers = HashMap::from([(pid(1), own), (pid(2), a), (pid(3), b)]);
 
         request_source_keyframe(&peers, &slots, slots[&pid(3)].video_mid);
@@ -1941,13 +2043,14 @@ mod tests {
 
     #[tokio::test]
     async fn run_media_ends_when_the_path_never_connects() {
-        let (server, mids, audio_pt, video_pt) = setup_server_rtc(1, 1);
+        let (mut server, mids, audio_pt, video_pt) = setup_server_rtc(1, 1);
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let local_addr = socket.local_addr().unwrap();
         let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (ws_tx, _ws_rx) = WsSink::channel(8);
         let peers: Peers = Arc::new(RwLock::new(HashMap::new()));
-        let routes: RouteTable = Arc::new(DashMap::new());
+        let routes: RouteTable = Arc::default();
+        let ice_ufrag = UfragRegistration::new(&routes, &mut server, pid(1), 0);
         let tap = crate::sfu::tap::room_tap(&Default::default(), "r");
 
         let exit = tokio::time::timeout(
@@ -1961,7 +2064,7 @@ mod tests {
                 Arc::new(AtomicUsize::new(0)),
                 Arc::new(AtomicUsize::new(0)),
                 Arc::new(AtomicUsize::new(0)),
-                Arc::new(std::sync::RwLock::new("x".into())),
+                ice_ufrag,
                 peers,
                 routes,
                 audio_pt,
@@ -1982,13 +2085,15 @@ mod tests {
     }
 
     async fn run_media_to_exit(
-        server: str0m::Rtc,
+        mut server: str0m::Rtc,
         mids: Vec<(Mid, MediaKind)>,
         cmd_rx: mpsc::UnboundedReceiver<PeerCmd>,
     ) -> MediaExit {
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let local_addr = socket.local_addr().unwrap();
         let (ws_tx, _ws_rx) = WsSink::channel(8);
+        let routes: RouteTable = Arc::default();
+        let ice_ufrag = UfragRegistration::new(&routes, &mut server, pid(1), 0);
         tokio::time::timeout(
             Duration::from_secs(2),
             run_media(
@@ -2000,9 +2105,9 @@ mod tests {
                 Arc::new(AtomicUsize::new(0)),
                 Arc::new(AtomicUsize::new(0)),
                 Arc::new(AtomicUsize::new(0)),
-                Arc::new(std::sync::RwLock::new("x".into())),
+                ice_ufrag,
                 Arc::new(RwLock::new(HashMap::new())),
-                Arc::new(DashMap::new()),
+                routes,
                 111,
                 96,
                 mids,
@@ -2120,8 +2225,9 @@ mod tests {
         let mut server = str0m::RtcConfig::new().build();
         let answer = server.sdp_api().accept_offer(offer).unwrap();
         browser.sdp_api().accept_answer(pending, answer).unwrap();
-        let shared = shared_ufrag(&mut server);
-        let before: Arc<str> = Arc::clone(&shared.read().unwrap());
+        let routes: RouteTable = Arc::default();
+        let mut registration = UfragRegistration::new(&routes, &mut server, pid(1), 0);
+        let before = Arc::clone(&registration.current);
 
         let mut changes = browser.sdp_api();
         changes.ice_restart(false);
@@ -2138,9 +2244,12 @@ mod tests {
             &mut all_mids,
             &Counters::default(),
         );
-        sync_local_ufrag(&mut server, &shared);
-        let after: Arc<str> = Arc::clone(&shared.read().unwrap());
+        assert!(registration.sync(&mut server));
+        assert!(!registration.sync(&mut server));
+        let after = Arc::clone(&registration.current);
         assert_ne!(before, after);
+        assert_eq!(routes.ufrag_owner(before.as_bytes()), None);
+        assert_eq!(routes.ufrag_count(), 1);
         assert!(reply_rx
             .await
             .unwrap()
@@ -2148,14 +2257,142 @@ mod tests {
 
         let reader_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let server_addr = reader_socket.local_addr().unwrap();
-        let (mut peer, mut rx) = test_peer("unused");
-        peer.ice_ufrag = Arc::clone(&shared);
+        let (peer, mut rx) = test_peer();
         let peers: Peers = Arc::new(RwLock::new(HashMap::from([(pid(1), peer)])));
-        tokio::spawn(udp_reader(reader_socket, peers, Arc::new(DashMap::new())));
+        tokio::spawn(udp_reader(reader_socket, peers, Arc::clone(&routes)));
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let stale = stun_binding_for(format!("{before}:cli").as_bytes());
+        client.send_to(&stale, server_addr).await.unwrap();
         let check = stun_binding_for(format!("{after}:cli").as_bytes());
         client.send_to(&check, server_addr).await.unwrap();
         assert_eq!(recv_udp(&mut rx).await, check);
+
+        drop(registration);
+        assert_eq!(routes.ufrag_count(), 0);
+    }
+
+    fn register_ufrag(routes: &Routes, ufrag: &str, pid: ParticipantId, gen: u64) {
+        routes
+            .by_ufrag
+            .insert(ufrag.into(), UfragOwner { pid, gen });
+    }
+
+    fn rtc_with_ufrag(ufrag: &str) -> str0m::Rtc {
+        let mut rtc = str0m::Rtc::new();
+        rtc.direct_api().set_local_ice_credentials(str0m::IceCreds {
+            ufrag: ufrag.into(),
+            pass: "p".repeat(22),
+        });
+        rtc
+    }
+
+    #[test]
+    fn unknown_stun_is_rate_limited_before_its_ufrag_is_looked_up() {
+        let routes = Routes::default();
+        register_ufrag(&routes, "srv1", pid(1), 7);
+        let mut limiter = StunLimiter::default();
+        let flooder: SocketAddr = "10.0.0.1:1000".parse().unwrap();
+        let other: SocketAddr = "10.0.0.2:1000".parse().unwrap();
+        let wrong = stun_binding_for(b"nope:cli");
+        let valid = stun_binding_for(b"srv1:cli");
+
+        for _ in 0..STUN_PER_SOURCE {
+            assert_eq!(route_datagram(&routes, &mut limiter, &wrong, flooder), None);
+        }
+        // The wrong ufrags used up the source's allowance.
+        assert_eq!(route_datagram(&routes, &mut limiter, &valid, flooder), None);
+        assert_eq!(
+            route_datagram(&routes, &mut limiter, &valid, other),
+            Some((pid(1), Some(7)))
+        );
+    }
+
+    #[test]
+    fn only_stun_from_an_unknown_source_reaches_the_limiter() {
+        let routes = Routes::default();
+        let mut limiter = StunLimiter::default();
+        let known: SocketAddr = "10.0.0.1:1000".parse().unwrap();
+        let unknown: SocketAddr = "10.0.0.2:1000".parse().unwrap();
+        routes.insert(known, pid(1));
+
+        let rtp = [0x80u8; 64];
+        assert_eq!(route_datagram(&routes, &mut limiter, &rtp, unknown), None);
+        assert_eq!(
+            route_datagram(&routes, &mut limiter, &rtp, known),
+            Some((pid(1), None))
+        );
+        assert_eq!(
+            route_datagram(&routes, &mut limiter, &stun_binding(), known),
+            Some((pid(1), None))
+        );
+        assert!(limiter.sources.is_empty());
+
+        assert_eq!(
+            route_datagram(&routes, &mut limiter, &stun_binding(), unknown),
+            None
+        );
+        assert_eq!(limiter.sources.len(), 1);
+    }
+
+    #[test]
+    fn ufrag_index_holds_one_entry_per_live_media_task() {
+        let routes: RouteTable = Arc::default();
+        let owner = |pid, gen| Some(UfragOwner { pid, gen });
+
+        let old = UfragRegistration::new(&routes, &mut rtc_with_ufrag("aaaa"), pid(1), 1);
+        let other = UfragRegistration::new(&routes, &mut rtc_with_ufrag("bbbb"), pid(2), 2);
+        // The same participant offers again: both tasks are indexed until
+        // the replaced one ends.
+        let new = UfragRegistration::new(&routes, &mut rtc_with_ufrag("cccc"), pid(1), 3);
+        assert_eq!(routes.ufrag_owner(b"aaaa"), owner(pid(1), 1));
+        assert_eq!(routes.ufrag_owner(b"cccc"), owner(pid(1), 3));
+        assert_eq!(routes.ufrag_count(), 3);
+
+        drop(old);
+        assert_eq!(routes.ufrag_owner(b"aaaa"), None);
+        assert_eq!(routes.ufrag_owner(b"cccc"), owner(pid(1), 3));
+        drop(new);
+        drop(other);
+        assert_eq!(routes.ufrag_count(), 0);
+    }
+
+    #[test]
+    fn colliding_ufrag_stays_with_its_first_owner() {
+        let routes: RouteTable = Arc::default();
+        let first = UfragRegistration::new(&routes, &mut rtc_with_ufrag("same"), pid(1), 1);
+        let second = UfragRegistration::new(&routes, &mut rtc_with_ufrag("same"), pid(2), 2);
+        let first_owner = Some(UfragOwner {
+            pid: pid(1),
+            gen: 1,
+        });
+        assert_eq!(routes.ufrag_owner(b"same"), first_owner);
+
+        drop(second);
+        assert_eq!(routes.ufrag_owner(b"same"), first_owner);
+        drop(first);
+        assert_eq!(routes.ufrag_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn udp_reader_drops_stun_for_a_replaced_media_task() {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let server_addr = socket.local_addr().unwrap();
+        let (mut current, mut rx) = test_peer();
+        current.gen = 2;
+        let peers: Peers = Arc::new(RwLock::new(HashMap::from([(pid(1), current)])));
+        let routes: RouteTable = Arc::default();
+        register_ufrag(&routes, "old1", pid(1), 1);
+        register_ufrag(&routes, "new2", pid(1), 2);
+        tokio::spawn(udp_reader(socket, peers, Arc::clone(&routes)));
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let to_old = stun_binding_for(b"old1:cli");
+        client.send_to(&to_old, server_addr).await.unwrap();
+        let to_new = stun_binding_for(b"new2:cli");
+        client.send_to(&to_new, server_addr).await.unwrap();
+
+        assert_eq!(recv_udp(&mut rx).await, to_new);
+        assert!(rx.try_recv().is_err());
     }
 
     async fn recv_udp(rx: &mut mpsc::UnboundedReceiver<PeerCmd>) -> Vec<u8> {
@@ -2169,10 +2406,12 @@ mod tests {
     async fn udp_reader_routes_unknown_stun_by_ufrag_only() {
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let server_addr = socket.local_addr().unwrap();
-        let (a, mut a_rx) = test_peer("ufraga");
-        let (b, mut b_rx) = test_peer("ufragb");
+        let (a, mut a_rx) = test_peer();
+        let (b, mut b_rx) = test_peer();
         let peers: Peers = Arc::new(RwLock::new(HashMap::from([(pid(1), a), (pid(2), b)])));
-        let routes: RouteTable = Arc::new(DashMap::new());
+        let routes: RouteTable = Arc::default();
+        register_ufrag(&routes, "ufraga", pid(1), 0);
+        register_ufrag(&routes, "ufragb", pid(2), 0);
         tokio::spawn(udp_reader(socket, Arc::clone(&peers), Arc::clone(&routes)));
 
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -2197,11 +2436,11 @@ mod tests {
     async fn udp_reader_bounds_queued_packets_per_peer() {
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let server_addr = socket.local_addr().unwrap();
-        let (a, mut a_rx) = test_peer("ufraga");
+        let (a, mut a_rx) = test_peer();
         let inflight = Arc::clone(&a.udp_inflight);
         inflight.store(UDP_INFLIGHT_CAP - 1, Ordering::Relaxed);
         let peers: Peers = Arc::new(RwLock::new(HashMap::from([(pid(1), a)])));
-        let routes: RouteTable = Arc::new(DashMap::new());
+        let routes: RouteTable = Arc::default();
         tokio::spawn(udp_reader(socket, Arc::clone(&peers), Arc::clone(&routes)));
 
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -3353,11 +3592,11 @@ a=mid:3\r\n";
 
     #[test]
     fn fan_out_counts_forwarded_and_capped_packets() {
-        let (open, mut open_rx) = test_peer("open");
-        let (full, mut full_rx) = test_peer("full");
+        let (open, mut open_rx) = test_peer();
+        let (full, mut full_rx) = test_peer();
         full.video_inflight
             .store(VIDEO_INFLIGHT_CAP, Ordering::Relaxed);
-        let (source, mut source_rx) = test_peer("source");
+        let (source, mut source_rx) = test_peer();
         let peers = HashMap::from([(pid(1), source), (pid(2), open), (pid(3), full)]);
         let counters = Counters::default();
         let media = || ForwardedMedia {
@@ -4173,10 +4412,12 @@ a=mid:3\r\n";
     }
 
     async fn spawn_media_loop_after(first: &[ParticipantId]) -> MediaLoop {
-        let (server, mids, audio_pt, video_pt) = setup_server_rtc(2, 3);
+        let (mut server, mids, audio_pt, video_pt) = setup_server_rtc(2, 3);
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let local_addr = socket.local_addr().unwrap();
-        let (source, source_rx) = test_peer("source");
+        let routes: RouteTable = Arc::default();
+        let ice_ufrag = UfragRegistration::new(&routes, &mut server, pid(1), 0);
+        let (source, source_rx) = test_peer();
         let peers: Peers = Arc::new(RwLock::new(HashMap::from([(pid(2), source)])));
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (ws_tx, ws_rx) = WsSink::channel(64);
@@ -4190,9 +4431,9 @@ a=mid:3\r\n";
             Arc::new(AtomicUsize::new(0)),
             Arc::new(AtomicUsize::new(1)),
             Arc::new(AtomicUsize::new(0)),
-            Arc::new(std::sync::RwLock::new("own".into())),
+            ice_ufrag,
             Arc::clone(&peers),
-            Arc::new(DashMap::new()),
+            routes,
             audio_pt,
             video_pt,
             mids,
@@ -4388,7 +4629,7 @@ a=mid:3\r\n";
     #[tokio::test]
     async fn media_without_a_slot_is_counted_once_its_buffer_is_full() {
         let media = spawn_media_loop().await;
-        let (starved, _starved_rx) = test_peer("starved");
+        let (starved, _starved_rx) = test_peer();
         media.peers.write().await.insert(pid(3), starved);
 
         send_video(&media, pid(3), MEDIA_BUFFER_CAP);

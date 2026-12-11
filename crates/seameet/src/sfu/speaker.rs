@@ -200,7 +200,6 @@ mod tests {
             audio_inflight: Arc::new(AtomicUsize::new(0)),
             video_inflight: Arc::new(AtomicUsize::new(0)),
             udp_inflight: Arc::new(AtomicUsize::new(0)),
-            ice_ufrag: Arc::new(std::sync::RwLock::new("u".into())),
         };
         (peer, ws_rx)
     }
