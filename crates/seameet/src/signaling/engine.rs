@@ -456,6 +456,12 @@ impl SignalingState {
         true
     }
 
+    fn claimed_by_another_connection(&self, id: &ParticipantId, sink: &WsSink) -> bool {
+        self.connection_gens
+            .get(id)
+            .is_some_and(|claim| !claim.sink.same_channel(sink))
+    }
+
     pub(crate) fn evict(&mut self, id: &ParticipantId, room_id: &str, reason: Eviction) -> bool {
         let Some(member) = self
             .rooms
@@ -914,6 +920,14 @@ pub async fn dispatch(
         } => {
             let mut st = state.write().await;
 
+            // A newer connection may have claimed this identity while the
+            // caller was waiting; only the current claim writes membership.
+            if st.claimed_by_another_connection(participant, self_tx) {
+                warn!(participant = %participant, room = %room_id, "join from a superseded connection refused");
+                send_error(self_tx, 409, SUPERSEDED);
+                return;
+            }
+
             // Prune zombie members whose WS connection closed but whose
             // disconnect handler hasn't run yet (race on tab refresh).
             if let Some(room) = st.room_mut(room_id) {
@@ -1202,6 +1216,7 @@ pub async fn dispatch(
 // ── Connection lifecycle ────────────────────────────────────────────────
 
 pub(crate) const SERVER_SHUTDOWN: &str = "server shutting down";
+const SUPERSEDED: &str = "superseded by a newer connection";
 
 /// Runs the full lifecycle of a single connection through the signaling engine.
 ///
@@ -1271,7 +1286,7 @@ pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
                     }
                     Err(_) => {
                         warn!(participant = ?participant_id, "superseded by a newer connection");
-                        send_error(&tx, 409, "superseded by a newer connection");
+                        send_error(&tx, 409, SUPERSEDED);
                     }
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -1469,7 +1484,8 @@ pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
                         .read()
                         .await
                         .room(room_id)
-                        .is_some_and(|room| room.get(&pid).is_some());
+                        .and_then(|room| room.get(&pid))
+                        .is_some_and(|member| member.sink.same_channel(&tx));
                 if !admitted {
                     warn!(participant = %pid, room = room_id, "join not admitted, closing connection");
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -2101,6 +2117,40 @@ pub(crate) mod tests {
         assert!(check_bound_to_connection(&msg, a, "room", 1, &state)
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn late_join_from_a_superseded_connection_keeps_the_live_one() {
+        let state = Arc::new(RwLock::new(SignalingState::new()));
+        let a = ParticipantId::random();
+        let (old_sink, mut old_rx) = WsSink::channel(OUTBOUND_QUEUE_CAP);
+        let (live_sink, _live_rx) = WsSink::channel(OUTBOUND_QUEUE_CAP);
+        let join = SdpMessage::Join {
+            participant: a,
+            room_id: "room".to_owned(),
+            display_name: None,
+            token: None,
+        };
+        let raw = serde_json::to_string(&join).unwrap();
+        {
+            let mut st = state.write().await;
+            let (old_superseded, _) = oneshot::channel();
+            assert!(st.claim_connection(a, 1, &old_sink, false, old_superseded));
+            let (superseded, _) = oneshot::channel();
+            assert!(st.claim_connection(a, 2, &live_sink, false, superseded));
+        }
+        dispatch(&join, &raw, a, Role::Member, &live_sink, &state, 10, 10).await;
+
+        dispatch(&join, &raw, a, Role::Member, &old_sink, &state, 10, 10).await;
+
+        let st = state.read().await;
+        let member = st.room("room").and_then(|r| r.get(&a)).expect("member");
+        assert!(member.sink.same_channel(&live_sink));
+        assert!(st.sink(&a).is_some_and(|s| s.same_channel(&live_sink)));
+        let refused = std::iter::from_fn(|| old_rx.try_recv().ok())
+            .filter_map(|raw| serde_json::from_str(&raw).ok())
+            .any(|msg| matches!(msg, SdpMessage::Error { code: 409, .. }));
+        assert!(refused);
     }
 
     #[test]
