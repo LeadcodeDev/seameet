@@ -35,11 +35,18 @@
 //!
 //! - `tungstenite` (default): WebSocket signaling transport.
 //! - `sfu`: `SeaMeetServer` and the signaling engine. Implies `tungstenite`.
-//! - `opus-ffi`: native Opus codec through FFI for the `room` API.
 //! - `system-apps`: in-process apps attached to a room. Implies `sfu`.
 //! - `recording`: per-speaker room recording. Implies `system-apps`.
-//! - `room`: experimental in-process `Room` API. It does not carry media to
-//!   remote browsers yet.
+//!
+//! ### Unstable features
+//!
+//! - `room`: experimental in-process `Room` API with its `pipeline` and `rtp`
+//!   modules. It does not carry media to remote browsers yet.
+//! - `opus-ffi`: native Opus codec through FFI for the `room` API.
+//!
+//! What these two features expose is hidden from this documentation and is
+//! not covered by semantic versioning: it can change or be removed in any
+//! release, including a patch release.
 
 #[cfg(feature = "system-apps")]
 pub mod apps;
@@ -47,12 +54,14 @@ pub mod apps;
 mod codec;
 mod domain;
 #[cfg(feature = "room")]
+#[doc(hidden)]
 pub mod pipeline;
 #[cfg(feature = "recording")]
 pub mod recording;
 #[cfg(feature = "room")]
 mod room;
 #[cfg(feature = "room")]
+#[doc(hidden)]
 pub mod rtp;
 mod signaling;
 
@@ -115,19 +124,23 @@ pub use server_event::ServerEvent;
 #[cfg(feature = "sfu")]
 pub use server_stats::ServerStats;
 
-// ── Experimental in-process Room (feature `room`) ───────────────────────
+// ── Unstable in-process Room (feature `room`), outside the semver contract ──
 
 #[cfg(feature = "room")]
+#[doc(hidden)]
 pub use crate::codec::{
     AudioPassthrough, OpusDecoder, OpusEncoder, OpusEncoderConfig, Vp8Decoder, Vp8Encoder,
     Vp8EncoderConfig,
 };
 #[cfg(feature = "room")]
+#[doc(hidden)]
 pub use crate::domain::RoomEvent;
 #[cfg(feature = "room")]
+#[doc(hidden)]
 pub use crate::domain::{
     AudioSource, Decoder, EncodedAudio, EncodedVideo, Encoder, Passthrough, PcmFrame, Processor,
     ProcessorHint, TrackDirection, TrackHandle, TrackId, VideoFrame, VideoSource, VideoTrackKind,
 };
 #[cfg(feature = "room")]
+#[doc(hidden)]
 pub use room::{Room, RoomConfig, RoomHandle};

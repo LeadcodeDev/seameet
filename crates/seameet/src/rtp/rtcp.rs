@@ -13,6 +13,9 @@ const RTCP_PSFB: u8 = 206;
 const NACK_FMT: u8 = 1;
 /// FMT value for PLI (RFC 4585 §6.3.1).
 const PLI_FMT: u8 = 1;
+/// Common header of a feedback packet (RFC 4585 §6.1): the RTCP header, the
+/// sender SSRC and the media source SSRC.
+const FEEDBACK_HEADER_LEN: usize = 12;
 
 /// Minimal RTCP packet representations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,6 +120,17 @@ impl RtcpPacket {
         if buf.len() < expected_len {
             return Err(SeaMeetError::PeerConnection("RTCP packet truncated".into()));
         }
+        // Every branch below reads inside the declared length, so a length
+        // field that stops before the fields of its packet type is refused.
+        let min_len = match pt {
+            RTCP_RTPFB | RTCP_PSFB => FEEDBACK_HEADER_LEN,
+            _ => 8,
+        };
+        if expected_len < min_len {
+            return Err(SeaMeetError::PeerConnection(
+                "RTCP length field too short for its packet type".into(),
+            ));
+        }
 
         match pt {
             RTCP_SR => {
@@ -128,16 +142,12 @@ impl RtcpPacket {
                 Ok(Self::ReceiverReport { ssrc })
             }
             RTCP_RTPFB if fmt == NACK_FMT => {
-                if buf.len() < 12 {
-                    return Err(SeaMeetError::PeerConnection("NACK packet too short".into()));
-                }
                 let ssrc = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
-                let fci_bytes = &buf[12..expected_len];
                 let mut lost_packets = Vec::new();
-                let mut i = 0;
-                while i + 3 < fci_bytes.len() + 1 && i + 1 < fci_bytes.len() {
-                    let pid = u16::from_be_bytes([fci_bytes[i], fci_bytes[i + 1]]);
-                    let blp = u16::from_be_bytes([fci_bytes[i + 2], fci_bytes[i + 3]]);
+                let (entries, _) = buf[FEEDBACK_HEADER_LEN..expected_len].as_chunks::<4>();
+                for &[pid_hi, pid_lo, blp_hi, blp_lo] in entries {
+                    let pid = u16::from_be_bytes([pid_hi, pid_lo]);
+                    let blp = u16::from_be_bytes([blp_hi, blp_lo]);
                     lost_packets.push(pid);
                     // Decode BLP bitmask: bit k set means pid+k+1 is also lost.
                     for bit in 0..16u16 {
@@ -145,14 +155,10 @@ impl RtcpPacket {
                             lost_packets.push(pid.wrapping_add(bit + 1));
                         }
                     }
-                    i += 4;
                 }
                 Ok(Self::Nack { ssrc, lost_packets })
             }
             RTCP_PSFB if fmt == PLI_FMT => {
-                if buf.len() < 12 {
-                    return Err(SeaMeetError::PeerConnection("PLI packet too short".into()));
-                }
                 let ssrc = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
                 Ok(Self::Pli { ssrc })
             }
@@ -213,5 +219,72 @@ mod tests {
     #[test]
     fn test_rtcp_too_short() {
         assert!(RtcpPacket::from_bytes(&[0u8; 4]).is_err());
+    }
+
+    /// A feedback packet of 12 bytes whose length field declares `words`.
+    fn feedback_with_length(pt: u8, fmt: u8, words: u16) -> [u8; 12] {
+        let mut buf = [0u8; 12];
+        buf[0] = 0x80 | fmt;
+        buf[1] = pt;
+        buf[2..4].copy_from_slice(&words.to_be_bytes());
+        buf
+    }
+
+    #[test]
+    fn test_nack_with_short_length_field_is_an_error() {
+        for words in [0, 1] {
+            let buf = feedback_with_length(RTCP_RTPFB, NACK_FMT, words);
+            assert!(
+                RtcpPacket::from_bytes(&buf).is_err(),
+                "length field {words} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn test_pli_with_short_length_field_is_an_error() {
+        for words in [0, 1] {
+            let buf = feedback_with_length(RTCP_PSFB, PLI_FMT, words);
+            assert!(RtcpPacket::from_bytes(&buf).is_err());
+        }
+    }
+
+    #[test]
+    fn test_report_with_zero_length_field_is_an_error() {
+        for pt in [RTCP_SR, RTCP_RR] {
+            let buf = [0x80, pt, 0, 0, 0, 0, 0, 1];
+            assert!(RtcpPacket::from_bytes(&buf).is_err());
+        }
+    }
+
+    #[test]
+    fn test_nack_without_fci_has_no_lost_packets() {
+        let buf = feedback_with_length(RTCP_RTPFB, NACK_FMT, 2);
+        assert_eq!(
+            RtcpPacket::from_bytes(&buf).expect("decode"),
+            RtcpPacket::Nack {
+                ssrc: 0,
+                lost_packets: Vec::new()
+            }
+        );
+    }
+
+    #[test]
+    fn test_from_bytes_never_panics_on_short_or_inconsistent_input() {
+        for pt in [RTCP_SR, RTCP_RR, RTCP_RTPFB, RTCP_PSFB, 0] {
+            for fmt in [0, 1, 15] {
+                for words in 0..6u16 {
+                    for len in 0..24usize {
+                        let mut buf = vec![0xFFu8; len];
+                        if len >= 4 {
+                            buf[0] = 0x80 | fmt;
+                            buf[1] = pt;
+                            buf[2..4].copy_from_slice(&words.to_be_bytes());
+                        }
+                        let _ = RtcpPacket::from_bytes(&buf);
+                    }
+                }
+            }
+        }
     }
 }

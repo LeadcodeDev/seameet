@@ -40,7 +40,7 @@ seameet is a single crate. Its public API is the crate root: `SeaMeetServer` and
 | `domain`    | Shared types and errors (`ParticipantId`, `SeaMeetError`)                                                        |
 | `signaling` | WebSocket signaling engine — dispatches join, offer/answer, ICE candidates, mute/unmute, E2EE key exchange, chat |
 | `sfu`       | SFU server logic — receives streams and selectively forwards them to other peers (`sfu` feature)                 |
-| `rtp`, `codec`, `pipeline` | Media pipeline of the experimental `Room` API (`room` feature); `rtp` and `pipeline` are public there |
+| `rtp`, `codec`, `pipeline` | Media pipeline of the experimental `Room` API (`room` feature, unstable); `rtp` and `pipeline` are reachable there but hidden from the docs |
 
 ```
 ┌────────────────────────────────────────────────────────────────────┐
@@ -228,6 +228,8 @@ let manifest = server.finalize_recording(&format!("{id}/manifest.json")).await?;
 ### Room API (experimental)
 
 > **Experimental, behind the `room` feature.** `Room` does not carry media to remote browsers yet: `add_participant` ignores its signaling and processor arguments, and each participant's socket is bound to `127.0.0.1`. Use `SeaMeetServer` (feature `sfu`) for real calls.
+>
+> **Unstable.** Everything the `room` feature exposes is hidden from the generated documentation and is not covered by semantic versioning: it can change or be removed in any release.
 
 The `Room` is the high-level abstraction for managing participants and media. You create a room, add participants with a signaling backend and a media processor, and react to events asynchronously.
 
@@ -498,8 +500,8 @@ The `seameet` crate uses feature flags to keep the dependency tree lean:
 | ------------- | ------- | ----------------------------------------------------- |
 | `tungstenite` | yes     | WebSocket signaling transport via `tokio-tungstenite` |
 | `sfu`         | no      | `SeaMeetServer`, its builder and the signaling engine (implies `tungstenite`) |
-| `opus-ffi`    | no      | Native Opus encoder/decoder through FFI bindings (implies `room`) |
-| `room`        | no      | Experimental in-process `Room` API and its media pipeline (`pipeline`, `rtp` modules) |
+| `opus-ffi`    | no      | **Unstable.** Native Opus encoder/decoder through FFI bindings for the `Room` API (implies `room`) |
+| `room`        | no      | **Unstable.** Experimental in-process `Room` API and its media pipeline (`pipeline`, `rtp` modules); hidden from the docs, no semver guarantee |
 | `system-apps` | no      | System identities: apps attached to a room that decrypt E2EE media (implies `sfu`) |
 | `recording`   | no      | Per-participant audio recording through a `RecordingSink`, with the `FsSink` adapter (implies `system-apps`) |
 | `recording-s3` | no     | `S3Sink`: recording storage in an S3-compatible bucket (implies `recording`) |
