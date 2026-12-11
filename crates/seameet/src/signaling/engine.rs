@@ -844,6 +844,37 @@ fn is_p256_public_key(key: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || *b == b'+' || *b == b'/')
 }
 
+/// Longest `identity_key`, `signature` or `encrypted_key` accepted, in
+/// bytes. The values clients send are base64 strings of 80 to 96 characters.
+const MAX_E2EE_FIELD_BYTES: usize = 256;
+
+/// Names the E2EE message whose key material is longer than any client
+/// produces, if `sdp` is one.
+fn oversized_e2ee_field(sdp: &SdpMessage) -> Option<&'static str> {
+    let too_long = |field: &str| field.len() > MAX_E2EE_FIELD_BYTES;
+    match sdp {
+        SdpMessage::E2eePublicKey {
+            identity_key,
+            signature,
+            ..
+        } if identity_key.as_deref().is_some_and(too_long)
+            || signature.as_deref().is_some_and(too_long) =>
+        {
+            Some("e2ee_public_key")
+        }
+        SdpMessage::E2eeSenderKey { encrypted_key, .. } if too_long(encrypted_key) => {
+            Some("e2ee_sender_key")
+        }
+        _ => None,
+    }
+}
+
+/// Serializes a client message from its typed fields, so that a relay never
+/// carries JSON the server did not parse.
+fn relayed(sdp: &SdpMessage) -> Option<String> {
+    serde_json::to_string(sdp).ok()
+}
+
 fn send_error(tx: &WsSink, code: u16, message: impl Into<String>) {
     let err = SdpMessage::Error {
         code,
@@ -1105,8 +1136,9 @@ pub async fn dispatch(
             }
             let peers = st.peers(room_id, &pid);
             drop(st);
+            let json = relayed(sdp)?;
             for peer_tx in peers {
-                let _ = peer_tx.send(raw.to_owned());
+                let _ = peer_tx.send(json.clone());
             }
         }
         SdpMessage::ScreenShareStopped { room_id, .. } => {
@@ -1116,16 +1148,18 @@ pub async fn dispatch(
             }
             let peers = st.peers(room_id, &pid);
             drop(st);
+            let json = relayed(sdp)?;
             for peer_tx in peers {
-                let _ = peer_tx.send(raw.to_owned());
+                let _ = peer_tx.send(json.clone());
             }
         }
         SdpMessage::VideoConfigChanged { room_id, .. } => {
             let st = state.read().await;
             let peers = st.peers(room_id, &pid);
             drop(st);
+            let json = relayed(sdp)?;
             for peer_tx in peers {
-                let _ = peer_tx.send(raw.to_owned());
+                let _ = peer_tx.send(json.clone());
             }
         }
         SdpMessage::ChatMessage {
@@ -1162,10 +1196,11 @@ pub async fn dispatch(
             signature,
             ..
         } => {
+            let json = relayed(sdp)?;
             let mut st = state.write().await;
             if let Some(room) = st.room_mut(room_id) {
                 room.set_e2ee(&pid, true);
-                room.broadcast(raw, &pid);
+                room.broadcast(&json, &pid);
                 let announcement = KeyAnnouncement {
                     public_key: public_key.clone(),
                     identity_key: identity_key.clone(),
@@ -1182,10 +1217,11 @@ pub async fn dispatch(
         SdpMessage::E2eeKeyRotation {
             room_id, key_id, ..
         } => {
+            let json = relayed(sdp)?;
             let mut st = state.write().await;
             if let Some(room) = st.room_mut(room_id) {
                 room.set_e2ee(&pid, true);
-                room.broadcast(raw, &pid);
+                room.broadcast(&json, &pid);
                 room.notify_apps(&AppSignal::KeyRotation {
                     from: pid,
                     key_id: *key_id,
@@ -1214,7 +1250,7 @@ pub async fn dispatch(
                 return None;
             }
             if let Some(peer_tx) = st.sink(to) {
-                let _ = peer_tx.send(raw.to_owned());
+                let _ = peer_tx.send(relayed(sdp)?);
             }
         }
         SdpMessage::StartRecording { room_id, .. } => {
@@ -1676,6 +1712,12 @@ pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
         if matches!(&sdp, SdpMessage::Leave { .. }) {
             info!(participant = %pid, room = %joined_room, "leave: closing connection");
             break None;
+        }
+
+        if let Some(kind) = oversized_e2ee_field(&sdp) {
+            warn!(participant = %pid, kind, "oversized e2ee field dropped");
+            send_error(&tx, 400, format!("malformed {kind}"));
+            continue;
         }
 
         // Past the connection guard, the key comes from this participant
@@ -2324,6 +2366,92 @@ pub(crate) mod tests {
 
         assert!(task.await.unwrap_err().is_panic());
         wait_for_cleanup(&state, &hooks).await;
+    }
+
+    fn p256_key() -> String {
+        format!("B{}=", "A".repeat(86))
+    }
+
+    #[tokio::test]
+    async fn relayed_e2ee_messages_carry_only_typed_fields() {
+        let state = Arc::new(RwLock::new(SignalingState::new()));
+        let (a, b) = (ParticipantId::random(), ParticipantId::random());
+        let mut sender = Client::connect(&state, NoopHooks);
+        sender.join(a, None);
+        sender.room_status().await;
+        let mut receiver = Client::connect(&state, NoopHooks);
+        receiver.join(b, None);
+        receiver.ready().await;
+
+        let padding = "x".repeat(32 * 1024);
+        for body in [
+            format!(r#""type":"e2ee_public_key","public_key":"{}""#, p256_key()),
+            r#""type":"e2ee_key_rotation","key_id":2"#.to_owned(),
+            format!(r#""type":"e2ee_sender_key","to":"{b}","encrypted_key":"AAAA","key_id":2"#),
+        ] {
+            sender
+                .input
+                .send(format!(
+                    r#"{{{body},"from":"{a}","room_id":"room","padding":"{padding}"}}"#
+                ))
+                .unwrap();
+        }
+
+        let mut kinds = Vec::new();
+        while kinds.len() < 3 {
+            let raw =
+                tokio::time::timeout(std::time::Duration::from_secs(2), receiver.output.recv())
+                    .await
+                    .expect("timeout")
+                    .expect("closed");
+            let msg: SdpMessage = serde_json::from_str(&raw).unwrap();
+            if msg.kind().starts_with("e2ee_") {
+                assert!(raw.len() < 512, "{} bytes relayed", raw.len());
+                kinds.push(msg.kind());
+            }
+        }
+        assert_eq!(
+            kinds,
+            ["e2ee_public_key", "e2ee_key_rotation", "e2ee_sender_key"]
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_e2ee_fields_are_refused() {
+        let state = Arc::new(RwLock::new(SignalingState::new()));
+        let (a, b) = (ParticipantId::random(), ParticipantId::random());
+        let mut sender = Client::connect(&state, NoopHooks);
+        sender.join(a, None);
+        sender.room_status().await;
+        let mut receiver = Client::connect(&state, NoopHooks);
+        receiver.join(b, None);
+        receiver.ready().await;
+        let long = "A".repeat(MAX_E2EE_FIELD_BYTES + 1);
+
+        for msg in [
+            SdpMessage::E2eePublicKey {
+                from: a,
+                room_id: "room".to_owned(),
+                public_key: p256_key(),
+                identity_key: None,
+                signature: Some(long.clone()),
+            },
+            SdpMessage::E2eeSenderKey {
+                from: a,
+                to: b,
+                room_id: "room".to_owned(),
+                encrypted_key: long.clone(),
+                key_id: 1,
+            },
+        ] {
+            sender
+                .input
+                .send(serde_json::to_string(&msg).unwrap())
+                .unwrap();
+            assert_eq!(error_code(&mut sender).await, 400);
+        }
+        let relayed = drain(&mut receiver, std::time::Duration::from_millis(100)).await;
+        assert!(relayed.iter().all(|m| !m.kind().starts_with("e2ee_")));
     }
 
     struct StalledRateCheck;
