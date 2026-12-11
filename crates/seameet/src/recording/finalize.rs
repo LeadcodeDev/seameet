@@ -343,6 +343,7 @@ fn recovered_track(participant_id: ParticipantId) -> Track {
         packets: 0,
         discarded_packets: 0,
         lost_ms: 0,
+        undecryptable: Vec::new(),
         segments: Vec::new(),
     }
 }
@@ -596,6 +597,7 @@ mod tests {
             packets: 0,
             discarded_packets: 0,
             lost_ms: 0,
+            undecryptable: Vec::new(),
             segments,
         }
     }

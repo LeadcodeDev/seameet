@@ -693,6 +693,81 @@ async fn undecryptable_participant_is_reported_to_hosts() {
 }
 
 #[tokio::test]
+async fn missed_key_rotation_is_reported_asked_for_again_and_listed() {
+    let dir = TempDir::new().unwrap();
+    let server = recorded(&dir).await;
+    let mut events = server.events();
+    let mut a = Peer::join_with(&server, HOST).await;
+    let mut b = Peer::join(&server).await;
+    b.announce();
+    start(&a);
+    let id = started(&mut a).await;
+    let app = attached(&mut b).await;
+    const OLD: [u8; 32] = [0xB0; 32];
+    const NEW: [u8; 32] = [0xB1; 32];
+    give_key(&mut b, app, &OLD).await;
+
+    let tap = room_tap(&server.recordings().taps, ROOM);
+    let b_id = b.id();
+    let base = Instant::now();
+    let frame = |at_ms: u64, raw: &[u8; 32], key_id: u32, ctr: u32| TappedPacket {
+        from: b_id,
+        ssrc: 2,
+        rtp_ts: (at_ms * 48) as u32,
+        received_at: base + Duration::from_millis(at_ms),
+        payload: Bytes::from(seal_frame(raw, key_id, b_id, ctr, &[], &[0x78, ctr as u8])),
+    };
+    for n in 0..50 {
+        tap.offer(|| frame(u64::from(n) * 20, &OLD, 0, n + 1));
+    }
+    let announced = app_keys(&b, app);
+    for n in 0..120 {
+        tap.offer(|| frame(1_000 + u64::from(n) * 100, &NEW, 1, n + 1));
+    }
+    assert_eq!(
+        error(&mut a, 424).await,
+        format!("recording: cannot decrypt audio from {b_id}")
+    );
+
+    while app_keys(&b, app) == announced {
+        b.next().await;
+    }
+    let announcement = b
+        .seen
+        .iter()
+        .filter_map(|m| crate::apps::tests::app_announcement(m, app))
+        .next_back()
+        .expect("announcement");
+    b.send(&SdpMessage::E2eeSenderKey {
+        from: b_id,
+        to: app,
+        room_id: ROOM.into(),
+        encrypted_key: b
+            .client
+            .wrap_sender_key(&app_public(&announcement.public_key), &NEW),
+        key_id: 1,
+    });
+    let mut ticker = interval(Duration::from_millis(20));
+    for n in 0..50 {
+        ticker.tick().await;
+        tap.offer(|| frame(13_000 + u64::from(n) * 20, &NEW, 1, n + 121));
+    }
+
+    server.stop_recording(ROOM).await.unwrap();
+    assert_eq!(finished(&mut events, Duration::from_secs(5)).await, id);
+    let manifest = manifest(dir.path(), id);
+    let t = track(&manifest, b_id);
+    assert_eq!(t.status, TrackStatus::Ok);
+    assert!(t.packets > 50, "{} packets", t.packets);
+    let [gap] = t.undecryptable.as_slice() else {
+        panic!("expected one gap, got {:?}", t.undecryptable);
+    };
+    let lost = gap.to_ms - gap.from_ms;
+    assert!((11_900..13_000).contains(&lost), "{lost} ms");
+    assert!(t.file.is_some());
+}
+
+#[tokio::test]
 async fn dropped_audio_is_reported_to_hosts_once() {
     let dir = TempDir::new().unwrap();
     let server = recorded(&dir).await;
@@ -1060,6 +1135,7 @@ async fn interrupted_at(
             packets: audio.len() as u64,
             discarded_packets: 0,
             lost_ms: 0,
+            undecryptable: Vec::new(),
             segments: vec![Segment {
                 index: 0,
                 start_ms: 0,

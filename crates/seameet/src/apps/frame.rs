@@ -5,6 +5,8 @@ use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use hkdf::Hkdf;
 use p256::elliptic_curve::subtle::ConstantTimeEq;
 use sha2::Sha256;
+use tokio::sync::mpsc;
+use tracing::debug;
 use uuid::fmt::Hyphenated;
 use zeroize::Zeroizing;
 
@@ -47,6 +49,7 @@ impl Attributed for KeyEvent {
 pub struct FrameDecryptor {
     senders: HashMap<ParticipantId, Vec<Chain>>,
     updates: QuotaReceiver<KeyEvent>,
+    key_requests: Option<mpsc::Sender<ParticipantId>>,
 }
 
 /// Reason an E2EE frame could not be decrypted.
@@ -74,7 +77,35 @@ impl FrameDecryptor {
         Self {
             senders: HashMap::new(),
             updates,
+            key_requests: None,
         }
+    }
+
+    pub(crate) fn with_key_requests(mut self, requests: mpsc::Sender<ParticipantId>) -> Self {
+        self.key_requests = Some(requests);
+        self
+    }
+
+    /// Asks `from` to send its current sender key again, for example after
+    /// [`FrameError::UnknownKeyId`]: the app announces its public key to that
+    /// participant once more, which a client answers with its sender key. A
+    /// request is dropped when too many are pending, so ask again while
+    /// frames keep failing.
+    pub fn request_key(&self, from: ParticipantId) {
+        let refused = self
+            .key_requests
+            .as_ref()
+            .is_some_and(|requests| requests.try_send(from).is_err());
+        if refused {
+            debug!(participant = %from, "sender key request dropped");
+        }
+    }
+
+    /// Installs the sender keys received so far. [`Self::decrypt`] does it
+    /// too; an app that goes long without a frame calls this so the bounded
+    /// key queue does not fill up.
+    pub fn install_pending_keys(&mut self) {
+        self.drain();
     }
 
     /// Decrypts one E2EE frame (an RTP payload) sent by `from`. Returns the codec header followed by the plaintext; for Opus that is the plain Opus payload.

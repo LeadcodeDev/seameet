@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use super::key::{chunk_key, ObjectKey};
 use super::manifest::{
-    rfc3339_millis, Chunk, Event, EventKind, Manifest, ManifestStatus, Presence, RecorderInfo,
+    rfc3339_millis, Chunk, Event, EventKind, Gap, Manifest, ManifestStatus, Presence, RecorderInfo,
     Segment, Track, TrackStatus,
 };
 use super::opus::{
@@ -23,11 +23,23 @@ use crate::sfu::tap::{RosterSnapshot, TapDrops, TappedPacket};
 
 pub(crate) trait Decrypt: Send + 'static {
     fn decrypt(&mut self, from: ParticipantId, frame: &[u8]) -> Result<Vec<u8>, FrameError>;
+
+    fn request_key(&mut self, _from: ParticipantId) {}
+
+    fn install_pending_keys(&mut self) {}
 }
 
 impl Decrypt for FrameDecryptor {
     fn decrypt(&mut self, from: ParticipantId, frame: &[u8]) -> Result<Vec<u8>, FrameError> {
         FrameDecryptor::decrypt(self, from, frame)
+    }
+
+    fn request_key(&mut self, from: ParticipantId) {
+        FrameDecryptor::request_key(self, from);
+    }
+
+    fn install_pending_keys(&mut self) {
+        FrameDecryptor::install_pending_keys(self);
     }
 }
 
@@ -39,6 +51,10 @@ pub(crate) const TRACK_BYTES_PER_SEC: u64 = 64 * 1024;
 pub(crate) const TRACK_BYTE_BURST: u64 = 10 * TRACK_BYTES_PER_SEC;
 pub(crate) const MAX_TRACKS: usize = 256;
 pub(crate) const UNDECRYPTABLE_AFTER: Duration = Duration::from_secs(10);
+pub(crate) const KEY_REQUEST_EVERY: Duration = Duration::from_secs(5);
+/// Shorter runs of failed frames are not worth a manifest entry.
+pub(crate) const GAP_MIN_MS: u64 = 100;
+pub(crate) const GAPS_PER_TRACK: usize = 64;
 pub(crate) const RESYNC_MS: i64 = 1_000;
 const RESYNC: u64 = RESYNC_MS.unsigned_abs();
 pub(crate) const SEGMENT_CAP: usize = 10;
@@ -275,6 +291,17 @@ impl SegmentLimit {
     }
 }
 
+/// A run of frames that failed to decrypt, open until one decrypts.
+struct Failing {
+    since: Instant,
+    gap: Gap,
+    warned: bool,
+}
+
+fn loses_audio(error: FrameError) -> bool {
+    !matches!(error, FrameError::Replayed | FrameError::TooOld)
+}
+
 struct OpenChunk {
     writer: OggOpusWriter,
     opened_at: Instant,
@@ -307,7 +334,9 @@ struct TrackState {
     events: usize,
     first_e2ee_at: Option<Instant>,
     first_decrypted_ms: Option<u64>,
-    warned: bool,
+    failing: Option<Failing>,
+    gaps: Vec<Gap>,
+    key_requested_at: Option<Instant>,
     guard: DecryptGuard,
     limit: SegmentLimit,
     budget: ByteBudget,
@@ -333,7 +362,9 @@ impl TrackState {
             events: 0,
             first_e2ee_at: None,
             first_decrypted_ms: None,
-            warned: false,
+            failing: None,
+            gaps: Vec::new(),
+            key_requested_at: None,
             guard: DecryptGuard::new(),
             limit: SegmentLimit::new(),
             budget: ByteBudget::new(),
@@ -351,18 +382,72 @@ impl TrackState {
     }
 
     fn check_undecryptable(&mut self, at: Instant) -> Option<IngestOutput> {
-        let first = self.first_e2ee_at?;
-        if self.warned
-            || self.first_decrypted_ms.is_some()
-            || at.saturating_duration_since(first) < UNDECRYPTABLE_AFTER
-        {
+        let failing = self.failing.as_mut()?;
+        if failing.warned || at.saturating_duration_since(failing.since) < UNDECRYPTABLE_AFTER {
             return None;
         }
-        self.warned = true;
+        failing.warned = true;
         Some(IngestOutput::Undecryptable {
             participant: self.pid,
             display_name: self.display_name.clone(),
         })
+    }
+
+    fn frame_lost(&mut self, t: u64, at: Instant) {
+        match self.failing.as_mut() {
+            Some(failing) => failing.gap.to_ms = failing.gap.to_ms.max(t),
+            None => {
+                self.failing = Some(Failing {
+                    since: at,
+                    gap: Gap {
+                        from_ms: t,
+                        to_ms: t,
+                    },
+                    warned: false,
+                });
+            }
+        }
+    }
+
+    /// Whether to ask the sender for its key again: at once for a key id the
+    /// recorder never got, and after a first wait when it holds no key at
+    /// all, which is the normal state while the key exchange completes.
+    fn key_request_due(&mut self, error: FrameError, at: Instant) -> bool {
+        let last = match (error, self.key_requested_at, &self.failing) {
+            (FrameError::UnknownKeyId(_) | FrameError::NoKey, Some(last), _) => Some(last),
+            (FrameError::UnknownKeyId(_), None, _) => None,
+            (FrameError::NoKey, None, Some(failing)) => Some(failing.since),
+            _ => return false,
+        };
+        let due = last.is_none_or(|last| at.saturating_duration_since(last) >= KEY_REQUEST_EVERY);
+        if due {
+            self.key_requested_at = Some(at);
+        }
+        due
+    }
+
+    fn end_gap(&mut self) {
+        self.key_requested_at = None;
+        let Some(Failing { gap, .. }) = self.failing.take() else {
+            return;
+        };
+        if gap.to_ms - gap.from_ms < GAP_MIN_MS {
+            return;
+        }
+        let full = self.gaps.len() >= GAPS_PER_TRACK;
+        match self.gaps.last_mut() {
+            Some(last) if full => last.to_ms = gap.to_ms,
+            _ => self.gaps.push(gap),
+        }
+    }
+
+    fn undecryptable_gaps(&self) -> Vec<Gap> {
+        let open = self
+            .failing
+            .as_ref()
+            .map(|failing| &failing.gap)
+            .filter(|gap| gap.to_ms - gap.from_ms >= GAP_MIN_MS);
+        self.gaps.iter().chain(open).cloned().collect()
     }
 
     fn drop_audio(&mut self, id: RecordingId, closed: &mut Closed) -> IngestOutput {
@@ -618,6 +703,7 @@ impl TrackState {
             lost_ms: drops
                 .of(self.pid)
                 .saturating_mul(FRAME_SAMPLES / SAMPLES_PER_MS),
+            undecryptable: self.undecryptable_gaps(),
             segments: self.segments.clone(),
         }
     }
@@ -690,11 +776,16 @@ impl<D: Decrypt> Ingest<D> {
             track.first_e2ee_at.get_or_insert(at);
             if !track.guard.admit(&mut self.failures, at) {
                 track.discarded += 1;
+                if track.failing.is_some() {
+                    track.frame_lost(t, at);
+                    out.extend(track.check_undecryptable(at));
+                }
                 return;
             }
             match self.decryptor.decrypt(packet.from, &packet.payload) {
                 Ok(plain) => {
                     track.guard.pass();
+                    track.end_gap();
                     decrypted = plain;
                     &decrypted
                 }
@@ -703,7 +794,13 @@ impl<D: Decrypt> Ingest<D> {
                         track.guard.fail(&mut self.failures, packet.from, at);
                     }
                     track.discarded += 1;
-                    out.extend(track.check_undecryptable(at));
+                    if loses_audio(error) {
+                        track.frame_lost(t, at);
+                        if track.key_request_due(error, at) {
+                            self.decryptor.request_key(packet.from);
+                        }
+                        out.extend(track.check_undecryptable(at));
+                    }
                     return;
                 }
             }
@@ -717,6 +814,7 @@ impl<D: Decrypt> Ingest<D> {
     }
 
     pub(crate) fn on_roster(&mut self, roster: RosterSnapshot, out: &mut Vec<IngestOutput>) {
+        self.decryptor.install_pending_keys();
         let t = self.offset(roster.at);
         let mut seen = HashSet::with_capacity(roster.participants.len());
         for status in roster.participants {
@@ -752,6 +850,7 @@ impl<D: Decrypt> Ingest<D> {
             if track.present && !seen.contains(&track.pid) {
                 track.close_presence(t);
                 track.record(&mut self.events, t, EventKind::Leave);
+                track.end_gap();
             }
             if track
                 .chunk_opened_at()
@@ -853,19 +952,33 @@ mod tests {
     #[derive(Default)]
     struct FakeDecryptor {
         keys: HashSet<ParticipantId>,
+        key_ids: HashMap<ParticipantId, u8>,
         calls: HashMap<ParticipantId, usize>,
+        requests: Vec<ParticipantId>,
+        installs: usize,
     }
 
     impl Decrypt for FakeDecryptor {
         fn decrypt(&mut self, from: ParticipantId, frame: &[u8]) -> Result<Vec<u8>, FrameError> {
             *self.calls.entry(from).or_default() += 1;
-            if !self.keys.contains(&from) {
-                Err(FrameError::NoKey)
-            } else if frame.first() == Some(&0xBA) {
-                Err(FrameError::Authentication)
-            } else {
-                Ok(frame[1..].to_vec())
+            let key_id = self.key_ids.get(&from).copied().unwrap_or(0);
+            match frame.first().copied() {
+                _ if !self.keys.contains(&from) => Err(FrameError::NoKey),
+                Some(0xBA) => Err(FrameError::Authentication),
+                Some(0xDD) => Err(FrameError::Replayed),
+                Some(sealed_with) if sealed_with != key_id => {
+                    Err(FrameError::UnknownKeyId(sealed_with))
+                }
+                _ => Ok(frame[1..].to_vec()),
             }
+        }
+
+        fn request_key(&mut self, from: ParticipantId) {
+            self.requests.push(from);
+        }
+
+        fn install_pending_keys(&mut self) {
+            self.installs += 1;
         }
     }
 
@@ -887,6 +1000,10 @@ mod tests {
 
     fn sealed(n: u8) -> Vec<u8> {
         vec![0x00, 0x78, n]
+    }
+
+    fn sealed_with(key_id: u8, n: u8) -> Vec<u8> {
+        vec![key_id, 0x78, n]
     }
 
     fn member(id: ParticipantId, e2ee: bool, audio_muted: bool) -> ParticipantStatus {
@@ -962,6 +1079,21 @@ mod tests {
 
         fn add_key(&mut self, id: ParticipantId) {
             self.ingest.decryptor.keys.insert(id);
+        }
+
+        fn rotate_key(&mut self, id: ParticipantId, key_id: u8) {
+            self.ingest.decryptor.key_ids.insert(id, key_id);
+        }
+
+        fn key_requests(&self) -> &[ParticipantId] {
+            &self.ingest.decryptor.requests
+        }
+
+        fn e2ee(&mut self, from: ParticipantId, key_id: u8, range: std::ops::Range<u32>) {
+            for i in range {
+                let at = u64::from(i) * 20;
+                self.pkt(from, 1, i * 960, at, sealed_with(key_id, i as u8));
+            }
         }
 
         fn calls(&self, id: ParticipantId) -> usize {
@@ -1252,6 +1384,144 @@ mod tests {
         let t = track(&m, a());
         assert_eq!(t.status, TrackStatus::Ok);
         assert_eq!(t.first_decrypted_ms, Some(15_000));
+    }
+
+    #[test]
+    fn missed_rotation_is_reported_asked_for_and_listed() {
+        let mut f = Fixture::new(false);
+        f.roster(0, vec![member(a(), true, false)]);
+        f.add_key(a());
+        f.e2ee(a(), 0, 0..100);
+        assert!(f.key_requests().is_empty());
+
+        f.e2ee(a(), 1, 100..700);
+        assert_eq!(f.key_requests(), [a(), a(), a()]);
+        assert_eq!(undecryptable(&f.out), vec![a()]);
+        let during = f.manifest();
+        assert_eq!(track(&during, a()).status, TrackStatus::Ok);
+        assert_eq!(
+            track(&during, a()).undecryptable,
+            vec![Gap {
+                from_ms: 2_000,
+                to_ms: 13_980
+            }]
+        );
+
+        f.rotate_key(a(), 1);
+        f.e2ee(a(), 1, 700..800);
+        f.e2ee(a(), 2, 800..1_400);
+        assert_eq!(f.key_requests().len(), 6);
+        assert_eq!(undecryptable(&f.out), vec![a(), a()]);
+        let (m, _) = f.finish(28_000);
+        let t = track(&m, a());
+        assert_eq!(t.status, TrackStatus::Ok);
+        assert_eq!((t.packets, t.discarded_packets), (200, 1_200));
+        assert_eq!(
+            t.undecryptable,
+            vec![
+                Gap {
+                    from_ms: 2_000,
+                    to_ms: 13_980
+                },
+                Gap {
+                    from_ms: 16_000,
+                    to_ms: 27_980
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn a_key_is_asked_for_only_after_the_first_exchange_had_time() {
+        let mut f = Fixture::new(false);
+        f.roster(0, vec![member(a(), true, false)]);
+        f.e2ee(a(), 0, 0..200);
+        assert!(f.key_requests().is_empty());
+        f.e2ee(a(), 0, 200..600);
+        assert_eq!(f.key_requests(), [a(), a()]);
+        f.add_key(a());
+        f.e2ee(a(), 0, 600..650);
+        let (m, _) = f.finish(13_000);
+        assert_eq!(
+            track(&m, a()).undecryptable,
+            vec![Gap {
+                from_ms: 0,
+                to_ms: 11_980
+            }]
+        );
+    }
+
+    #[test]
+    fn short_failures_and_replays_are_not_listed() {
+        let mut f = Fixture::new(false);
+        f.roster(0, vec![member(a(), true, false)]);
+        f.add_key(a());
+        f.e2ee(a(), 0, 0..50);
+        f.e2ee(a(), 1, 50..53);
+        f.e2ee(a(), 0, 53..100);
+        for i in 100..700u32 {
+            let at = u64::from(i) * 20;
+            f.pkt(a(), 1, i * 960, at, vec![0xDD, 0x78, i as u8]);
+        }
+        assert!(undecryptable(&f.out).is_empty());
+        let (m, _) = f.finish(14_000);
+        assert!(track(&m, a()).undecryptable.is_empty());
+        assert_eq!(track(&m, a()).discarded_packets, 603);
+    }
+
+    #[test]
+    fn a_gap_ends_when_the_participant_leaves() {
+        let mut f = Fixture::new(false);
+        f.roster(0, vec![member(a(), true, false)]);
+        f.add_key(a());
+        f.e2ee(a(), 1, 0..100);
+        f.roster(2_500, vec![]);
+        f.roster(60_000, vec![member(a(), true, false)]);
+        f.e2ee(a(), 1, 3_000..3_600);
+        assert_eq!(undecryptable(&f.out), vec![a()]);
+        let (m, _) = f.finish(72_000);
+        assert_eq!(
+            track(&m, a()).undecryptable,
+            vec![
+                Gap {
+                    from_ms: 0,
+                    to_ms: 1_980
+                },
+                Gap {
+                    from_ms: 60_000,
+                    to_ms: 71_980
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn gaps_are_bounded_per_track() {
+        let mut f = Fixture::new(false);
+        f.roster(0, vec![member(a(), true, false)]);
+        f.add_key(a());
+        let cycles = GAPS_PER_TRACK as u32 + 10;
+        for cycle in 0..cycles {
+            f.e2ee(a(), 1, cycle * 20..cycle * 20 + 10);
+            f.e2ee(a(), 0, cycle * 20 + 10..cycle * 20 + 20);
+        }
+        let (m, _) = f.finish(u64::from(cycles) * 400);
+        let gaps = &track(&m, a()).undecryptable;
+        assert_eq!(gaps.len(), GAPS_PER_TRACK);
+        assert_eq!(gaps[0].from_ms, 0);
+        assert_eq!(
+            gaps.last().map(|g| g.to_ms),
+            Some(u64::from(cycles - 1) * 400 + 180)
+        );
+    }
+
+    #[test]
+    fn pending_keys_are_installed_at_every_roster() {
+        let mut f = Fixture::new(false);
+        for t in [0, 250, 500] {
+            f.roster(t, vec![member(a(), true, true)]);
+        }
+        assert_eq!(f.ingest.decryptor.installs, 3);
     }
 
     #[test]

@@ -29,7 +29,7 @@ pub use finalize::FinalizeError;
 pub use fs::{FsSink, FsWriter};
 pub use key::ObjectKey;
 pub use manifest::{
-    Chunk, Event, EventKind, Manifest, ManifestStatus, Presence, RecorderInfo, Segment, Track,
+    Chunk, Event, EventKind, Gap, Manifest, ManifestStatus, Presence, RecorderInfo, Segment, Track,
     TrackStatus,
 };
 #[cfg(feature = "recording-s3")]

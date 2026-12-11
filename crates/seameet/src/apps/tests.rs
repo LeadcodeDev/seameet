@@ -193,6 +193,57 @@ async fn attached_app_decrypts_a_participant_audio_frame() {
 }
 
 #[tokio::test]
+async fn a_missed_sender_key_is_asked_for_again() {
+    let server = server(|b| b).await;
+    let mut a = Peer::join(&server).await;
+    a.announce();
+    let mut b = Peer::join(&server).await;
+    let mut app = attach(&server).await;
+    let mut decryptor = app.take_decryptor().unwrap();
+    let announcement = a.app_key(app.id()).await;
+    let app_key = app_public(&announcement.public_key);
+    let send_key = |a: &Peer, key_id: u32, raw: &[u8; 32]| {
+        a.send(&SdpMessage::E2eeSenderKey {
+            from: a.id(),
+            to: app.id(),
+            room_id: ROOM.into(),
+            encrypted_key: a.client.wrap_sender_key(&app_key, raw),
+            key_id,
+        });
+    };
+    send_key(&a, 0, &[7; 32]);
+    let rotated = seal_frame(&[8; 32], 1, a.id(), 1, &[], OPUS);
+    timeout(Duration::from_secs(2), async {
+        while !decryptor.has_key(a.id()) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("sender key never installed");
+    assert_eq!(
+        decryptor.decrypt(a.id(), &rotated),
+        Err(crate::apps::FrameError::UnknownKeyId(1))
+    );
+
+    decryptor.request_key(a.id());
+    let again = a.app_key(app.id()).await;
+    assert_eq!(again, announcement);
+    send_key(&a, 1, &[8; 32]);
+    timeout(Duration::from_secs(2), async {
+        while decryptor.decrypt(a.id(), &rotated).is_err() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("rotated sender key never installed");
+    b.flush().await;
+    assert!(b
+        .seen
+        .iter()
+        .all(|m| app_announcement(m, app.id()).is_none()));
+}
+
+#[tokio::test]
 async fn late_joiner_receives_the_app_key_unicast() {
     let server = server(|b| b).await;
     let mut a = Peer::join(&server).await;
