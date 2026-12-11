@@ -374,8 +374,15 @@ pub async fn udp_reader(socket: Arc<UdpSocket>, peers: Peers, routes: RouteTable
 
 // ── Media task (RTP mode) ───────────────────────────────────────────────
 
+/// Why a media task ended. The variants that carry the participant's sink
+/// ended on their own, so the participant is still connected and has to be
+/// told to send a new offer.
 pub(crate) enum MediaExit {
-    Closed,
+    /// The command queue closed: the peer was removed (leave, kick, shutdown)
+    /// or replaced by a newer media task.
+    Released,
+    /// str0m ended the session, e.g. on a DTLS fingerprint mismatch.
+    Closed(WsSink),
     PathLost(WsSink),
 }
 
@@ -438,6 +445,7 @@ pub async fn run_media(
 ) -> MediaExit {
     let mut path = PathWatch::new(Instant::now(), path_timeout);
     let mut path_lost = false;
+    let mut rtc_ended = false;
     let mut own_audio_mid: Option<Mid> = None;
     let mut own_video_mid: Option<Mid> = None;
     let mut own_screen_mid: Option<Mid> = None;
@@ -592,6 +600,7 @@ pub async fn run_media(
 
         if !rtc.is_alive() {
             debug!(participant = %pid, "rtc no longer alive");
+            rtc_ended = true;
             break;
         }
 
@@ -968,8 +977,10 @@ pub async fn run_media(
     info!(participant = %pid, "media task ended");
     if path_lost {
         MediaExit::PathLost(ws_tx)
+    } else if rtc_ended {
+        MediaExit::Closed(ws_tx)
     } else {
-        MediaExit::Closed
+        MediaExit::Released
     }
 }
 
@@ -1826,6 +1837,64 @@ mod tests {
         .await
         .expect("media task still running");
         assert!(matches!(exit, MediaExit::PathLost(_)));
+    }
+
+    async fn run_media_to_exit(
+        server: str0m::Rtc,
+        mids: Vec<(Mid, MediaKind)>,
+        cmd_rx: mpsc::UnboundedReceiver<PeerCmd>,
+    ) -> MediaExit {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let local_addr = socket.local_addr().unwrap();
+        let (ws_tx, _ws_rx) = WsSink::channel(8);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run_media(
+                server,
+                socket,
+                local_addr,
+                pid(1),
+                cmd_rx,
+                Arc::new(AtomicUsize::new(0)),
+                Arc::new(AtomicUsize::new(0)),
+                Arc::new(AtomicUsize::new(0)),
+                Arc::new(std::sync::RwLock::new("x".into())),
+                Arc::new(RwLock::new(HashMap::new())),
+                Arc::new(DashMap::new()),
+                111,
+                96,
+                mids,
+                ws_tx,
+                "r".into(),
+                0,
+                crate::sfu::tap::room_tap(&Default::default(), "r"),
+                Duration::from_secs(60),
+                Arc::new(RoomSpeakers::default()),
+                Arc::new(Counters::default()),
+            ),
+        )
+        .await
+        .expect("media task still running")
+    }
+
+    #[tokio::test]
+    async fn run_media_reports_a_session_ended_by_str0m() {
+        let (mut server, mids, _, _) = setup_server_rtc(1, 1);
+        server.disconnect();
+        let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+
+        let exit = run_media_to_exit(server, mids, cmd_rx).await;
+        assert!(matches!(exit, MediaExit::Closed(_)));
+    }
+
+    #[tokio::test]
+    async fn run_media_reports_a_released_peer_when_its_queue_closes() {
+        let (server, mids, _, _) = setup_server_rtc(1, 1);
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        drop(cmd_tx);
+
+        let exit = run_media_to_exit(server, mids, cmd_rx).await;
+        assert!(matches!(exit, MediaExit::Released));
     }
 
     fn stun_binding_for(username: &[u8]) -> Vec<u8> {
