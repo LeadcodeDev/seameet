@@ -1,0 +1,235 @@
+use std::str::FromStr;
+
+use uuid::Uuid;
+
+use crate::auth_jwks::{JwksConfig, DEFAULT_PID_NAMESPACE};
+
+const JWKS_URL: &str = "SEAMEET_JWKS_URL";
+const OIDC_ISSUER: &str = "SEAMEET_OIDC_ISSUER";
+const OIDC_AUDIENCE: &str = "SEAMEET_OIDC_AUDIENCE";
+const AUTH_TOKEN: &str = "SEAMEET_AUTH_TOKEN";
+const ALLOW_UNAUTHENTICATED: &str = "SEAMEET_ALLOW_UNAUTHENTICATED";
+
+/// How joins are authenticated, as configured by the environment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthConfig {
+    Jwks(JwksConfig),
+    SharedSecret { token: String },
+    Open,
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ConfigError {
+    #[error("incomplete JWKS configuration: {} must be set", .0.join(", "))]
+    IncompleteJwks(Vec<&'static str>),
+    #[error(
+        "no authentication configured: set SEAMEET_AUTH_TOKEN, or SEAMEET_JWKS_URL with \
+         SEAMEET_OIDC_ISSUER and SEAMEET_OIDC_AUDIENCE, or SEAMEET_ALLOW_UNAUTHENTICATED=true \
+         to admit anyone"
+    )]
+    NoAuthentication,
+    #[error("SEAMEET_ALLOW_UNAUTHENTICATED is set together with {0}: remove one of them")]
+    OpenWithAuthentication(&'static str),
+    #[error("{name} must be `true` or `false`, got {value:?}")]
+    InvalidFlag { name: &'static str, value: String },
+}
+
+/// Reads the authentication settings through `env`, which returns the value
+/// of a variable. A variable that is empty counts as unset.
+///
+/// JWKS needs `SEAMEET_JWKS_URL`, `SEAMEET_OIDC_ISSUER` and
+/// `SEAMEET_OIDC_AUDIENCE` together and takes precedence over
+/// `SEAMEET_AUTH_TOKEN`. Without either, the server only starts when
+/// `SEAMEET_ALLOW_UNAUTHENTICATED` is true.
+pub fn auth_config(env: impl Fn(&str) -> Option<String>) -> Result<AuthConfig, ConfigError> {
+    let get = |name: &str| env(name).filter(|value| !value.trim().is_empty());
+
+    let jwks = [JWKS_URL, OIDC_ISSUER, OIDC_AUDIENCE].map(|name| (name, get(name)));
+    let jwks = if jwks.iter().all(|(_, value)| value.is_none()) {
+        None
+    } else {
+        match jwks {
+            [(_, Some(jwks_url)), (_, Some(issuer)), (_, Some(audience))] => Some(JwksConfig {
+                issuer,
+                audience,
+                jwks_url,
+                pid_namespace: get("SEAMEET_PID_NAMESPACE")
+                    .and_then(|s| Uuid::from_str(s.trim()).ok())
+                    .unwrap_or(DEFAULT_PID_NAMESPACE),
+            }),
+            partial => {
+                return Err(ConfigError::IncompleteJwks(
+                    partial
+                        .into_iter()
+                        .filter(|(_, value)| value.is_none())
+                        .map(|(name, _)| name)
+                        .collect(),
+                ))
+            }
+        }
+    };
+
+    let token = get(AUTH_TOKEN);
+    let open = flag(get(ALLOW_UNAUTHENTICATED), ALLOW_UNAUTHENTICATED)?;
+    match (jwks, token, open) {
+        (Some(_), _, true) => Err(ConfigError::OpenWithAuthentication(JWKS_URL)),
+        (None, Some(_), true) => Err(ConfigError::OpenWithAuthentication(AUTH_TOKEN)),
+        (Some(jwks), _, false) => Ok(AuthConfig::Jwks(jwks)),
+        (None, Some(token), false) => Ok(AuthConfig::SharedSecret { token }),
+        (None, None, true) => Ok(AuthConfig::Open),
+        (None, None, false) => Err(ConfigError::NoAuthentication),
+    }
+}
+
+fn flag(value: Option<String>, name: &'static str) -> Result<bool, ConfigError> {
+    let Some(value) = value else {
+        return Ok(false);
+    };
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" => Ok(true),
+        "false" | "0" => Ok(false),
+        _ => Err(ConfigError::InvalidFlag { name, value }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        move |k| map.get(k).cloned()
+    }
+
+    const JWKS: [(&str, &str); 3] = [
+        (JWKS_URL, "https://idp.example.com/jwks.json"),
+        (OIDC_ISSUER, "https://idp.example.com"),
+        (OIDC_AUDIENCE, "seameet"),
+    ];
+
+    #[test]
+    fn partial_jwks_names_the_missing_variable() {
+        for missing in [JWKS_URL, OIDC_ISSUER, OIDC_AUDIENCE] {
+            let partial: Vec<_> = JWKS.into_iter().filter(|(k, _)| *k != missing).collect();
+            let error = auth_config(env(&partial)).unwrap_err();
+            assert_eq!(error, ConfigError::IncompleteJwks(vec![missing]));
+            assert!(error.to_string().contains(missing), "{error}");
+        }
+    }
+
+    #[test]
+    fn partial_jwks_is_refused_even_with_another_mode_set() {
+        let mut vars = vec![(JWKS_URL, "https://idp.example.com/jwks.json")];
+        vars.push((AUTH_TOKEN, "s3cret"));
+        assert_eq!(
+            auth_config(env(&vars)),
+            Err(ConfigError::IncompleteJwks(vec![
+                OIDC_ISSUER,
+                OIDC_AUDIENCE
+            ]))
+        );
+        vars.push((ALLOW_UNAUTHENTICATED, "true"));
+        assert!(matches!(
+            auth_config(env(&vars)),
+            Err(ConfigError::IncompleteJwks(_))
+        ));
+    }
+
+    #[test]
+    fn empty_jwks_variable_counts_as_missing() {
+        let mut vars = JWKS.to_vec();
+        vars[2] = (OIDC_AUDIENCE, " ");
+        assert_eq!(
+            auth_config(env(&vars)),
+            Err(ConfigError::IncompleteJwks(vec![OIDC_AUDIENCE]))
+        );
+    }
+
+    #[test]
+    fn complete_jwks_wins_over_the_shared_secret() {
+        let mut vars = JWKS.to_vec();
+        vars.push((AUTH_TOKEN, "s3cret"));
+        let Ok(AuthConfig::Jwks(config)) = auth_config(env(&vars)) else {
+            panic!("expected JWKS");
+        };
+        assert_eq!(config.jwks_url, "https://idp.example.com/jwks.json");
+        assert_eq!(config.issuer, "https://idp.example.com");
+        assert_eq!(config.audience, "seameet");
+        assert_eq!(config.pid_namespace, DEFAULT_PID_NAMESPACE);
+    }
+
+    #[test]
+    fn pid_namespace_is_read_for_jwks() {
+        let mut vars = JWKS.to_vec();
+        vars.push((
+            "SEAMEET_PID_NAMESPACE",
+            "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+        ));
+        let Ok(AuthConfig::Jwks(config)) = auth_config(env(&vars)) else {
+            panic!("expected JWKS");
+        };
+        assert_eq!(config.pid_namespace, Uuid::NAMESPACE_DNS);
+    }
+
+    #[test]
+    fn shared_secret_is_used_when_set() {
+        assert_eq!(
+            auth_config(env(&[(AUTH_TOKEN, "s3cret")])),
+            Ok(AuthConfig::SharedSecret {
+                token: "s3cret".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn nothing_configured_does_not_fall_back_to_open() {
+        for vars in [
+            vec![],
+            vec![(AUTH_TOKEN, "")],
+            vec![(ALLOW_UNAUTHENTICATED, "false")],
+            vec![(ALLOW_UNAUTHENTICATED, "")],
+        ] {
+            let error = auth_config(env(&vars)).unwrap_err();
+            assert_eq!(error, ConfigError::NoAuthentication);
+            assert!(error.to_string().contains(ALLOW_UNAUTHENTICATED));
+        }
+    }
+
+    #[test]
+    fn open_mode_needs_the_explicit_flag() {
+        for value in ["true", "TRUE", "1"] {
+            assert_eq!(
+                auth_config(env(&[(ALLOW_UNAUTHENTICATED, value)])),
+                Ok(AuthConfig::Open)
+            );
+        }
+        assert_eq!(
+            auth_config(env(&[(ALLOW_UNAUTHENTICATED, "yes please")])),
+            Err(ConfigError::InvalidFlag {
+                name: ALLOW_UNAUTHENTICATED,
+                value: "yes please".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn open_flag_conflicts_with_an_authenticated_mode() {
+        assert_eq!(
+            auth_config(env(&[
+                (AUTH_TOKEN, "s3cret"),
+                (ALLOW_UNAUTHENTICATED, "true")
+            ])),
+            Err(ConfigError::OpenWithAuthentication(AUTH_TOKEN))
+        );
+        let mut vars = JWKS.to_vec();
+        vars.push((ALLOW_UNAUTHENTICATED, "true"));
+        assert_eq!(
+            auth_config(env(&vars)),
+            Err(ConfigError::OpenWithAuthentication(JWKS_URL))
+        );
+    }
+}

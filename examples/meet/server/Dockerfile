@@ -34,8 +34,10 @@ HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
     CMD curl -fsS http://127.0.0.1:3002/healthz || exit 1
 
 # Production note: this image listens on plain ws://0.0.0.0:3001. Terminate
-# TLS upstream (nginx, Caddy, ALB, …) and forward to this container. Set
-# SEAMEET_AUTH_TOKEN to a strong shared secret, or replace the example's
-# auth hook with a real identity check before exposing publicly.
+# TLS upstream (nginx, Caddy, ALB, …) and forward to this container.
+#
+# No authentication mode is set here on purpose: the server exits at startup
+# until SEAMEET_AUTH_TOKEN, the JWKS variables or, for a local test only,
+# SEAMEET_ALLOW_UNAUTHENTICATED=true is passed to the container.
 
 CMD ["meet"]

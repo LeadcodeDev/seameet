@@ -1,10 +1,11 @@
 mod auth_jwks;
+mod config;
 mod http;
 
 use std::collections::HashMap;
 use std::env::{var, VarError};
 use std::net::SocketAddr;
-use std::str::FromStr;
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,10 +15,10 @@ use seameet::recording::{S3Sink, S3SinkConfig};
 use seameet::{ParticipantId, Role, SeaMeetServer, SeaMeetServerBuilder};
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::RwLock;
-use tracing::{info, warn};
-use uuid::Uuid;
+use tracing::{error, info, warn};
 
-use crate::auth_jwks::{JwksAuth, JwksConfig, DEFAULT_PID_NAMESPACE};
+use crate::auth_jwks::JwksAuth;
+use crate::config::{auth_config, AuthConfig};
 use crate::http::{
     authorize_join, parse_allowed_origins, router, AppState, AuthOutcome, AuthProvider,
     DEFAULT_ALLOWED_ORIGINS,
@@ -28,8 +29,8 @@ const JWKS_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 const RATE_LIMIT_MSGS: u32 = 200;
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(1);
 
-/// Permissive provider for development: every request is accepted as
-/// anonymous, the server mints a random ParticipantId.
+/// Permissive provider for development: every request is accepted as an
+/// anonymous member, the server mints a random ParticipantId.
 struct OpenAuth;
 
 impl AuthProvider for OpenAuth {
@@ -39,30 +40,8 @@ impl AuthProvider for OpenAuth {
         _room_id: &str,
         _display_name: Option<&str>,
     ) -> AuthOutcome {
-        AuthOutcome::Anonymous { role: Role::Host }
+        AuthOutcome::Anonymous { role: Role::Member }
     }
-}
-
-/// Build a JwksAuth from env vars if `SEAMEET_JWKS_URL`,
-/// `SEAMEET_OIDC_ISSUER`, and `SEAMEET_OIDC_AUDIENCE` are all set. Returns
-/// `None` when any required value is missing — the caller falls back to the
-/// shared-secret or open provider.
-fn build_jwks_auth() -> Option<JwksAuth> {
-    let jwks_url = var("SEAMEET_JWKS_URL").ok().filter(|s| !s.is_empty())?;
-    let issuer = var("SEAMEET_OIDC_ISSUER").ok().filter(|s| !s.is_empty())?;
-    let audience = var("SEAMEET_OIDC_AUDIENCE")
-        .ok()
-        .filter(|s| !s.is_empty())?;
-    let pid_namespace = var("SEAMEET_PID_NAMESPACE")
-        .ok()
-        .and_then(|s| Uuid::from_str(s.trim()).ok())
-        .unwrap_or(DEFAULT_PID_NAMESPACE);
-    Some(JwksAuth::new(JwksConfig {
-        issuer,
-        audience,
-        jwks_url,
-        pid_namespace,
-    }))
 }
 
 /// Shared-secret auth: the bearer token must match `SEAMEET_AUTH_TOKEN`.
@@ -178,7 +157,7 @@ async fn drain_events<T: Clone>(mut events: broadcast::Receiver<T>, mut on_event
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -197,29 +176,36 @@ async fn main() {
         .unwrap_or_else(|| "0.0.0.0:3002".parse().unwrap());
 
     // ── Auth provider selection ────────────────────────────────────────
-    let auth: Arc<dyn AuthProvider> = if let Some(jwks_auth) = build_jwks_auth() {
-        info!(
-            issuer = %jwks_auth.config().issuer,
-            audience = %jwks_auth.config().audience,
-            jwks_url = %jwks_auth.config().jwks_url,
-            "auth: JWKS (OIDC) provider enabled",
-        );
-        let arc = Arc::new(jwks_auth);
-        Arc::clone(&arc).spawn_refresh_loop(JWKS_REFRESH_INTERVAL);
-        arc
-    } else {
-        match var("SEAMEET_AUTH_TOKEN") {
-            Ok(expected) if !expected.is_empty() => {
-                info!("auth: shared-secret enabled via SEAMEET_AUTH_TOKEN");
-                Arc::new(SharedSecretAuth { expected })
-            }
-            _ => {
-                warn!(
-                    "SEAMEET_AUTH_TOKEN not set; running in OPEN mode. \
-                     Do not expose this on a public network."
-                );
-                Arc::new(OpenAuth)
-            }
+    let auth_config = match auth_config(|name| var(name).ok()) {
+        Ok(config) => config,
+        Err(error) => {
+            error!(%error, "invalid configuration, not starting");
+            return ExitCode::FAILURE;
+        }
+    };
+    let auth: Arc<dyn AuthProvider> = match auth_config {
+        AuthConfig::Jwks(config) => {
+            let jwks_auth = JwksAuth::new(config);
+            info!(
+                issuer = %jwks_auth.config().issuer,
+                audience = %jwks_auth.config().audience,
+                jwks_url = %jwks_auth.config().jwks_url,
+                "auth: JWKS (OIDC) provider enabled",
+            );
+            let arc = Arc::new(jwks_auth);
+            Arc::clone(&arc).spawn_refresh_loop(JWKS_REFRESH_INTERVAL);
+            arc
+        }
+        AuthConfig::SharedSecret { token } => {
+            info!("auth: shared-secret enabled via SEAMEET_AUTH_TOKEN");
+            Arc::new(SharedSecretAuth { expected: token })
+        }
+        AuthConfig::Open => {
+            warn!(
+                "SEAMEET_ALLOW_UNAUTHENTICATED is set; running in OPEN mode. \
+                 Do not expose this on a public network."
+            );
+            Arc::new(OpenAuth)
         }
     };
 
@@ -310,10 +296,11 @@ async fn main() {
     let stopped = server.run_until(shutdown_signal()).await;
 
     http_handle.abort();
-    if let Err(e) = stopped {
-        tracing::error!(error = %e, "server stopped on a failure");
-        std::process::exit(1);
+    if let Err(error) = stopped {
+        error!(%error, "server stopped on a failure");
+        return ExitCode::FAILURE;
     }
+    ExitCode::SUCCESS
 }
 
 async fn shutdown_signal() {
@@ -342,11 +329,11 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::{
-        drain_events, secrets_match, RateTable, SharedSecretAuth, DEFAULT_LOG_FILTER,
+        drain_events, secrets_match, OpenAuth, RateTable, SharedSecretAuth, DEFAULT_LOG_FILTER,
         RATE_LIMIT_MSGS, RATE_LIMIT_WINDOW,
     };
     use crate::http::{AuthOutcome, AuthProvider};
-    use seameet::ParticipantId;
+    use seameet::{ParticipantId, Role};
     use std::time::Instant;
     use tokio::sync::broadcast;
     use tracing::Level;
@@ -398,6 +385,18 @@ mod tests {
             auth.authorize(Some("s3cre"), "r", None),
             AuthOutcome::Rejected(_)
         ));
+    }
+
+    #[test]
+    fn open_auth_admits_members_only() {
+        assert_eq!(
+            OpenAuth.authorize(None, "r", None),
+            AuthOutcome::Anonymous { role: Role::Member }
+        );
+        assert_eq!(
+            OpenAuth.authorize(Some("anything"), "r", None),
+            AuthOutcome::Anonymous { role: Role::Member }
+        );
     }
 
     #[test]

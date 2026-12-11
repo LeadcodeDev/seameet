@@ -387,8 +387,8 @@ A complete video-conferencing application lives in `examples/meet/` with a React
 ### Development
 
 ```bash
-# Start the SFU server (from the repository root)
-cargo run -p meet
+# Start the SFU server without authentication (from the repository root)
+SEAMEET_ALLOW_UNAUTHENTICATED=true cargo run -p meet
 
 # In another terminal, start the frontend dev server
 cd examples/meet/frontend
@@ -398,12 +398,15 @@ npm run dev
 
 The server listens on `ws://localhost:3001` (signaling) and UDP port `10000` (media). The frontend dev server runs on `http://localhost:5173`.
 
+The server refuses to start until an authentication mode is configured. `SEAMEET_ALLOW_UNAUTHENTICATED=true` admits anyone and is meant for a local machine only; see the variables below for the other modes.
+
 ### Docker
 
 ```bash
 # Build and run the SFU server
 docker build -f examples/meet/server/Dockerfile -t seameet-server .
 docker run -p 3001:3001 -p 3002:3002 -p 10000:10000/udp \
+  -e SEAMEET_ALLOW_UNAUTHENTICATED=true \
   -e SEAMEET_ALLOWED_ORIGINS=http://localhost:8080 seameet-server
 
 # Build and run the frontend
@@ -411,7 +414,7 @@ docker build -t seameet-frontend examples/meet/frontend
 docker run -p 8080:8080 seameet-frontend
 ```
 
-Both images run as a non-root user. The server image is built with the `s3` feature and checks `GET /healthz` on port 3002; recordings go to `/var/lib/meet/recordings` unless `SEAMEET_RECORDING_DIR` is set.
+Both images run as a non-root user. The server image is built with the `s3` feature and checks `GET /healthz` on port 3002; recordings go to `/var/lib/meet/recordings` unless `SEAMEET_RECORDING_DIR` is set. The image sets no authentication mode: the container exits at startup unless one is passed, as `SEAMEET_ALLOW_UNAUTHENTICATED=true` does above for a local test.
 
 Environment variables for the server:
 
@@ -420,7 +423,10 @@ Environment variables for the server:
 | `UDP_PORT`           | `10000`                | UDP port for RTP media                                                                       |
 | `PUBLIC_IP`          | unset                  | Public IP for ICE candidates (required behind NAT)                                           |
 | `HOST_IP`            | auto-detect            | Local IP advertised as the ICE host candidate. The example detects the outbound interface when unset; the library itself never does |
-| `SEAMEET_AUTH_TOKEN` | unset                  | Shared secret checked on `POST /rooms/:id/participants` and on the WebSocket `Join`. **If unset and no JWKS is configured, the server starts in OPEN mode.** |
+| `SEAMEET_JWKS_URL`, `SEAMEET_OIDC_ISSUER`, `SEAMEET_OIDC_AUDIENCE` | unset | JWKS (OIDC) mode: RS256 tokens are checked against the keys at the URL, with this issuer and audience. All three are required together; if only some are set the server exits at startup and names the missing ones |
+| `SEAMEET_PID_NAMESPACE` | built-in UUID      | JWKS mode: UUID v5 namespace used to derive the participant id from the token `sub`           |
+| `SEAMEET_AUTH_TOKEN` | unset                  | Shared-secret mode: the secret is checked on `POST /rooms/:id/participants` and on the WebSocket `Join`. Ignored when JWKS is configured |
+| `SEAMEET_ALLOW_UNAUTHENTICATED` | `false`     | `true` starts the server in open mode, where anyone can join as a member. Refused together with JWKS or `SEAMEET_AUTH_TOKEN`. **With no JWKS, no `SEAMEET_AUTH_TOKEN` and this unset, the server exits at startup** |
 | `SEAMEET_ALLOWED_ORIGINS` | local dev origins | Comma-separated browser origins allowed by CORS on the HTTP API (ports 3000 and 5173 on localhost by default) |
 | `RUST_LOG`           | `meet=info,str0m=warn` | Log filter                                                                                   |
 

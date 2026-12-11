@@ -275,7 +275,7 @@ mod tests {
     }
 
     #[test]
-    fn open_auth_join_is_host() {
+    fn anonymous_host_join_keeps_its_role() {
         let auth = Fixed(AuthOutcome::Anonymous { role: Role::Host });
         let admission = authorize_join(&auth, "r", None).unwrap();
         assert_eq!(admission.role, Role::Host);
