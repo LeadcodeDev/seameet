@@ -2058,7 +2058,7 @@ dependencies = [
  "object_store",
  "ogg",
  "p256",
- "rand 0.8.8",
+ "rand 0.10.4",
  "serde",
  "serde_json",
  "sha2",
