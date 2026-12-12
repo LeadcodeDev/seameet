@@ -15,5 +15,5 @@ str0m        = "0.6"
 bytes        = "1"
 dashmap      = "6"
 tracing      = "0.1"
-rand         = "0.8"
+rand         = "0.10"
 uuid         = { version = "1", features = ["v4", "v5", "serde"] }
