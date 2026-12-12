@@ -78,11 +78,16 @@ async function addDeviceTrack(
   kind: MediaKind,
   settings: VideoSettings,
   watch: (track: MediaStreamTrack) => void,
+  released: () => boolean,
 ): Promise<boolean> {
   try {
     const device = await navigator.mediaDevices.getUserMedia(
       kind === 'video' ? { video: videoConstraints(settings) } : { audio: true },
     )
+    if (released()) {
+      device.getTracks().forEach((t) => t.stop())
+      return false
+    }
     for (const track of device.getTracks()) {
       if (track.kind !== kind) {
         track.stop()
@@ -142,9 +147,16 @@ export function useMediaDevices(options?: UseMediaDevicesOptions): UseMediaDevic
     return () => devices.removeEventListener('devicechange', onDeviceChange)
   }, [dropTrack])
 
+  // A device request can still be waiting on the permission prompt when the
+  // hook unmounts; whatever it returns afterwards must be stopped, not kept.
+  const unmountedRef = useRef(false)
+  const isUnmounted = useCallback(() => unmountedRef.current, [])
+
   // Cleanup on unmount: stop all tracks
   useEffect(() => {
+    unmountedRef.current = false
     return () => {
+      unmountedRef.current = true
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((t) => t.stop())
       }
@@ -161,6 +173,10 @@ export function useMediaDevices(options?: UseMediaDevicesOptions): UseMediaDevic
     const promise = (async () => {
       try {
         const stream = await getUserMediaPerKind(videoConstraints(videoSettingsRef.current))
+        if (unmountedRef.current) {
+          stream.getTracks().forEach((t) => t.stop())
+          return null
+        }
         if (stream.getVideoTracks().length === 0) setVideoEnabled(false)
         if (stream.getAudioTracks().length === 0) setAudioEnabled(false)
         // Disable all tracks immediately — callers will enable what they need
@@ -219,14 +235,14 @@ export function useMediaDevices(options?: UseMediaDevicesOptions): UseMediaDevic
     // Turning on — acquire stream if needed, then a fresh camera track
     const stream = await acquireStream()
     if (!stream) return false
-    if (stream.getVideoTracks().length === 0 && !(await addDeviceTrack(stream, 'video', videoSettingsRef.current, watchTrack))) {
+    if (stream.getVideoTracks().length === 0 && !(await addDeviceTrack(stream, 'video', videoSettingsRef.current, watchTrack, isUnmounted))) {
       setError('Camera unavailable')
       return false
     }
     stream.getVideoTracks().forEach((t) => { t.enabled = true })
     setVideoEnabled(true)
     return true
-  }, [videoEnabled, acquireStream, watchTrack])
+  }, [videoEnabled, acquireStream, watchTrack, isUnmounted])
 
   const toggleAudio = useCallback(async (): Promise<boolean> => {
     if (audioEnabled) {
@@ -236,14 +252,14 @@ export function useMediaDevices(options?: UseMediaDevicesOptions): UseMediaDevic
     }
     const stream = await acquireStream()
     if (!stream) return false
-    if (stream.getAudioTracks().length === 0 && !(await addDeviceTrack(stream, 'audio', videoSettingsRef.current, watchTrack))) {
+    if (stream.getAudioTracks().length === 0 && !(await addDeviceTrack(stream, 'audio', videoSettingsRef.current, watchTrack, isUnmounted))) {
       setError('Microphone unavailable')
       return false
     }
     stream.getAudioTracks().forEach((t) => { t.enabled = true })
     setAudioEnabled(true)
     return true
-  }, [audioEnabled, acquireStream, watchTrack])
+  }, [audioEnabled, acquireStream, watchTrack, isUnmounted])
 
   const updateVideoSettings = useCallback((settings: VideoSettings) => {
     setVideoSettings(settings)

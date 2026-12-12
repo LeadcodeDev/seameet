@@ -13,6 +13,7 @@ seameet             = { path = "../../crates/seameet", features = ["sfu", "recor
 tokio               = { workspace = true }
 tracing             = { workspace = true }
 tracing-subscriber  = { version = "0.3", features = ["env-filter"] }
+thiserror           = { workspace = true }
 serde               = { workspace = true }
 serde_json          = { workspace = true }
 uuid                = { workspace = true }

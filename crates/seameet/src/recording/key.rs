@@ -83,6 +83,22 @@ pub(crate) fn chunk_key(
     layout(format!("{id}/parts/{pid}-{segment}/{chunk:05}.opus"))
 }
 
+/// Participant, segment and chunk index of a key built by [`chunk_key`].
+pub(crate) fn parse_chunk_key(
+    parts: &ObjectKey,
+    key: &ObjectKey,
+) -> Option<(ParticipantId, u32, u32)> {
+    let rest = key.as_str().strip_prefix(parts.as_str())?;
+    let (dir, file) = rest.strip_prefix('/')?.split_once('/')?;
+    let (pid, segment) = dir.rsplit_once('-')?;
+    let chunk = file.strip_suffix(".opus")?;
+    Some((
+        ParticipantId::new(pid.parse().ok()?),
+        segment.parse().ok()?,
+        chunk.parse().ok()?,
+    ))
+}
+
 pub(crate) fn track_key(id: RecordingId, pid: ParticipantId) -> ObjectKey {
     layout(format!("{id}/{pid}.opus"))
 }
@@ -105,6 +121,24 @@ mod tests {
             assert_eq!(ObjectKey::new(key.as_str()).unwrap(), key);
         }
         assert!(chunk_key(id, pid, 3, 7).as_str().ends_with("-3/00007.opus"));
+    }
+
+    #[test]
+    fn chunk_keys_parse_back() {
+        let id = RecordingId::random();
+        let pid = ParticipantId::random();
+        let parts = parts_prefix(id);
+        assert_eq!(
+            parse_chunk_key(&parts, &chunk_key(id, pid, 3, 7)),
+            Some((pid, 3, 7))
+        );
+        let other = parts_prefix(RecordingId::random());
+        assert_eq!(parse_chunk_key(&other, &chunk_key(id, pid, 3, 7)), None);
+        for bad in ["notes.txt", "p-0/00000.opus", "x/y/00000.opus"] {
+            let key = ObjectKey::new(&format!("{parts}/{bad}")).unwrap();
+            assert_eq!(parse_chunk_key(&parts, &key), None, "{bad}");
+        }
+        assert_eq!(parse_chunk_key(&parts, &track_key(id, pid)), None);
     }
 
     #[test]

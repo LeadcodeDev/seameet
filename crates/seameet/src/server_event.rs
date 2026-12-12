@@ -12,14 +12,17 @@ use crate::recording::ObjectKey;
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum ServerEvent {
+    /// A join was admitted and the participant is in the room.
     PeerConnected {
         participant: ParticipantId,
         room_id: String,
     },
+    /// A participant announced by `PeerConnected` left its rooms.
     PeerDisconnected {
         participant: ParticipantId,
         rooms: Vec<String>,
     },
+    /// An admitted join created the room. Sent before its `PeerConnected`.
     RoomCreated {
         room_id: String,
     },
@@ -34,6 +37,8 @@ pub enum ServerEvent {
     RateLimited {
         participant: ParticipantId,
     },
+    /// A client message was processed. Sent on
+    /// [`super::SeaMeetServer::message_events`] only.
     MessageReceived {
         participant: ParticipantId,
         message_type: String,

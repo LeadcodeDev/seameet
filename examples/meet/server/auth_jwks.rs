@@ -21,7 +21,7 @@ pub const DEFAULT_PID_NAMESPACE: Uuid = Uuid::from_u128(0x73656d65_6574_5f70_696
 
 pub const INVALID_TOKEN: &str = "invalid token";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JwksConfig {
     pub issuer: String,
     pub audience: String,

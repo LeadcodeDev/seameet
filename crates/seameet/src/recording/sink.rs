@@ -29,6 +29,16 @@ pub trait RecordingSink: Send + Sync + 'static {
 
     fn list_prefixes(&self) -> impl Future<Output = Result<Vec<ObjectKey>, SinkError>> + Send;
 
+    /// Lists every object under `{prefix}/`, in no particular order; a
+    /// missing prefix is an empty list.
+    fn list(
+        &self,
+        prefix: &ObjectKey,
+    ) -> impl Future<Output = Result<Vec<ObjectKey>, SinkError>> + Send;
+
+    /// Removes the object at `key`; a missing object is `Ok`.
+    fn delete(&self, key: &ObjectKey) -> impl Future<Output = Result<(), SinkError>> + Send;
+
     /// Removes every object under `{prefix}/`; a missing prefix is `Ok`.
     fn delete_prefix(
         &self,
@@ -78,17 +88,35 @@ const FIRST_RETRY_DELAY: Duration = Duration::from_millis(250);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(8);
 pub(crate) const SHORT_RETRY_BUDGET: Duration = Duration::from_millis(1750);
 pub(crate) const PUT_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const GET_TIMEOUT: Duration = Duration::from_secs(30);
 
-async fn put_once<S: RecordingSink>(
-    sink: &S,
-    key: &ObjectKey,
-    body: Bytes,
-) -> Result<(), SinkError> {
-    match timeout(PUT_TIMEOUT, sink.put(key, body)).await {
+async fn timed<T>(
+    limit: Duration,
+    op: impl Future<Output = Result<T, SinkError>>,
+) -> Result<T, SinkError> {
+    match timeout(limit, op).await {
         Ok(result) => result,
         Err(_) => Err(SinkError::Backend(Box::new(std::io::Error::from(
             std::io::ErrorKind::TimedOut,
         )))),
+    }
+}
+
+async fn with_retry<T, F, Fut>(budget: Duration, mut attempt: F) -> Result<T, SinkError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, SinkError>>,
+{
+    let start = Instant::now();
+    let mut delay = FIRST_RETRY_DELAY;
+    loop {
+        match attempt().await {
+            Err(SinkError::Backend(_)) if start.elapsed() + delay <= budget => {
+                sleep(delay).await;
+                delay = (delay * 2).min(MAX_RETRY_DELAY);
+            }
+            other => return other,
+        }
     }
 }
 
@@ -98,17 +126,15 @@ pub(crate) async fn put_with_retry<S: RecordingSink>(
     body: Bytes,
     budget: Duration,
 ) -> Result<(), SinkError> {
-    let start = Instant::now();
-    let mut delay = FIRST_RETRY_DELAY;
-    loop {
-        match put_once(sink, key, body.clone()).await {
-            Err(SinkError::Backend(_)) if start.elapsed() + delay <= budget => {
-                sleep(delay).await;
-                delay = (delay * 2).min(MAX_RETRY_DELAY);
-            }
-            other => return other,
-        }
-    }
+    with_retry(budget, || timed(PUT_TIMEOUT, sink.put(key, body.clone()))).await
+}
+
+pub(crate) async fn get_with_retry<S: RecordingSink>(
+    sink: &S,
+    key: &ObjectKey,
+    budget: Duration,
+) -> Result<Bytes, SinkError> {
+    with_retry(budget, || timed(GET_TIMEOUT, sink.get(key))).await
 }
 
 #[cfg(test)]
@@ -171,5 +197,34 @@ mod tests {
         result.unwrap();
         assert_eq!(sink.ops().len(), 3);
         assert_eq!(sink.object("r/manifest.json"), Some(body));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn get_with_retry_recovers_from_a_transient_error() {
+        let sink = MemorySink::default();
+        let body = Bytes::from_static(b"x");
+        sink.put(&key(), body.clone()).await.unwrap();
+        sink.fail_gets(2);
+        let start = Instant::now();
+        let got = get_with_retry(&sink, &key(), SHORT_RETRY_BUDGET).await;
+        assert_eq!(got.unwrap(), body);
+        assert_eq!(start.elapsed(), Duration::from_millis(750));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn get_with_retry_gives_up_after_the_budget_and_never_retries_not_found() {
+        let sink = MemorySink::default();
+        sink.put(&key(), Bytes::from_static(b"x")).await.unwrap();
+        sink.fail_gets(usize::MAX);
+        let start = Instant::now();
+        let got = get_with_retry(&sink, &key(), SHORT_RETRY_BUDGET).await;
+        assert!(matches!(got, Err(SinkError::Backend(_))));
+        assert_eq!(start.elapsed(), Duration::from_millis(1750));
+
+        let sink = MemorySink::default();
+        let start = Instant::now();
+        let got = get_with_retry(&sink, &key(), SHORT_RETRY_BUDGET).await;
+        assert!(matches!(got, Err(SinkError::NotFound(_))));
+        assert_eq!(start.elapsed(), Duration::ZERO);
     }
 }

@@ -24,7 +24,6 @@ use crate::signaling::engine::{
 };
 use crate::signaling::SdpMessage;
 use counters::Counters;
-use dashmap::DashMap;
 use media::*;
 use speaker::{run_election, RoomSpeakers};
 use str0m::bwe::Bitrate;
@@ -33,7 +32,7 @@ use str0m::net::Protocol;
 use str0m::{Candidate, Output, RtcConfig};
 use tap::{room_tap, TapRegistry};
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, oneshot, RwLock};
+use tokio::sync::{mpsc, oneshot, watch, RwLock};
 use tracing::{debug, error, info, warn};
 
 // ── Configuration ─────────────────────────────────────────────────────
@@ -130,10 +129,33 @@ pub struct SfuServer {
     public_ip: Option<std::net::IpAddr>,
     allow_private_ice: bool,
     reader_abort: tokio::task::AbortHandle,
+    /// Set to true when the UDP reader ends without being asked to.
+    reader_stopped: watch::Sender<bool>,
     media_tasks: std::sync::Mutex<tokio::task::JoinSet<()>>,
     taps: TapRegistry,
     signaling: Arc<RwLock<SignalingState>>,
     counters: Arc<Counters>,
+}
+
+/// Reports a UDP reader that ended on its own: every room loses its media
+/// when it does. A reader aborted by `shutdown` is not reported.
+fn watch_reader(reader: tokio::task::JoinHandle<()>, stopped: watch::Sender<bool>) {
+    tokio::spawn(async move {
+        match reader.await {
+            Err(e) if e.is_cancelled() => return,
+            Err(e) => error!(error = %e, "UDP reader panicked, media is down for every room"),
+            Ok(()) => error!("UDP reader returned, media is down for every room"),
+        }
+        stopped.send_replace(true);
+    });
+}
+
+fn log_task_panic(ended: Result<(), tokio::task::JoinError>) {
+    if let Err(e) = ended {
+        if e.is_panic() {
+            error!(error = %e, "media task panicked");
+        }
+    }
 }
 
 impl SfuServer {
@@ -156,7 +178,7 @@ impl SfuServer {
         let udp_local_addr = shared_socket.local_addr()?;
 
         let all_peers: Peers = Arc::new(RwLock::new(HashMap::new()));
-        let routes: RouteTable = Arc::new(DashMap::new());
+        let routes: RouteTable = Arc::default();
 
         // Spawn UDP reader.
         let reader = tokio::spawn(udp_reader(
@@ -164,6 +186,9 @@ impl SfuServer {
             Arc::clone(&all_peers),
             Arc::clone(&routes),
         ));
+        let reader_abort = reader.abort_handle();
+        let reader_stopped = watch::Sender::new(false);
+        watch_reader(reader, reader_stopped.clone());
 
         Ok(Arc::new(Self {
             rooms: Arc::new(RwLock::new(HashMap::new())),
@@ -177,7 +202,8 @@ impl SfuServer {
             host_ip,
             public_ip: config.public_ip,
             allow_private_ice: config.allow_private_ice_candidates,
-            reader_abort: reader.abort_handle(),
+            reader_abort,
+            reader_stopped,
             media_tasks: std::sync::Mutex::new(tokio::task::JoinSet::new()),
             taps: TapRegistry::default(),
             signaling: Arc::new(RwLock::new(SignalingState::new())),
@@ -192,6 +218,20 @@ impl SfuServer {
 
     pub(crate) fn counters(&self) -> &Counters {
         &self.counters
+    }
+
+    /// Resolves when the UDP reader ended without being asked to. Never
+    /// resolves otherwise.
+    pub(crate) async fn reader_stopped(&self) {
+        let mut stopped = self.reader_stopped.subscribe();
+        if stopped.wait_for(|stopped| *stopped).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn report_reader_stopped(&self) {
+        self.reader_stopped.send_replace(true);
     }
 
     pub(crate) fn shutdown(&self) {
@@ -216,7 +256,9 @@ impl SfuServer {
         F: std::future::Future<Output = ()> + Send + 'static,
     {
         let mut tasks = self.media_tasks.lock().unwrap_or_else(|e| e.into_inner());
-        while tasks.try_join_next().is_some() {}
+        while let Some(ended) = tasks.try_join_next() {
+            log_task_panic(ended);
+        }
         tasks.spawn(fut);
     }
 
@@ -225,13 +267,18 @@ impl SfuServer {
         F: std::future::Future<Output = MediaExit> + Send + 'static,
     {
         let mut tasks = self.media_tasks.lock().unwrap_or_else(|e| e.into_inner());
-        while tasks.try_join_next().is_some() {}
+        while let Some(ended) = tasks.try_join_next() {
+            log_task_panic(ended);
+        }
         tasks.spawn(async move {
             let mut guard = guard;
-            if let MediaExit::PathLost(ws_tx) = fut.await {
-                guard.release().await;
-                send_offer_error(&ws_tx, 503, MEDIA_SESSION_ENDED);
-            }
+            let ws_tx = match fut.await {
+                MediaExit::Closed(ws_tx) | MediaExit::PathLost(ws_tx) => ws_tx,
+                MediaExit::Released => return,
+            };
+            // Released first, so the offer this error asks for starts a new task.
+            guard.release().await;
+            send_offer_error(&ws_tx, 503, MEDIA_SESSION_ENDED);
         });
     }
 
@@ -464,7 +511,8 @@ impl SignalingHooks for SfuServer {
                 let audio_inflight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 let video_inflight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 let udp_inflight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                let ice_ufrag = media::shared_ufrag(&mut rtc);
+                let ice_ufrag =
+                    media::UfragRegistration::new(&self.routes, &mut rtc, pid, peer_gen);
                 let sfu_peer = SfuPeer {
                     cmd_tx,
                     ws_tx: self_tx.clone(),
@@ -472,7 +520,6 @@ impl SignalingHooks for SfuServer {
                     audio_inflight: std::sync::Arc::clone(&audio_inflight),
                     video_inflight: std::sync::Arc::clone(&video_inflight),
                     udp_inflight: std::sync::Arc::clone(&udp_inflight),
-                    ice_ufrag: Arc::clone(&ice_ufrag),
                 };
                 {
                     let mut p = room_peers.write().await;
@@ -485,7 +532,6 @@ impl SignalingHooks for SfuServer {
                             audio_inflight: std::sync::Arc::clone(&audio_inflight),
                             video_inflight: std::sync::Arc::clone(&video_inflight),
                             udp_inflight: std::sync::Arc::clone(&udp_inflight),
-                            ice_ufrag: Arc::clone(&sfu_peer.ice_ufrag),
                         },
                     );
                 }
@@ -837,7 +883,7 @@ impl SignalingHooks for SfuServer {
             }
             sessions.remove(&pid)
         };
-        self.routes.retain(|_, v| *v != pid);
+        self.routes.remove_participant(pid);
         self.all_peers.write().await.remove(&pid);
 
         for (room_id, _) in affected_rooms {
@@ -936,7 +982,7 @@ impl MediaRelease {
             }
         }
         if release_media_session(&self.sessions, &self.all_peers, self.pid, self.gen).await {
-            self.routes.retain(|_, v| *v != self.pid);
+            self.routes.remove_participant(self.pid);
         }
     }
 }
@@ -1129,7 +1175,7 @@ mod tests {
                 rooms: Arc::new(RwLock::new(HashMap::new())),
                 all_peers: Arc::new(RwLock::new(HashMap::new())),
                 socket,
-                routes: Arc::new(DashMap::new()),
+                routes: Arc::default(),
                 udp_local_addr: addr,
                 sessions: Arc::new(RwLock::new(HashMap::new())),
                 next_peer_gen: std::sync::atomic::AtomicU64::new(1),
@@ -1138,6 +1184,7 @@ mod tests {
                 public_ip: None,
                 allow_private_ice: false,
                 reader_abort: tokio::spawn(std::future::pending::<()>()).abort_handle(),
+                reader_stopped: watch::Sender::new(false),
                 media_tasks: std::sync::Mutex::new(tokio::task::JoinSet::new()),
                 taps: TapRegistry::default(),
                 signaling: Arc::new(RwLock::new(SignalingState::new())),
@@ -1151,6 +1198,18 @@ mod tests {
         }
 
         fn connect_peer(&self) -> (TestPeer, tokio::task::JoinHandle<()>) {
+            self.connect_peer_with(Arc::clone(&self.hooks), std::future::pending())
+        }
+
+        fn connect_peer_with<H, F>(
+            &self,
+            hooks: Arc<H>,
+            stop: F,
+        ) -> (TestPeer, tokio::task::JoinHandle<()>)
+        where
+            H: SignalingHooks,
+            F: Future<Output = ()> + Send + 'static,
+        {
             let (in_tx, in_rx) = mpsc::unbounded_channel::<String>();
             let (out_tx, out_rx) = WsSink::channel(OUTBOUND_QUEUE_CAP);
 
@@ -1162,8 +1221,7 @@ mod tests {
             };
 
             let state = Arc::clone(&self.state);
-            let hooks = Arc::clone(&self.hooks);
-            let handle = tokio::spawn(run_connection(conn, state, hooks, std::future::pending()));
+            let handle = tokio::spawn(run_connection(conn, state, hooks, stop));
 
             (
                 TestPeer {
@@ -1184,7 +1242,6 @@ mod tests {
                 audio_inflight: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 video_inflight: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 udp_inflight: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                ice_ufrag: std::sync::Arc::new(std::sync::RwLock::new("test".into())),
             };
 
             let rooms = self.hooks.rooms.read().await;
@@ -2140,7 +2197,7 @@ mod tests {
                 if session_free
                     && !ctx.hooks.all_peers.read().await.contains_key(&pid(1))
                     && !room_peers.read().await.contains_key(&pid(1))
-                    && !ctx.hooks.routes.contains_key(&route)
+                    && !ctx.hooks.routes.contains(&route)
                 {
                     break;
                 }
@@ -2183,6 +2240,397 @@ mod tests {
         );
         assert!(!ctx.hooks.all_peers.read().await.contains_key(&pid(1)));
         assert!(!room_peers.read().await.contains_key(&pid(1)));
+    }
+
+    #[tokio::test]
+    async fn test_closed_media_session_releases_the_session_before_the_error() {
+        let ctx = TestCtx::new().await;
+        let (mut a, _ha) = ctx.connect_peer();
+        join_and_register(&ctx, &mut a, pid(1), "r").await;
+        let (_, room_peers, _, _) = ctx.hooks.room_media_for(&pid(1)).await.unwrap();
+        let (ws_tx, mut ws_rx) = WsSink::channel(8);
+
+        let guard = ctx.hooks.media_guard(pid(1), 0, Arc::clone(&room_peers));
+        ctx.hooks
+            .spawn_media(guard, async move { MediaExit::Closed(ws_tx) });
+
+        let json = tokio::time::timeout(std::time::Duration::from_secs(2), ws_rx.recv())
+            .await
+            .expect("no error sent")
+            .unwrap();
+        match serde_json::from_str(&json) {
+            Ok(SdpMessage::Error { code, message }) => {
+                assert_eq!((code, message.as_str()), (503, MEDIA_SESSION_ENDED));
+            }
+            other => panic!("expected an error, got {other:?}"),
+        }
+        assert!(
+            !ctx.hooks
+                .sessions
+                .read()
+                .await
+                .get(&pid(1))
+                .unwrap()
+                .has_media_task
+        );
+        assert!(!ctx.hooks.all_peers.read().await.contains_key(&pid(1)));
+        assert!(!room_peers.read().await.contains_key(&pid(1)));
+    }
+
+    fn browser_offer() -> String {
+        use str0m::media::{Direction, MediaKind};
+        let mut browser = RtcConfig::new().build();
+        let mut changes = browser.sdp_api();
+        changes.add_media(MediaKind::Audio, Direction::SendRecv, None, None);
+        changes.add_media(MediaKind::Video, Direction::SendRecv, None, None);
+        let (offer, _pending) = changes.apply().unwrap();
+        offer.to_sdp_string()
+    }
+
+    /// Negotiates a first offer, so a real media task runs for `id`.
+    async fn start_media(peer: &mut TestPeer, id: ParticipantId, room_id: &str) {
+        peer.send(&SdpMessage::Offer {
+            from: id,
+            to: None,
+            room_id: room_id.into(),
+            sdp: browser_offer(),
+        });
+        while !matches!(peer.recv().await, SdpMessage::Answer { .. }) {}
+    }
+
+    /// Each media task holds one clone of the counters until it ends.
+    async fn media_tasks_left(ctx: &TestCtx, expected: usize) {
+        let ended = async {
+            while Arc::strong_count(&ctx.hooks.counters) != 1 + expected {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), ended)
+            .await
+            .expect("unexpected number of media tasks");
+    }
+
+    fn session_ended_errors(msgs: &[SdpMessage]) -> usize {
+        msgs.iter()
+            .filter(|m| matches!(m, SdpMessage::Error { message, .. } if message == MEDIA_SESSION_ENDED))
+            .count()
+    }
+
+    fn error_codes(msgs: &[SdpMessage]) -> Vec<u16> {
+        msgs.iter()
+            .filter_map(|m| match m {
+                SdpMessage::Error { code, .. } => Some(*code),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_leave_does_not_report_a_media_session_end() {
+        let ctx = TestCtx::new().await;
+        let (mut a, _ha) = ctx.connect_peer();
+        join_plain(&mut a, pid(1), "r").await;
+        start_media(&mut a, pid(1), "r").await;
+        media_tasks_left(&ctx, 1).await;
+
+        a.send(&SdpMessage::Leave {
+            participant: pid(1),
+            room_id: "r".into(),
+        });
+        media_tasks_left(&ctx, 0).await;
+
+        assert!(!a.out_tx.is_closed());
+        assert_eq!(error_codes(&a.drain().await), Vec::<u16>::new());
+    }
+
+    #[tokio::test]
+    async fn test_kick_does_not_report_a_media_session_end() {
+        use crate::signaling::engine::Eviction;
+        let ctx = TestCtx::new().await;
+        let (mut a, _ha) = ctx.connect_peer();
+        join_plain(&mut a, pid(1), "r").await;
+        start_media(&mut a, pid(1), "r").await;
+
+        assert!(ctx
+            .state
+            .write()
+            .await
+            .evict(&pid(1), "r", Eviction::Kicked));
+        media_tasks_left(&ctx, 0).await;
+
+        assert!(!a.out_tx.is_closed());
+        assert_eq!(error_codes(&a.drain().await), vec![403]);
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_does_not_report_a_media_session_end() {
+        let ctx = TestCtx::new().await;
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let (mut a, _ha) = ctx.connect_peer_with(Arc::clone(&ctx.hooks), async {
+            let _ = stop_rx.await;
+        });
+        let (mut b, _hb) = ctx.connect_peer();
+        join_plain(&mut a, pid(1), "r").await;
+        start_media(&mut a, pid(1), "r").await;
+        join_plain(&mut b, pid(2), "r").await;
+        start_media(&mut b, pid(2), "r").await;
+        media_tasks_left(&ctx, 2).await;
+
+        stop_tx.send(()).unwrap();
+        media_tasks_left(&ctx, 1).await;
+        let a_msgs = a.drain().await;
+        assert_eq!(error_codes(&a_msgs), vec![503]);
+        assert_eq!(session_ended_errors(&a_msgs), 0);
+
+        ctx.hooks.shutdown();
+        media_tasks_left(&ctx, 0).await;
+        assert!(!b.out_tx.is_closed());
+        assert_eq!(error_codes(&b.drain().await), Vec::<u16>::new());
+    }
+
+    #[tokio::test]
+    async fn test_ufrag_index_follows_media_sessions() {
+        let ctx = TestCtx::new().await;
+        let (mut a, _ha) = ctx.connect_peer();
+        let (mut b, _hb) = ctx.connect_peer();
+        join_plain(&mut a, pid(1), "r").await;
+        assert_eq!(ctx.hooks.routes.ufrag_count(), 0);
+        start_media(&mut a, pid(1), "r").await;
+        join_plain(&mut b, pid(2), "r").await;
+        start_media(&mut b, pid(2), "r").await;
+        assert_eq!(ctx.hooks.routes.ufrag_count(), 2);
+
+        a.send(&SdpMessage::Leave {
+            participant: pid(1),
+            room_id: "r".into(),
+        });
+        media_tasks_left(&ctx, 1).await;
+        assert_eq!(ctx.hooks.routes.ufrag_count(), 1);
+
+        ctx.hooks.shutdown();
+        media_tasks_left(&ctx, 0).await;
+        assert_eq!(ctx.hooks.routes.ufrag_count(), 0);
+    }
+
+    /// A client with its own `Rtc`, able to add transceivers and offer again
+    /// when the SFU sends `request_renegotiation`.
+    struct MediaClient {
+        rtc: str0m::Rtc,
+        pending: Option<str0m::change::SdpPendingOffer>,
+    }
+
+    impl MediaClient {
+        fn new() -> Self {
+            Self {
+                rtc: RtcConfig::new().build(),
+                pending: None,
+            }
+        }
+
+        /// Offers `pairs` more audio and video transceivers.
+        fn offer(&mut self, pairs: u32) -> String {
+            use str0m::media::{Direction, MediaKind};
+            let mut changes = self.rtc.sdp_api();
+            for _ in 0..pairs {
+                changes.add_media(MediaKind::Audio, Direction::SendRecv, None, None);
+                changes.add_media(MediaKind::Video, Direction::SendRecv, None, None);
+            }
+            let (offer, pending) = changes.apply().unwrap();
+            self.pending = Some(pending);
+            offer.to_sdp_string()
+        }
+
+        fn accept(&mut self, answer: &str) {
+            let answer = str0m::change::SdpAnswer::from_sdp_string(answer).unwrap();
+            let pending = self.pending.take().expect("answer without an offer");
+            self.rtc.sdp_api().accept_answer(pending, answer).unwrap();
+        }
+    }
+
+    fn send_offer(peer: &TestPeer, id: ParticipantId, room_id: &str, sdp: String) {
+        peer.send(&SdpMessage::Offer {
+            from: id,
+            to: None,
+            room_id: room_id.into(),
+            sdp,
+        });
+    }
+
+    /// Queues one video packet from `from` at `to`'s media task, as the
+    /// fan-out of `from`'s task does.
+    async fn forward_video(ctx: &TestCtx, from: ParticipantId, to: ParticipantId, seq_no: u64) {
+        let peers = ctx.hooks.all_peers.read().await;
+        let peer = peers.get(&to).expect("receiver has a media task");
+        peer.video_inflight
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let media = ForwardedMedia {
+            seq_no,
+            time: 90_000,
+            marker: true,
+            payload: vec![0u8; 100].into(),
+            is_audio: false,
+            is_screen: false,
+            source_pid: from,
+            wallclock: std::time::Instant::now(),
+            ext_vals: Arc::default(),
+        };
+        assert!(peer.cmd_tx.send(PeerCmd::Media(media)).is_ok());
+    }
+
+    /// Plays the client of `id`: answers every `request_renegotiation` with
+    /// an offer, until the sources in `expected` are all routed. Returns the
+    /// slots that were requested.
+    async fn renegotiate_until_routed(
+        peer: &mut TestPeer,
+        client: &mut MediaClient,
+        id: ParticipantId,
+        expected: &[ParticipantId],
+    ) -> Vec<u32> {
+        let mut requested = Vec::new();
+        let mut routed = HashSet::new();
+        let pump = async {
+            while !expected.iter().all(|source| routed.contains(source)) {
+                let json = peer.out_rx.recv().await.expect("connection closed");
+                match serde_json::from_str(&json).unwrap() {
+                    SdpMessage::RequestRenegotiation { needed_slots, .. } => {
+                        requested.push(needed_slots);
+                        send_offer(peer, id, "r", client.offer(needed_slots));
+                    }
+                    SdpMessage::Answer { sdp, .. } => client.accept(&sdp),
+                    SdpMessage::SourceRouted { from, .. } => {
+                        routed.insert(from);
+                    }
+                    _ => {}
+                }
+            }
+        };
+        if tokio::time::timeout(std::time::Duration::from_secs(5), pump)
+            .await
+            .is_err()
+        {
+            panic!("routed {routed:?} after requests {requested:?}, expected {expected:?}");
+        }
+        requested
+    }
+
+    #[tokio::test]
+    async fn test_joins_close_together_both_get_a_slot_at_a_full_receiver() {
+        let ctx = TestCtx::new().await;
+        let (mut a, _ha) = ctx.connect_peer();
+        let (mut b, _hb) = ctx.connect_peer();
+        let (mut c, _hc) = ctx.connect_peer();
+        let (mut d, _hd) = ctx.connect_peer();
+
+        // A pre-allocates one slot and B takes it: the room uses every slot.
+        let mut client = MediaClient::new();
+        join_plain(&mut a, pid(1), "r").await;
+        send_offer(&a, pid(1), "r", client.offer(2));
+        join_plain(&mut b, pid(2), "r").await;
+        start_media(&mut b, pid(2), "r").await;
+        forward_video(&ctx, pid(2), pid(1), 1).await;
+        let requested = renegotiate_until_routed(&mut a, &mut client, pid(1), &[pid(2)]).await;
+        assert_eq!(requested, Vec::<u32>::new());
+
+        // C and D join before either sends its offer. Both joins report the
+        // same peer count, so A is asked for C's slot only, and has
+        // negotiated it by the time D joins.
+        join_plain(&mut c, pid(3), "r").await;
+        let asked_at_join = loop {
+            let json = a.out_rx.recv().await.unwrap();
+            match serde_json::from_str(&json).unwrap() {
+                SdpMessage::RequestRenegotiation { needed_slots, .. } => break needed_slots,
+                SdpMessage::Answer { sdp, .. } => client.accept(&sdp),
+                _ => {}
+            }
+        };
+        assert_eq!(asked_at_join, 1);
+        send_offer(&a, pid(1), "r", client.offer(asked_at_join));
+        loop {
+            if let SdpMessage::Answer { sdp, .. } = a.recv().await {
+                client.accept(&sdp);
+                break;
+            }
+        }
+        join_plain(&mut d, pid(4), "r").await;
+        start_media(&mut c, pid(3), "r").await;
+        start_media(&mut d, pid(4), "r").await;
+
+        // Both send media. D finds no slot at A: many packets, one request.
+        forward_video(&ctx, pid(3), pid(1), 1).await;
+        for seq_no in 1..=200 {
+            forward_video(&ctx, pid(4), pid(1), seq_no).await;
+        }
+        let requested =
+            renegotiate_until_routed(&mut a, &mut client, pid(1), &[pid(3), pid(4)]).await;
+        assert_eq!(requested, vec![1]);
+    }
+
+    /// The SFU hooks behind a policy that proves the claimed identity, so a
+    /// second connection supersedes the first one.
+    struct Identified(Arc<SfuServer>);
+
+    impl SignalingHooks for Identified {
+        async fn on_message(
+            &self,
+            sdp: &SdpMessage,
+            raw: &str,
+            pid: ParticipantId,
+            self_tx: &WsSink,
+            state: &Arc<RwLock<SignalingState>>,
+        ) -> bool {
+            self.0.on_message(sdp, raw, pid, self_tx, state).await
+        }
+
+        async fn on_disconnect(
+            &self,
+            pid: ParticipantId,
+            affected_rooms: &[(String, bool)],
+            state: &Arc<RwLock<SignalingState>>,
+        ) {
+            self.0.on_disconnect(pid, affected_rooms, state).await
+        }
+
+        async fn on_authenticate(
+            &self,
+            claimed: ParticipantId,
+            _room_id: &str,
+            _token: Option<&str>,
+        ) -> Result<crate::domain::Admission, String> {
+            Ok(crate::domain::Admission::identified(claimed))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_superseded_connection_does_not_report_a_media_session_end() {
+        let ctx = TestCtx::new().await;
+        let hooks = Arc::new(Identified(Arc::clone(&ctx.hooks)));
+        let (mut old, _ho) = ctx.connect_peer_with(Arc::clone(&hooks), std::future::pending());
+        join_plain(&mut old, pid(1), "r").await;
+        start_media(&mut old, pid(1), "r").await;
+        media_tasks_left(&ctx, 1).await;
+
+        let (mut new, _hn) = ctx.connect_peer_with(hooks, std::future::pending());
+        join_plain(&mut new, pid(1), "r").await;
+        // The first task stays until the new offer replaces its peer.
+        media_tasks_left(&ctx, 1).await;
+        start_media(&mut new, pid(1), "r").await;
+        media_tasks_left(&ctx, 1).await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let old_msgs = old.drain().await;
+        assert_eq!(error_codes(&old_msgs), vec![409]);
+        assert_eq!(error_codes(&new.drain().await), Vec::<u16>::new());
+        assert!(
+            ctx.hooks
+                .sessions
+                .read()
+                .await
+                .get(&pid(1))
+                .unwrap()
+                .has_media_task
+        );
+        assert!(ctx.hooks.all_peers.read().await.contains_key(&pid(1)));
+        assert_eq!(ctx.hooks.routes.ufrag_count(), 1);
     }
 
     #[tokio::test]
@@ -3659,7 +4107,6 @@ mod tests {
                 audio_inflight: Arc::default(),
                 video_inflight: Arc::default(),
                 udp_inflight: Arc::default(),
-                ice_ufrag: Arc::new(std::sync::RwLock::new("u".into())),
             },
         );
         for c in candidates {

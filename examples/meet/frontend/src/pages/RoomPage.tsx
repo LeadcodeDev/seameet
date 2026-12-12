@@ -6,6 +6,8 @@ import { VideoGrid } from '@/components/VideoGrid'
 import { ControlBar } from '@/components/ControlBar'
 import { ChatPanel } from '@/components/ChatPanel'
 import { RecordingBanner } from '@/components/RecordingBanner'
+import { IdentityChangeBanner } from '@/components/IdentityChangeBanner'
+import { AppKeyAccessBanner } from '@/components/AppKeyAccessBanner'
 import { useRoomSession } from '@/hooks/useRoomSession'
 import { getAuthToken } from '@/lib/auth'
 import { lobbyPath } from '@/lib/roomCode'
@@ -80,6 +82,10 @@ function RoomContent({ onSessionExpired }: { onSessionExpired: () => void }) {
       )}
 
       <RecordingBanner />
+
+      <IdentityChangeBanner />
+
+      <AppKeyAccessBanner />
 
       {recordingNotice && (
         <div

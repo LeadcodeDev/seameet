@@ -44,6 +44,10 @@ pub struct Manifest {
     pub failure: Option<String>,
     /// Packets dropped because the recorder could not keep up.
     pub dropped_packets: u64,
+    /// Whether participants were left out because the recording reached its
+    /// track limit.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tracks_capped: bool,
     /// One entry per recorded participant.
     pub tracks: Vec<Track>,
     /// Room events relative to the recording start.
@@ -88,7 +92,12 @@ pub struct Track {
     /// past the end of the recording.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub lost_ms: u64,
-    /// Uploaded parts while the recording is in progress.
+    /// Intervals during which audio was received but could not be decrypted,
+    /// for example after a key rotation the recorder missed. The file holds
+    /// silence there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub undecryptable: Vec<Gap>,
+    /// Uploaded parts, listed until finalisation has deleted them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub segments: Vec<Segment>,
 }
@@ -100,6 +109,15 @@ pub struct Presence {
     pub from_ms: u64,
     /// End offset, open while the participant is present.
     pub to_ms: Option<u64>,
+}
+
+/// An interval of lost audio.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Gap {
+    /// Offset of the first lost frame.
+    pub from_ms: u64,
+    /// Offset of the last lost frame.
+    pub to_ms: u64,
 }
 
 /// A contiguous run of uploaded chunks.
@@ -152,8 +170,11 @@ pub enum ManifestStatus {
 pub enum TrackStatus {
     /// Audio was recorded.
     Ok,
-    /// Audio could not be decrypted.
+    /// No audio could be decrypted.
     Undecryptable,
+    /// The recorder stopped recording this participant because it exceeded
+    /// the limits of a track; audio recorded before that is kept.
+    Dropped,
 }
 
 /// Kind of room event.
@@ -228,6 +249,7 @@ mod tests {
             },
             failure: None,
             dropped_packets: 0,
+            tracks_capped: false,
             tracks: Vec::new(),
             events: Vec::new(),
         }
@@ -250,6 +272,7 @@ mod tests {
             packets: 0,
             discarded_packets: 0,
             lost_ms: 0,
+            undecryptable: Vec::new(),
             segments: Vec::new(),
         }
     }
@@ -328,13 +351,43 @@ mod tests {
         m.tracks.push(track());
         let value = serde_json::to_value(&m).expect("ser");
         let top = value.as_object().expect("obj");
-        for k in ["interrupted", "failure", "stop_reason"] {
+        for k in ["interrupted", "failure", "stop_reason", "tracks_capped"] {
             assert!(!top.contains_key(k), "{k}");
         }
         let t = value["tracks"][0].as_object().expect("obj");
-        for k in ["segments", "lost_ms"] {
+        for k in ["segments", "lost_ms", "undecryptable"] {
             assert!(!t.contains_key(k), "{k}");
         }
+    }
+
+    #[test]
+    fn undecryptable_intervals_are_listed_per_track() {
+        let mut m = base(ManifestStatus::Complete);
+        let mut t = track();
+        t.undecryptable.push(Gap {
+            from_ms: 2_000,
+            to_ms: 13_980,
+        });
+        m.tracks.push(t);
+        let value = serde_json::to_value(&m).expect("ser");
+        assert_eq!(
+            value["tracks"][0]["undecryptable"],
+            json!([{"from_ms": 2000, "to_ms": 13980}])
+        );
+        assert_eq!(serde_json::from_value::<Manifest>(value).expect("de"), m);
+    }
+
+    #[test]
+    fn limits_are_flagged() {
+        let mut m = base(ManifestStatus::Recording);
+        m.tracks_capped = true;
+        let mut t = track();
+        t.status = TrackStatus::Dropped;
+        m.tracks.push(t);
+        let value = serde_json::to_value(&m).expect("ser");
+        assert_eq!(value["tracks_capped"], true);
+        assert_eq!(value["tracks"][0]["status"], "dropped");
+        assert_eq!(serde_json::from_value::<Manifest>(value).expect("de"), m);
     }
 
     #[test]

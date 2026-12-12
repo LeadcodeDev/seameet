@@ -1,11 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use tokio::sync::{mpsc, oneshot};
 
 use super::finalize::finalize_from_key;
 use super::key::{manifest_key, recording_prefix, ObjectKey};
 use super::manifest::Manifest;
+use super::recovery::{self, Pass};
 use super::sink::{RecordingSink, SinkError};
 use super::supervisor::{self, Context, Recording, Requester, StopRequest};
 use super::RecordingError;
@@ -37,6 +39,13 @@ pub(crate) enum Command {
     Delete {
         id: RecordingId,
         reply: Reply<()>,
+    },
+    Recover {
+        reply: Reply<Pass>,
+    },
+    Recheck {
+        recent: Vec<Manifest>,
+        reply: Reply<Vec<Manifest>>,
     },
     Released {
         room_id: String,
@@ -88,6 +97,9 @@ pub(crate) async fn run<S: RecordingSink>(
             Some(request) = requests.recv() => controller.on_request(request).await,
             else => return,
         }
+        if controller.drained() {
+            return;
+        }
     }
 }
 
@@ -118,6 +130,21 @@ impl<S: RecordingSink> Controller<S> {
                 });
             }
             Command::Delete { id, reply } => self.delete(id, reply),
+            Command::Recover { reply } => {
+                let sink = Arc::clone(&self.ctx.sink);
+                let commands = self.ctx.commands.clone();
+                tokio::spawn(async move {
+                    let pass = recovery::pass(&*sink, &commands, SystemTime::now()).await;
+                    let _ = reply.send(pass.map_err(RecordingError::from));
+                });
+            }
+            Command::Recheck { recent, reply } => {
+                let sink = Arc::clone(&self.ctx.sink);
+                let commands = self.ctx.commands.clone();
+                tokio::spawn(async move {
+                    let _ = reply.send(Ok(recovery::recheck(&*sink, &commands, recent).await));
+                });
+            }
             Command::Released { room_id, id } => self.release(&room_id, id),
             Command::Ended { room_id, id } => {
                 self.live.remove(&id);
@@ -142,8 +169,12 @@ impl<S: RecordingSink> Controller<S> {
         self.notify_drained();
     }
 
+    fn drained(&self) -> bool {
+        self.closing && self.live.is_empty() && self.finalizing.is_empty()
+    }
+
     fn notify_drained(&mut self) {
-        if self.closing && self.live.is_empty() && self.finalizing.is_empty() {
+        if self.drained() {
             for done in self.drained.drain(..) {
                 let _ = done.send(());
             }
@@ -297,7 +328,7 @@ impl<S: RecordingSink> Controller<S> {
     }
 }
 
-async fn list<S: RecordingSink>(sink: &S) -> Result<Vec<Manifest>, SinkError> {
+pub(crate) async fn list<S: RecordingSink>(sink: &S) -> Result<Vec<Manifest>, SinkError> {
     let mut manifests = Vec::new();
     for prefix in sink.list_prefixes().await? {
         let Ok(key) = ObjectKey::new(&format!("{prefix}/manifest.json")) else {

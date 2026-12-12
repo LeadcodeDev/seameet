@@ -3,21 +3,27 @@
 //! Placement, silence and padding assume 20 ms (960-sample) Opus frames, so
 //! every track ends exactly on the shared total.
 
+use std::collections::HashSet;
 use std::io;
+use std::mem::take;
 use std::ops::Range;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::{Bytes, BytesMut};
-use tracing::warn;
+use tracing::{info, warn};
 
-use super::key::{manifest_key, parts_prefix, track_key, ObjectKey};
-use super::manifest::{rfc3339_millis, Manifest, ManifestStatus, Segment, Track};
+use super::key::{manifest_key, parse_chunk_key, parts_prefix, track_key, ObjectKey};
+use super::manifest::{
+    rfc3339_millis, Chunk, Manifest, ManifestStatus, Segment, Track, TrackStatus,
+};
 use super::opus::{
     packet_samples, read_audio_packets, stream_serial, OggOpusWriter, FRAME_SAMPLES, SAMPLES_PER_MS,
 };
 use super::sink::{
-    put_with_retry, redact, RecordingSink, SinkError, SinkWriter, SHORT_RETRY_BUDGET,
+    get_with_retry, put_with_retry, redact, RecordingSink, SinkError, SinkWriter,
+    SHORT_RETRY_BUDGET,
 };
+use crate::domain::{ParticipantId, Role};
 
 const MANIFEST_SUFFIX: &str = "/manifest.json";
 const WRITE_BATCH: usize = 64 * 1024;
@@ -141,7 +147,7 @@ async fn load<S: RecordingSink>(
     sink: &S,
     key: &ObjectKey,
 ) -> Result<Option<Vec<Vec<u8>>>, SinkError> {
-    let bytes = match sink.get(key).await {
+    let bytes = match get_with_retry(sink, key, SHORT_RETRY_BUDGET).await {
         Ok(bytes) => bytes,
         Err(SinkError::NotFound(_)) => {
             warn!(%key, "recording chunk is missing, filled with silence");
@@ -262,11 +268,12 @@ pub(crate) async fn finalize<S: RecordingSink>(
         .clamp(wall, wall.saturating_add(FRAME_SAMPLES));
     let id = manifest.recording_id;
     for track in &mut manifest.tracks {
-        let key = track_key(id, track.participant_id);
-        track.lost_ms += remux(sink, &key, track, total).await?;
-        track.file = Some(key);
+        if track.segments.iter().any(|s| !s.chunks.is_empty()) {
+            let key = track_key(id, track.participant_id);
+            track.lost_ms += remux(sink, &key, track, total).await?;
+            track.file = Some(key);
+        }
         track.duration_ms = total / SAMPLES_PER_MS;
-        track.segments.clear();
         for presence in &mut track.presence {
             presence.to_ms.get_or_insert(track.duration_ms);
         }
@@ -278,26 +285,157 @@ pub(crate) async fn finalize<S: RecordingSink>(
         manifest.ended_at = parse_rfc3339_millis(&manifest.started_at)
             .map(|start| rfc3339_millis(start + Duration::from_millis(manifest.duration_ms)));
     }
-    let json = serde_json::to_vec(&manifest)?;
-    put_with_retry(
-        sink,
-        &manifest_key(id),
-        Bytes::from(json),
-        SHORT_RETRY_BUDGET,
-    )
-    .await?;
-    delete_parts(sink, &manifest).await;
-    Ok(manifest)
+    store(sink, &manifest).await?;
+    Ok(release_parts(sink, manifest).await)
 }
 
-async fn delete_parts<S: RecordingSink>(sink: &S, manifest: &Manifest) {
-    let prefix = parts_prefix(manifest.recording_id);
-    if let Err(error) = sink.delete_prefix(&prefix).await {
-        warn!(%prefix, %error, "recording parts could not be deleted");
+async fn store<S: RecordingSink>(sink: &S, manifest: &Manifest) -> Result<(), FinalizeError> {
+    let json = serde_json::to_vec(manifest)?;
+    let key = manifest_key(manifest.recording_id);
+    put_with_retry(sink, &key, Bytes::from(json), SHORT_RETRY_BUDGET).await?;
+    Ok(())
+}
+
+/// Deletes the parts a complete manifest still lists, then stores it without
+/// them. Only listed parts are deleted: they are the ones the final files
+/// were built from.
+async fn release_parts<S: RecordingSink>(sink: &S, mut manifest: Manifest) -> Manifest {
+    let id = manifest.recording_id;
+    if manifest.tracks.iter().all(|t| t.segments.is_empty()) {
+        return manifest;
+    }
+    let listed = manifest
+        .tracks
+        .iter()
+        .flat_map(|t| &t.segments)
+        .flat_map(|s| &s.chunks);
+    for chunk in listed {
+        if let Err(error) = sink.delete(&chunk.key).await {
+            warn!(key = %chunk.key, %error, "recording part could not be deleted");
+            return manifest;
+        }
+    }
+    let parts: Vec<Vec<Segment>> = manifest
+        .tracks
+        .iter_mut()
+        .map(|t| take(&mut t.segments))
+        .collect();
+    if let Err(error) = store(sink, &manifest).await {
+        warn!(%id, %error, "recording manifest still lists its deleted parts");
+        for (track, segments) in manifest.tracks.iter_mut().zip(parts) {
+            track.segments = segments;
+        }
+    }
+    manifest
+}
+
+fn recovered_track(participant_id: ParticipantId) -> Track {
+    Track {
+        participant_id,
+        display_name: None,
+        role: Role::Member,
+        status: TrackStatus::Ok,
+        e2ee: false,
+        file: None,
+        duration_ms: 0,
+        first_decrypted_ms: None,
+        presence: Vec::new(),
+        packets: 0,
+        discarded_packets: 0,
+        lost_ms: 0,
+        undecryptable: Vec::new(),
+        segments: Vec::new(),
     }
 }
 
-fn parse_rfc3339_millis(s: &str) -> Option<SystemTime> {
+async fn chunk_samples<S: RecordingSink>(
+    sink: &S,
+    key: &ObjectKey,
+) -> Result<Option<u64>, SinkError> {
+    let packets = load(sink, key).await?;
+    Ok(packets.map(|packets| {
+        packets
+            .iter()
+            .filter_map(|packet| packet_samples(packet))
+            .map(u64::from)
+            .sum()
+    }))
+}
+
+/// Adds the chunks stored under `parts/` that the manifest does not list. The
+/// manifest is written every few seconds at most, so an interrupted recorder
+/// has usually uploaded chunks after its last write. A segment the manifest
+/// does not know starts at its last known offset, the earliest it can be.
+async fn adopt_unlisted_chunks<S: RecordingSink>(
+    sink: &S,
+    manifest: &mut Manifest,
+) -> Result<(), SinkError> {
+    let parts = parts_prefix(manifest.recording_id);
+    let listed: HashSet<ObjectKey> = manifest
+        .tracks
+        .iter()
+        .flat_map(|t| &t.segments)
+        .flat_map(|s| &s.chunks)
+        .map(|c| c.key.clone())
+        .collect();
+    let mut unlisted: Vec<_> = sink
+        .list(&parts)
+        .await?
+        .into_iter()
+        .filter(|key| !listed.contains(key))
+        .filter_map(|key| {
+            let (pid, segment, chunk) = parse_chunk_key(&parts, &key)?;
+            Some((*pid.as_uuid(), segment, chunk, key))
+        })
+        .collect();
+    unlisted.sort();
+    let unplaced_ms = manifest.duration_ms;
+    let mut adopted = 0u32;
+    let mut end = 0;
+    for (pid, index, _, key) in unlisted {
+        let Some(samples) = chunk_samples(sink, &key).await? else {
+            warn!(%key, "recording chunk missing from the manifest left out");
+            continue;
+        };
+        let pid = ParticipantId::new(pid);
+        let track = match manifest.tracks.iter_mut().find(|t| t.participant_id == pid) {
+            Some(track) => track,
+            None => {
+                manifest.tracks.push(recovered_track(pid));
+                match manifest.tracks.last_mut() {
+                    Some(track) => track,
+                    None => continue,
+                }
+            }
+        };
+        if !track.segments.iter().any(|s| s.index == index) {
+            track.segments.push(Segment {
+                index,
+                start_ms: unplaced_ms,
+                chunks: Vec::new(),
+            });
+        }
+        if let Some(segment) = track.segments.iter_mut().find(|s| s.index == index) {
+            segment.chunks.push(Chunk { key, samples });
+        }
+        track
+            .segments
+            .sort_by_key(|segment| (segment.start_ms, segment.index));
+        end = end.max(track_end(track));
+        adopted += 1;
+    }
+    if adopted > 0 {
+        manifest.duration_ms = manifest.duration_ms.max(end.div_ceil(SAMPLES_PER_MS));
+        info!(
+            id = %manifest.recording_id,
+            adopted,
+            "recording chunks missing from the manifest were recovered"
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_rfc3339_millis(s: &str) -> Option<SystemTime> {
     let bytes = s.as_bytes();
     let layout = bytes.len() == 24
         && [
@@ -349,16 +487,17 @@ pub(crate) async fn finalize_from_key<S: RecordingSink>(
     if !key.as_str().ends_with(MANIFEST_SUFFIX) {
         return Err(FinalizeError::NotAManifest(key.to_string()));
     }
-    let manifest: Manifest = serde_json::from_slice(&sink.get(key).await?)?;
+    let stored = get_with_retry(sink, key, SHORT_RETRY_BUDGET).await?;
+    let mut manifest: Manifest = serde_json::from_slice(&stored)?;
     if manifest_key(manifest.recording_id) != *key {
         return Err(FinalizeError::NotAManifest(key.to_string()));
     }
     match manifest.status {
-        ManifestStatus::Complete => {
-            delete_parts(sink, &manifest).await;
-            Ok(manifest)
+        ManifestStatus::Complete => Ok(release_parts(sink, manifest).await),
+        ManifestStatus::Recording => {
+            adopt_unlisted_chunks(sink, &mut manifest).await?;
+            finalize(sink, manifest, true).await
         }
-        ManifestStatus::Recording => finalize(sink, manifest, true).await,
         ManifestStatus::Failed => finalize(sink, manifest, false).await,
     }
 }
@@ -458,6 +597,7 @@ mod tests {
             packets: 0,
             discarded_packets: 0,
             lost_ms: 0,
+            undecryptable: Vec::new(),
             segments,
         }
     }
@@ -479,6 +619,7 @@ mod tests {
             },
             failure: None,
             dropped_packets: 0,
+            tracks_capped: false,
             tracks,
             events: Vec::new(),
         }
@@ -621,9 +762,33 @@ mod tests {
         let audio = read_audio_packets(file(&sink, rid, a())).unwrap();
         assert_eq!(audio.len(), 100);
         assert!(audio.iter().all(|p| p != &SILENCE_FRAME));
-        assert_eq!(last_granule(file(&sink, rid, b())), 96_000);
         assert_eq!(found(&m, a()).duration_ms, 2000);
         assert_eq!(found(&m, b()).duration_ms, 2000);
+    }
+
+    #[tokio::test]
+    async fn a_track_without_audio_gets_no_file() {
+        let sink = MemorySink::default();
+        let rid = RecordingId::random();
+        let chunk = store_chunk(&sink, rid, a(), 0, 0, &voices(50)).await;
+        let m = manifest(
+            rid,
+            2000,
+            vec![
+                track(a(), vec![segment(0, 0, vec![chunk])]),
+                track(b(), Vec::new()),
+                track(pid(0x0c), vec![segment(0, 500, Vec::new())]),
+            ],
+        );
+        let m = finalize(&sink, m, false).await.unwrap();
+        assert_eq!(found(&m, a()).file, Some(track_key(rid, a())));
+        for silent in [b(), pid(0x0c)] {
+            let t = found(&m, silent);
+            assert_eq!(t.file, None);
+            assert_eq!(t.duration_ms, 2000);
+            assert_eq!(t.presence[0].to_ms, Some(2000));
+            assert!(sink.object(track_key(rid, silent).as_str()).is_none());
+        }
     }
 
     #[tokio::test]
@@ -641,9 +806,10 @@ mod tests {
             .expect("put");
         let delete = ops
             .iter()
-            .position(|op| *op == format!("delete {rid}/parts"))
+            .position(|op| op.starts_with(&format!("delete {rid}/parts/")))
             .expect("delete");
         assert!(put < delete);
+        assert!(!ops.contains(&format!("delete {rid}/parts")));
         let json: Value =
             serde_json::from_slice(&sink.object(manifest_key(rid).as_str()).unwrap()).unwrap();
         assert_eq!(json["status"], "complete");
@@ -767,6 +933,7 @@ mod tests {
             },
             e2ee_required: false,
             drops: Arc::new(crate::sfu::tap::TapDrops::default()),
+            shed: Arc::default(),
         };
         let mut rec = Recorder {
             ingest: Ingest::new(Clear, meta),
@@ -786,12 +953,14 @@ mod tests {
         let mut stored = 0;
         for output in rec.out {
             match output {
-                IngestOutput::Chunk { key: chunk, bytes } => {
+                IngestOutput::Chunk {
+                    key: chunk, bytes, ..
+                } => {
                     sink.put(&chunk, bytes).await.unwrap();
                     stored += 1;
                 }
                 IngestOutput::Manifest(manifest) => sink.put(&key, manifest).await.unwrap(),
-                IngestOutput::Undecryptable { .. } => {}
+                IngestOutput::Undecryptable { .. } | IngestOutput::Dropped { .. } => {}
             }
         }
         assert_eq!(stored, 2);
@@ -889,6 +1058,25 @@ mod tests {
         assert!(sink.object(manifest_key(rid).as_str()).is_none());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn transient_read_errors_do_not_fail_the_finalisation() {
+        let sink = MemorySink::default();
+        let rid = RecordingId::random();
+        let m = two_speakers(&sink, rid).await;
+        let key = stored_manifest(&sink, &m).await;
+        sink.fail_gets(2);
+        let m = finalize_from_key(&sink, &key).await.unwrap();
+        assert_eq!(m.status, ManifestStatus::Complete);
+        sink.fail_gets(2);
+        let again = two_speakers(&sink, RecordingId::random()).await;
+        let again = finalize(&sink, again, false).await.unwrap();
+        for (m, rid) in [(&m, rid), (&again, again.recording_id)] {
+            assert_eq!(found(m, a()).lost_ms, 0);
+            let audio = read_audio_packets(file(&sink, rid, a())).unwrap();
+            assert_eq!(audio[..100], voices(100)[..]);
+        }
+    }
+
     #[tokio::test]
     async fn final_file_is_streamed_page_by_page() {
         let sink = MemorySink::default();
@@ -969,6 +1157,17 @@ mod tests {
             self.inner.list_prefixes().await
         }
 
+        async fn list(&self, prefix: &ObjectKey) -> Result<Vec<ObjectKey>, SinkError> {
+            self.inner.list(prefix).await
+        }
+
+        async fn delete(&self, key: &ObjectKey) -> Result<(), SinkError> {
+            if self.fail_delete {
+                return Err(injected());
+            }
+            self.inner.delete(key).await
+        }
+
         async fn delete_prefix(&self, prefix: &ObjectKey) -> Result<(), SinkError> {
             if self.fail_delete {
                 return Err(injected());
@@ -1018,11 +1217,75 @@ mod tests {
         let mut m = two_speakers(&sink, rid).await;
         m.status = ManifestStatus::Complete;
         let key = stored_manifest(&sink, &m).await;
-        let before = writes(&sink);
+        let unlisted = store_chunk(&sink, rid, a(), 7, 0, &voices(1)).await;
         let got = finalize_from_key(&sink, &key).await.unwrap();
-        assert_eq!(got, m);
-        assert!(parts(&sink, rid).is_empty());
+        assert!(got.tracks.iter().all(|t| t.segments.is_empty()));
+        assert_eq!(parts(&sink, rid), [unlisted.key.as_str()]);
+        let stored: Manifest = serde_json::from_slice(&sink.object(key.as_str()).unwrap()).unwrap();
+        assert_eq!(stored, got);
+        let before = writes(&sink);
+        assert_eq!(finalize_from_key(&sink, &key).await.unwrap(), got);
         assert_eq!(writes(&sink), before);
+        assert_eq!(parts(&sink, rid).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn finalisation_deletes_only_the_chunks_it_folded() {
+        let sink = MemorySink::default();
+        let rid = RecordingId::random();
+        let m = two_speakers(&sink, rid).await;
+        let late = store_chunk(&sink, rid, b(), 0, 1, &voices(10)).await;
+        let m = finalize(&sink, m, false).await.unwrap();
+        assert_eq!(m.status, ManifestStatus::Complete);
+        assert_eq!(parts(&sink, rid), [late.key.as_str()]);
+        assert!(sink.ops().iter().all(
+            |op| !op.starts_with("delete ") || op.starts_with(&format!("delete {rid}/parts/"))
+        ));
+    }
+
+    #[tokio::test]
+    async fn interrupted_recovery_folds_chunks_missing_from_the_manifest() {
+        let sink = MemorySink::default();
+        let rid = RecordingId::random();
+        let c = pid(0x0c);
+        let listed = store_chunk(&sink, rid, a(), 0, 0, &voices(50)).await;
+        let m = manifest(
+            rid,
+            1000,
+            vec![
+                track(a(), vec![segment(0, 0, vec![listed])]),
+                track(b(), Vec::new()),
+            ],
+        );
+        let key = stored_manifest(&sink, &m).await;
+        let later: Vec<Vec<u8>> = (50..150).map(voice).collect();
+        store_chunk(&sink, rid, a(), 0, 1, &later[..50]).await;
+        store_chunk(&sink, rid, a(), 0, 2, &later[50..]).await;
+        store_chunk(&sink, rid, a(), 1, 0, &voices(25)).await;
+        store_chunk(&sink, rid, c, 0, 0, &voices(30)).await;
+        let stray = ObjectKey::new(&format!("{rid}/parts/notes.txt")).unwrap();
+        sink.put(&stray, Bytes::from_static(b"x")).await.unwrap();
+
+        let m = finalize_from_key(&sink, &key).await.unwrap();
+        assert_eq!(m.status, ManifestStatus::Complete);
+        assert!(m.interrupted);
+        assert_eq!(m.duration_ms, 3500);
+        let audio = read_audio_packets(file(&sink, rid, a())).unwrap();
+        assert_eq!(audio[..150], voices(150)[..]);
+        assert_eq!(audio[150..], voices(25)[..]);
+        let recovered = found(&m, c);
+        assert_eq!(recovered.file, Some(track_key(rid, c)));
+        assert_eq!(recovered.duration_ms, 3500);
+        let audio = read_audio_packets(file(&sink, rid, c)).unwrap();
+        assert!(audio[..50].iter().all(|p| p == &SILENCE_FRAME));
+        assert_eq!(audio[50..80], voices(30)[..]);
+        assert_eq!(found(&m, b()).file, None);
+        for t in &m.tracks {
+            assert_eq!(t.lost_ms, 0, "{}", t.participant_id);
+        }
+        assert_eq!(parts(&sink, rid), [stray.as_str()]);
+        let stored: Manifest = serde_json::from_slice(&sink.object(key.as_str()).unwrap()).unwrap();
+        assert_eq!(stored, m);
     }
 
     #[tokio::test]
@@ -1033,6 +1296,7 @@ mod tests {
         let m = finalize(&sink, m, false).await.unwrap();
         assert_eq!(m.status, ManifestStatus::Complete);
         assert_eq!(parts(&sink.inner, rid).len(), 2);
+        assert!(m.tracks.iter().all(|t| !t.segments.is_empty()));
         let stored: Manifest =
             serde_json::from_slice(&sink.inner.object(manifest_key(rid).as_str()).unwrap())
                 .unwrap();
@@ -1125,6 +1389,7 @@ mod tests {
             },
             e2ee_required: false,
             drops: Arc::new(crate::sfu::tap::TapDrops::default()),
+            shed: Arc::default(),
         };
         let mut rec = Recorder {
             ingest: Ingest::new(Clear, meta),

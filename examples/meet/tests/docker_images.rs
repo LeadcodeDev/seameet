@@ -126,3 +126,17 @@ fn frontend_image_ignores_host_artifacts_and_is_pinned() {
         .is_some_and(|f| f.starts_with("nginxinc/nginx-unprivileged:"));
     assert_runs_as_non_root(&dockerfile, unprivileged_base);
 }
+
+#[test]
+fn server_image_sets_no_open_mode() {
+    let dockerfile = read(&meet_dir().join("server/Dockerfile"));
+    let enabled = dockerfile
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+        .any(|l| l.contains("SEAMEET_ALLOW_UNAUTHENTICATED"));
+    assert!(
+        !enabled,
+        "the image must not start unauthenticated by default"
+    );
+}

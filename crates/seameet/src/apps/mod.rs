@@ -13,7 +13,7 @@ pub(crate) mod tests;
 
 use std::sync::Arc;
 
-use tokio::sync::{oneshot, RwLock};
+use tokio::sync::{mpsc, oneshot, RwLock};
 use tokio::task::JoinHandle;
 
 pub use crate::signaling::apps::AttachError;
@@ -27,7 +27,7 @@ use crate::domain::{AppSpec, ParticipantId};
 use crate::signaling::apps::{AppMember, APP_INBOX_CAP, APP_INBOX_PER_SENDER};
 use crate::signaling::engine::SignalingState;
 use key_exchange::AppEcdhKey;
-use runtime::{Runtime, KEY_EVENTS_PER_SENDER, KEY_EVENT_CAP};
+use runtime::{Runtime, KEY_EVENTS_PER_SENDER, KEY_EVENT_CAP, KEY_REQUEST_CAP};
 
 /// Attaches system apps to rooms. Cheap to clone.
 #[derive(Clone)]
@@ -66,6 +66,7 @@ impl SystemApps {
             }
         };
         let (key_tx, key_rx) = quota::channel(KEY_EVENT_CAP, KEY_EVENTS_PER_SENDER);
+        let (request_tx, key_requests) = mpsc::channel(KEY_REQUEST_CAP);
         let (stop, stopped) = oneshot::channel();
         let task = tokio::spawn(runtime::run(Runtime {
             state: Arc::clone(&self.state),
@@ -75,12 +76,13 @@ impl SystemApps {
             ecdh: AppEcdhKey::generate(),
             inbox,
             keys: key_tx,
+            key_requests,
             stop: stopped,
         }));
         Ok(AttachedApp {
             id,
             room_id: room_id.to_owned(),
-            decryptor: Some(FrameDecryptor::new(key_rx)),
+            decryptor: Some(FrameDecryptor::new(key_rx).with_key_requests(request_tx)),
             stop,
             task,
         })

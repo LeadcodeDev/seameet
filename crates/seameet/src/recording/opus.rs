@@ -19,8 +19,14 @@ pub(crate) const OPUS_TAGS: [u8; 23] = [
 pub(crate) const PACKETS_PER_PAGE: usize = 50;
 
 const MAX_PACKET_SAMPLES: u32 = 5760;
+/// Largest RTP payload on an Ethernet path; a single Opus frame is at most
+/// 1275 bytes.
+pub(crate) const MAX_PACKET_BYTES: usize = 1500;
 
 pub(crate) fn packet_samples(packet: &[u8]) -> Option<u32> {
+    if packet.len() > MAX_PACKET_BYTES {
+        return None;
+    }
     let toc = *packet.first()?;
     let config = usize::from(toc >> 3);
     let frame: u32 = match config {
@@ -49,6 +55,7 @@ pub(crate) struct OggOpusWriter {
     writer: PacketWriter<'static, Vec<u8>>,
     serial: u32,
     granule: u64,
+    payload_bytes: usize,
     pending: Option<Vec<u8>>,
     in_page: usize,
 }
@@ -63,6 +70,7 @@ impl OggOpusWriter {
             writer,
             serial,
             granule: 0,
+            payload_bytes: 0,
             pending: None,
             in_page: 0,
         }
@@ -72,6 +80,7 @@ impl OggOpusWriter {
         self.flush_pending(false)?;
         self.pending = Some(packet.to_vec());
         self.granule += u64::from(samples);
+        self.payload_bytes += packet.len();
         Ok(())
     }
 
@@ -84,6 +93,10 @@ impl OggOpusWriter {
 
     pub(crate) fn granule(&self) -> u64 {
         self.granule
+    }
+
+    pub(crate) fn payload_bytes(&self) -> usize {
+        self.payload_bytes
     }
 
     pub(crate) fn take_bytes(&mut self) -> Vec<u8> {
@@ -227,6 +240,12 @@ mod tests {
     }
 
     #[test]
+    fn oversized_packet_has_no_duration() {
+        assert_eq!(packet_samples(&[0x78; MAX_PACKET_BYTES]), Some(960));
+        assert_eq!(packet_samples(&[0x78; MAX_PACKET_BYTES + 1]), None);
+    }
+
+    #[test]
     fn granule_counts_samples_and_last_page_is_eos() {
         let mut w = OggOpusWriter::new(7);
         for i in 0..120u8 {
@@ -248,6 +267,7 @@ mod tests {
         w.push_silence(2).unwrap();
         w.push(&[0x78, 2], 960).unwrap();
         assert_eq!(w.granule(), 4 * 960);
+        assert_eq!(w.payload_bytes(), 2 + 3 + 3 + 2);
         let got = read_audio_packets(Bytes::from(w.finish().unwrap())).unwrap();
         assert_eq!(
             got,

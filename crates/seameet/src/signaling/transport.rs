@@ -1,16 +1,72 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 /// Maximum number of outbound messages queued per connection.
 pub const OUTBOUND_QUEUE_CAP: usize = 1024;
+
+/// Longest close reason a WebSocket close frame can carry, in bytes.
+const MAX_CLOSE_REASON_BYTES: usize = 123;
+
+/// The server's request to end a connection, for the transport to carry out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Close {
+    /// WebSocket close code. Server decisions use `4000 + status`, for
+    /// example 4403 for a kick and 4503 for a shutdown.
+    pub code: u16,
+    /// Short reason, at most 123 bytes.
+    pub reason: String,
+    /// Text to send right before closing. When set it replaces whatever is
+    /// still queued; when `None` the queue is flushed first.
+    pub last_message: Option<String>,
+}
+
+impl Close {
+    pub(crate) fn new(code: u16, reason: &str, last_message: Option<String>) -> Self {
+        let mut end = reason.len().min(MAX_CLOSE_REASON_BYTES);
+        while !reason.is_char_boundary(end) {
+            end -= 1;
+        }
+        Self {
+            code,
+            reason: reason[..end].to_owned(),
+            last_message,
+        }
+    }
+}
+
+/// Receives the [`Close`] request of a connection. Held by the task that
+/// writes to the transport.
+#[derive(Debug)]
+pub struct CloseListener {
+    rx: watch::Receiver<Option<Close>>,
+}
+
+impl CloseListener {
+    /// Resolves once the server asks to close the connection. Never
+    /// resolves if every sink is dropped without asking.
+    pub async fn requested(&mut self) -> Close {
+        loop {
+            let requested = match self.rx.wait_for(Option::is_some).await {
+                Ok(slot) => slot.clone(),
+                Err(_) => break,
+            };
+            if let Some(close) = requested {
+                return close;
+            }
+        }
+        std::future::pending().await
+    }
+}
 
 /// Bounded outbound message sink for one connection.
 #[derive(Clone, Debug)]
 pub struct WsSink {
     tx: mpsc::Sender<String>,
     on_overflow: Option<tokio::task::AbortHandle>,
+    close: Option<watch::Sender<Option<Close>>>,
 }
 
 impl WsSink {
@@ -21,9 +77,43 @@ impl WsSink {
             WsSink {
                 tx,
                 on_overflow: None,
+                close: None,
             },
             rx,
         )
+    }
+
+    /// Like [`Self::channel`], for a transport that can close gracefully.
+    /// The writer must watch the [`CloseListener`]: on a request it sends
+    /// [`Close::last_message`] (or flushes the queue when there is none),
+    /// closes the transport with the code and reason, then drops the
+    /// receiver. A connection whose sink comes from [`Self::channel`] is
+    /// closed by aborting its writer task shortly after the final error is
+    /// queued.
+    pub fn channel_with_close(capacity: usize) -> (WsSink, mpsc::Receiver<String>, CloseListener) {
+        let (mut sink, rx) = Self::channel(capacity);
+        let (close_tx, close_rx) = watch::channel(None);
+        sink.close = Some(close_tx);
+        (sink, rx, CloseListener { rx: close_rx })
+    }
+
+    /// Asks the transport to close. Returns false when no writer listens
+    /// for it. Only the first request counts.
+    pub(crate) fn close(&self, close: Close) -> bool {
+        let Some(tx) = &self.close else {
+            return false;
+        };
+        if tx.receiver_count() == 0 {
+            return false;
+        }
+        tx.send_if_modified(|slot| {
+            if slot.is_some() {
+                return false;
+            }
+            *slot = Some(close);
+            true
+        });
+        true
     }
 
     /// Aborts the given task when the queue overflows.
@@ -107,5 +197,28 @@ mod tests {
         assert!(sink.send("a".into()));
         assert!(!sink.send("b".into()));
         assert!(task.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn close_reaches_the_listener_once() {
+        let (sink, _rx, mut listener) = WsSink::channel_with_close(1);
+        assert!(sink.clone().close(Close::new(4403, "kicked", None)));
+        assert!(sink.close(Close::new(4503, "later", None)));
+        assert_eq!(listener.requested().await.code, 4403);
+    }
+
+    #[test]
+    fn close_without_a_listener_is_refused() {
+        let (plain, _rx) = WsSink::channel(1);
+        assert!(!plain.close(Close::new(4403, "kicked", None)));
+        let (sink, _rx, listener) = WsSink::channel_with_close(1);
+        drop(listener);
+        assert!(!sink.close(Close::new(4403, "kicked", None)));
+    }
+
+    #[test]
+    fn close_reason_fits_a_close_frame() {
+        let close = Close::new(4000, &"é".repeat(100), None);
+        assert_eq!(close.reason.len(), 122);
     }
 }

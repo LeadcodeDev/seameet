@@ -33,14 +33,14 @@ seameet implements the SFU approach. The signaling layer (offer/answer, ICE, mut
 
 ## Architecture
 
-seameet is a single crate. Its public API is the crate root: `SeaMeetServer` and its builder, `ServerEvent`, the wire messages (`SdpMessage`, `ParticipantStatus`), `ParticipantId` and `SeaMeetError`, plus `ConnectionHandler`, `IncomingConnection`, `ConnectionReader` and `WsSink` for hosts that accept connections themselves. Internally it is organized in modules:
+seameet is a single crate. Its public API is the crate root: `SeaMeetServer` and its builder, `ServerEvent`, the wire messages (`SdpMessage`, `ParticipantStatus`), `ParticipantId` and `SeaMeetError`, plus `ConnectionHandler`, `IncomingConnection`, `ConnectionReader`, `WsSink`, `Close` and `CloseListener` for hosts that accept connections themselves. Internally it is organized in modules:
 
 | Module      | Role                                                                                                             |
 | ----------- | ---------------------------------------------------------------------------------------------------------------- |
 | `domain`    | Shared types and errors (`ParticipantId`, `SeaMeetError`)                                                        |
 | `signaling` | WebSocket signaling engine — dispatches join, offer/answer, ICE candidates, mute/unmute, E2EE key exchange, chat |
 | `sfu`       | SFU server logic — receives streams and selectively forwards them to other peers (`sfu` feature)                 |
-| `rtp`, `codec`, `pipeline` | Media pipeline of the experimental `Room` API (`room` feature); `rtp` and `pipeline` are public there |
+| `rtp`, `codec`, `pipeline` | Media pipeline of the experimental `Room` API (`room` feature, unstable); `rtp` and `pipeline` are reachable there but hidden from the docs |
 
 ```
 ┌────────────────────────────────────────────────────────────────────┐
@@ -100,7 +100,9 @@ async fn main() {
         .await
         .expect("server init");
 
-    // Subscribe to server lifecycle events
+    // Subscribe to server lifecycle events. PeerConnected and RoomCreated
+    // are sent once the join is admitted. One event per client message is
+    // available apart, from server.message_events().
     let mut events = server.events();
     tokio::spawn(async move {
         while let Ok(event) = events.recv().await {
@@ -113,9 +115,13 @@ async fn main() {
         }
     });
 
-    server.run().await;
+    // Returns Err if the task that reads the UDP media socket dies: the
+    // server has then closed every connection and stopped.
+    server.run().await.expect("server stopped on a failure");
 }
 ```
+
+A server that ends a connection (shutdown, kick, closed room, newer connection for the same identity, refused join) sends the usual `error` message, then a WebSocket close frame whose code is `4000 + status` (4403 for a kick, 4503 for a shutdown) and whose reason is the error text. A host that accepts connections itself gets the same behaviour by building its sink with `WsSink::channel_with_close` and carrying out the `Close` request in its writer.
 
 The connection lifecycle from browser to SFU:
 
@@ -155,6 +161,10 @@ Browser                   WsListener              SignalingEngine            Sfu
 With the `system-apps` feature, the server can attach in-process apps (a recorder, a transcriber) to a room. An app is listed in `room_status.apps` and announced with `app_attached` / `app_detached`. It never appears in `participants`, has no WebRTC peer and does not count toward `max_room_members`.
 
 Each app announces an ECDH key signed by the server's system identity key. Participants send it their E2EE sender keys, and the app decrypts their media frames with a `FrameDecryptor`. Participants compare `system_identity_fingerprint()` to trust the app. Inject a stable key with `system_identity_key(...)`, otherwise a new one is generated at each start.
+
+An app can decrypt everything a participant sends, so the example client asks first. When an app is attached, each participant sees its name, purpose and fingerprint and chooses to allow or refuse it. No sender key is sent before they allow it, and later key rotations follow the same decision. A participant who refuses stays in the call; the app simply cannot decrypt them. While an app holds the keys, a notice stays on screen and the E2EE shield is not green.
+
+Set `VITE_APP_IDENTITY_FINGERPRINT` at build time to the value of `system_identity_fingerprint()` (12 groups of 5 digits, spaces optional) to pin the apps of your deployment. An app that presents another fingerprint is shown as a warning and never receives a key. This needs a stable `system_identity_key(...)` on the server. Without the variable, participants have to compare the fingerprint themselves.
 
 ```rust,ignore
 use seameet::AppSpec;
@@ -224,6 +234,8 @@ let manifest = server.finalize_recording(&format!("{id}/manifest.json")).await?;
 ### Room API (experimental)
 
 > **Experimental, behind the `room` feature.** `Room` does not carry media to remote browsers yet: `add_participant` ignores its signaling and processor arguments, and each participant's socket is bound to `127.0.0.1`. Use `SeaMeetServer` (feature `sfu`) for real calls.
+>
+> **Unstable.** Everything the `room` feature exposes is hidden from the generated documentation and is not covered by semantic versioning: it can change or be removed in any release.
 
 The `Room` is the high-level abstraction for managing participants and media. You create a room, add participants with a signaling backend and a media processor, and react to events asynchronously.
 
@@ -318,11 +330,13 @@ We assume four kinds of adversary and design accordingly:
 | External attacker | Join a room they don't own; flood the SFU. | `build()` refuses to start without an auth policy; `on_rate_check` hook available. | Implement `on_authenticate` (JWT, OAuth, …) and `on_rate_check`. Terminate TLS upstream. |
 | Malicious peer | Impersonate another participant, inject media frames. | E2EE AAD binds frames to a `sender_id` (cross-sender forgery fails). | Verify safety numbers out-of-band when the threat is real. |
 | Honest-but-curious SFU operator | Read media; build a social graph. | Media is E2EE (AES-256-GCM, ECDH P-256, DH ratchet every 2 minutes). | Enable E2EE in the client. Understand metadata leakage (below). |
-| Compromised signaling / MITM | Substitute peers' E2EE public keys. | Each ECDH key is signed by a per-session ECDSA identity key; safety numbers (SHA-256 of both identity keys) are computed client-side and stay stable across rotations. | Surface safety numbers in your UI and require user verification for high-stakes calls. |
+| Compromised signaling / MITM | Substitute peers' E2EE public keys. | Each ECDH key is signed by a per-session ECDSA identity key; safety numbers (SHA-256 of both identity keys) are computed client-side and stay stable across rotations. The example client pins the first identity key seen for a participant id: a different one gets no sender key and its media stays hidden until the user accepts it. | Surface safety numbers in your UI and require user verification for high-stakes calls. Pinning only detects a change; it does not protect the first exchange (below). |
 
 ### What E2EE protects — and what it doesn't
 
 **Protected:** audio frame contents, video frame contents (apart from codec headers), chat message contents (when E2EE is enabled).
+
+**Unverified E2EE does not resist an active (malicious) signaling server.** Public keys reach the other participants through the server. A server that replaces them from the first exchange, or adds a participant of its own to the room, receives the sender keys like any other member and can decrypt the call. Identity pinning only detects a key that changes after that first exchange. The only protection is to compare safety numbers out of band, which is why the example client shows a green shield only when every participant has been verified.
 
 **Not protected** — the SFU operator can still observe:
 - the participant graph (who is in which room with whom);
@@ -336,6 +350,7 @@ We assume four kinds of adversary and design accordingly:
 - **Insider impersonation.** All peers in a room share the same symmetric `senderKey` per participant. A peer who obtains another peer's key (e.g. via a compromised endpoint) can encrypt frames that pass MAC validation. There is no per-frame signing key today; this is a deliberate design choice we may revisit.
 - **No rotation on leave.** A departing peer is not rotated out immediately: the DH ratchet every 2 minutes provides forward secrecy. At each rotation the new key is sent to every room member, media switches to it 1.5 s later, and the previous key is dropped 5 s after that.
 - **No rotation on join.** A joining peer cannot decrypt past frames (they never had the old key) but is not given a fresh key generation; rotation happens on the regular DH ratchet (every 2 minutes) instead.
+- **The identity lasts as long as the tab.** The demo keeps the identity key in `sessionStorage` next to the participant id, so a page reload presents the identity the others already pinned. Script running on the page can read it. A participant who comes back with the same id from a new tab or after clearing site data has a new identity: the others send it nothing and its media stays hidden until each of them accepts the new identity in the banner or in the E2EE panel.
 - **E2EE is forced on in the demo.** The lobby enables it for every participant and the example server calls `require_e2ee(true)`, which only checks that each participant announced a well-formed key: the SFU cannot see whether media is encrypted.
 
 ## Load test
@@ -387,8 +402,8 @@ A complete video-conferencing application lives in `examples/meet/` with a React
 ### Development
 
 ```bash
-# Start the SFU server (from the repository root)
-cargo run -p meet
+# Start the SFU server without authentication (from the repository root)
+SEAMEET_ALLOW_UNAUTHENTICATED=true cargo run -p meet
 
 # In another terminal, start the frontend dev server
 cd examples/meet/frontend
@@ -398,12 +413,15 @@ npm run dev
 
 The server listens on `ws://localhost:3001` (signaling) and UDP port `10000` (media). The frontend dev server runs on `http://localhost:5173`.
 
+The server refuses to start until an authentication mode is configured. `SEAMEET_ALLOW_UNAUTHENTICATED=true` admits anyone and is meant for a local machine only; see the variables below for the other modes, and [Authentication and roles](#authentication-and-roles) to join as host and record.
+
 ### Docker
 
 ```bash
 # Build and run the SFU server
 docker build -f examples/meet/server/Dockerfile -t seameet-server .
 docker run -p 3001:3001 -p 3002:3002 -p 10000:10000/udp \
+  -e SEAMEET_ALLOW_UNAUTHENTICATED=true \
   -e SEAMEET_ALLOWED_ORIGINS=http://localhost:8080 seameet-server
 
 # Build and run the frontend
@@ -411,7 +429,7 @@ docker build -t seameet-frontend examples/meet/frontend
 docker run -p 8080:8080 seameet-frontend
 ```
 
-Both images run as a non-root user. The server image is built with the `s3` feature and checks `GET /healthz` on port 3002; recordings go to `/var/lib/meet/recordings` unless `SEAMEET_RECORDING_DIR` is set.
+Both images run as a non-root user. The server image is built with the `s3` feature and checks `GET /healthz` on port 3002, which answers 503 once shutdown has started; recordings go to `/var/lib/meet/recordings` unless `SEAMEET_RECORDING_DIR` is set. The image sets no authentication mode: the container exits at startup unless one is passed, as `SEAMEET_ALLOW_UNAUTHENTICATED=true` does above for a local test.
 
 Environment variables for the server:
 
@@ -420,15 +438,65 @@ Environment variables for the server:
 | `UDP_PORT`           | `10000`                | UDP port for RTP media                                                                       |
 | `PUBLIC_IP`          | unset                  | Public IP for ICE candidates (required behind NAT)                                           |
 | `HOST_IP`            | auto-detect            | Local IP advertised as the ICE host candidate. The example detects the outbound interface when unset; the library itself never does |
-| `SEAMEET_AUTH_TOKEN` | unset                  | Shared secret checked on `POST /rooms/:id/participants` and on the WebSocket `Join`. **If unset and no JWKS is configured, the server starts in OPEN mode.** |
+| `SEAMEET_JWKS_URL`, `SEAMEET_OIDC_ISSUER`, `SEAMEET_OIDC_AUDIENCE` | unset | JWKS (OIDC) mode: RS256 tokens are checked against the keys at the URL, with this issuer and audience. All three are required together; if only some are set the server exits at startup and names the missing ones |
+| `SEAMEET_PID_NAMESPACE` | built-in UUID      | JWKS mode: UUID v5 namespace used to derive the participant id from the token `sub`           |
+| `SEAMEET_AUTH_TOKEN` | unset                  | Shared-secret mode: the secret is checked on `POST /rooms/:id/participants` and on the WebSocket `Join`. Ignored when JWKS is configured |
+| `SEAMEET_ALLOW_UNAUTHENTICATED` | `false`     | `true` starts the server in open mode, where anyone can join as a member. Refused together with JWKS or `SEAMEET_AUTH_TOKEN`. **With no JWKS, no `SEAMEET_AUTH_TOKEN` and this unset, the server exits at startup** |
+| `SEAMEET_HOST_TOKEN` | unset                  | Shared-secret and open modes: a participant who presents this secret joins as host. Must differ from `SEAMEET_AUTH_TOKEN`; refused with JWKS. When unset, nobody is host |
+| `SEAMEET_SYSTEM_IDENTITY_KEY` | generated at start | Secret key (64 hexadecimal characters, for example from `openssl rand -hex 32`) that signs the announcements of server apps such as the recorder. The server logs its fingerprint at startup; build the frontend with that value in `VITE_APP_IDENTITY_FINGERPRINT`. When unset the fingerprint changes at every start and cannot be pinned |
+| `SEAMEET_RECORDING_SHUTDOWN_GRACE_SECS` | `30` | Seconds given to recordings to stop and finalise after SIGTERM, apart from the 5 s given to connections. Set it below the orchestrator's termination grace period |
 | `SEAMEET_ALLOWED_ORIGINS` | local dev origins | Comma-separated browser origins allowed by CORS on the HTTP API (ports 3000 and 5173 on localhost by default) |
 | `RUST_LOG`           | `meet=info,str0m=warn` | Log filter                                                                                   |
+
+#### Authentication and roles
+
+The example server runs in exactly one of three modes. A participant is a `member` unless the mode's single rule below makes them `host`. Only a host can start and stop a recording from the client, and the Record button is shown to hosts only.
+
+| Mode | Selected by | Who can join | Who is host |
+| ---- | ----------- | ------------ | ----------- |
+| JWKS (OIDC) | `SEAMEET_JWKS_URL`, `SEAMEET_OIDC_ISSUER` and `SEAMEET_OIDC_AUDIENCE` | Holders of a valid token | A token with `seameet_role: "host"` and `seameet_room` equal to the room being joined |
+| Shared secret | `SEAMEET_AUTH_TOKEN` | Whoever presents `SEAMEET_AUTH_TOKEN` or `SEAMEET_HOST_TOKEN` | Whoever presents `SEAMEET_HOST_TOKEN` |
+| Open | `SEAMEET_ALLOW_UNAUTHENTICATED=true` | Anyone | Whoever presents `SEAMEET_HOST_TOKEN` |
+
+The token is sent as `Authorization: Bearer <token>` on `POST /rooms/:id/participants` and as the `token` field of the WebSocket `join` message.
+
+**Host secret.** `SEAMEET_HOST_TOKEN` is one secret for the whole server: whoever holds it is host of every room they join, and several holders can be host of the same room. Use a long random value and give it only to people allowed to record. When one host per room matters, use JWKS, where the token names the room. The demo frontend takes its token from the URL fragment, which the browser does not send to the web server:
+
+```bash
+SEAMEET_ALLOW_UNAUTHENTICATED=true SEAMEET_HOST_TOKEN=change-me cargo run -p meet
+# host:    http://localhost:5173/#token=change-me
+# members: http://localhost:5173/
+```
+
+In shared-secret mode members open the page with `#token=<SEAMEET_AUTH_TOKEN>` in the same way. The token is kept in `sessionStorage` for the tab and removed from the address bar.
+
+**JWT claims.** In JWKS mode the token is an RS256 JWT whose header `kid` names a key of the JWKS document. `exp` is required and must be in the future; `nbf`, when present, must be in the past. `iss` and `aud` are compared with the configured issuer and audience, but a token that omits one of them is not refused for it, so have the identity provider set both. The server reads these claims:
+
+| Claim | Required | Meaning |
+| ----- | -------- | ------- |
+| `sub` | yes | Identity. The participant id is the UUID v5 of `sub` in `SEAMEET_PID_NAMESPACE`, so the same user keeps the same id across sessions, and a `join` that claims another id is refused |
+| `name` | no | Display name; it replaces the one the client sends |
+| `seameet_role` | no | `"host"` or `"member"`. Absent or any other value means member |
+| `seameet_room` | no | Room id the role applies to. `"host"` is granted only when this equals the room being joined, so a host token for one room is a member token in any other |
+
+```json
+{
+  "iss": "https://idp.example.com/realms/meet",
+  "aud": "seameet",
+  "sub": "user-42",
+  "exp": 1790000000,
+  "name": "Ada",
+  "seameet_role": "host",
+  "seameet_room": "calm-fox-k3x9q2m7p4r8t"
+}
+```
 
 Build-time variables for the frontend (read by Vite, passed as `--build-arg` to the Docker build):
 
 | Variable           | Default | Description |
 | ------------------ | ------- | ----------- |
 | `VITE_ICE_SERVERS` | empty   | JSON array of `RTCIceServer` entries, e.g. `[{"urls":"turn:turn.example.com:3478","username":"u","credential":"c"}]`. Empty means no STUN or TURN server. The value is shipped in the bundle, so any credential in it is public |
+| `VITE_APP_IDENTITY_FINGERPRINT` | empty | Fingerprint that server apps (recorder, transcriber) must present before a participant can send them E2EE keys, as returned by `system_identity_fingerprint()`. Empty means no check: participants compare the fingerprint themselves |
 
 ## Feature flags
 
@@ -438,8 +506,8 @@ The `seameet` crate uses feature flags to keep the dependency tree lean:
 | ------------- | ------- | ----------------------------------------------------- |
 | `tungstenite` | yes     | WebSocket signaling transport via `tokio-tungstenite` |
 | `sfu`         | no      | `SeaMeetServer`, its builder and the signaling engine (implies `tungstenite`) |
-| `opus-ffi`    | no      | Native Opus encoder/decoder through FFI bindings (implies `room`) |
-| `room`        | no      | Experimental in-process `Room` API and its media pipeline (`pipeline`, `rtp` modules) |
+| `opus-ffi`    | no      | **Unstable.** Native Opus encoder/decoder through FFI bindings for the `Room` API (implies `room`) |
+| `room`        | no      | **Unstable.** Experimental in-process `Room` API and its media pipeline (`pipeline`, `rtp` modules); hidden from the docs, no semver guarantee |
 | `system-apps` | no      | System identities: apps attached to a room that decrypt E2EE media (implies `sfu`) |
 | `recording`   | no      | Per-participant audio recording through a `RecordingSink`, with the `FsSink` adapter (implies `system-apps`) |
 | `recording-s3` | no     | `S3Sink`: recording storage in an S3-compatible bucket (implies `recording`) |

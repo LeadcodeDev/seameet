@@ -74,7 +74,7 @@ export default defineConfig([
 
 ## Recording
 
-The example server records rooms per speaker. A host starts and stops a recording with the Record button. By default recordings go to the filesystem.
+The example server records rooms per speaker. A host starts and stops a recording with the Record button. In the open and shared-secret modes the host is whoever opens the page with `#token=<SEAMEET_HOST_TOKEN>` in the URL; see "Authentication and roles" in the root README. By default recordings go to the filesystem.
 
 | Variable | Meaning | Default |
 |---|---|---|
@@ -94,5 +94,7 @@ SEAMEET_RECORDING_S3_BUCKET=seameet \
 SEAMEET_RECORDING_S3_ENDPOINT=http://127.0.0.1:9000 \
 SEAMEET_RECORDING_S3_ACCESS_KEY_ID=seameet \
 SEAMEET_RECORDING_S3_SECRET_ACCESS_KEY=seameet-secret \
+SEAMEET_ALLOW_UNAUTHENTICATED=true \
+SEAMEET_HOST_TOKEN=change-me \
 cargo run -p meet --features s3
 ```

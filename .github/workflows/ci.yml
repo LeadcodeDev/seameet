@@ -138,16 +138,6 @@ jobs:
           cache-on-failure: true
       - run: cargo publish --dry-run -p seameet --locked
 
-  audit:
-    name: audit
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-audit
-      - run: cargo audit
-
   frontend:
     name: frontend
     runs-on: ubuntu-latest

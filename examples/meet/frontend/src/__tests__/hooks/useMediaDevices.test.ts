@@ -338,6 +338,56 @@ describe('useMediaDevices', () => {
     }
   })
 
+  it('stops a stream granted after unmount', async () => {
+    const stream = createMockStream(['audio', 'video'])
+    let grant: () => void = () => {}
+    vi.spyOn(navigator.mediaDevices, 'getUserMedia').mockImplementation(
+      () => new Promise<MediaStream>((resolve) => {
+        grant = () => resolve(stream as unknown as MediaStream)
+      }),
+    )
+    const { result, unmount } = renderHook(() => useMediaDevices({ initialAudioEnabled: true, initialVideoEnabled: true }))
+    await flush()
+    expect(result.current.mediaReady).toBe(false)
+
+    unmount()
+    grant()
+    await flush()
+
+    expect(stream.getTracks()).toHaveLength(2)
+    for (const track of stream.getTracks()) {
+      expect(track.readyState).toBe('ended')
+    }
+  })
+
+  it('stops a camera track granted after unmount', async () => {
+    const { result, unmount } = renderHook(() => useMediaDevices())
+    await flush()
+    expect(result.current.localStream!.getVideoTracks()).toHaveLength(0)
+
+    const camera = createMockStream(['video'])
+    let grant: () => void = () => {}
+    vi.spyOn(navigator.mediaDevices, 'getUserMedia').mockImplementation(
+      () => new Promise<MediaStream>((resolve) => {
+        grant = () => resolve(camera as unknown as MediaStream)
+      }),
+    )
+    const stream = result.current.localStream!
+    let toggled: Promise<boolean> = Promise.resolve(false)
+    act(() => {
+      toggled = result.current.toggleVideo()
+    })
+    await flush()
+
+    unmount()
+    grant()
+    await flush()
+
+    expect(await toggled).toBe(false)
+    expect(camera.getVideoTracks()[0].readyState).toBe('ended')
+    expect(stream.getVideoTracks()).toHaveLength(0)
+  })
+
   it('updateVideoSettings calls applyConstraints', async () => {
     const { result } = renderHook(() => useMediaDevices({ initialVideoEnabled: true }))
     await flush()

@@ -1,23 +1,24 @@
 mod auth_jwks;
+mod config;
 mod http;
 
 use std::collections::HashMap;
 use std::env::{var, VarError};
 use std::net::SocketAddr;
-use std::str::FromStr;
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use seameet::recording::FsSink;
 #[cfg(feature = "s3")]
 use seameet::recording::{S3Sink, S3SinkConfig};
-use seameet::{ParticipantId, Role, SeaMeetServer, SeaMeetServerBuilder};
+use seameet::{ParticipantId, Role, SeaMeetServer, SeaMeetServerBuilder, SystemIdentityKey};
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::RwLock;
-use tracing::{info, warn};
-use uuid::Uuid;
+use tracing::{error, info, warn};
 
-use crate::auth_jwks::{JwksAuth, JwksConfig, DEFAULT_PID_NAMESPACE};
+use crate::auth_jwks::JwksAuth;
+use crate::config::{auth_config, recording_shutdown_grace, system_identity_secret, AuthConfig};
 use crate::http::{
     authorize_join, parse_allowed_origins, router, AppState, AuthOutcome, AuthProvider,
     DEFAULT_ALLOWED_ORIGINS,
@@ -29,46 +30,32 @@ const RATE_LIMIT_MSGS: u32 = 200;
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(1);
 
 /// Permissive provider for development: every request is accepted as
-/// anonymous, the server mints a random ParticipantId.
-struct OpenAuth;
+/// anonymous, the server mints a random ParticipantId. The bearer only
+/// matters when it is the host secret.
+struct OpenAuth {
+    host_token: Option<String>,
+}
 
 impl AuthProvider for OpenAuth {
     fn authorize(
         &self,
-        _bearer: Option<&str>,
+        bearer: Option<&str>,
         _room_id: &str,
         _display_name: Option<&str>,
     ) -> AuthOutcome {
-        AuthOutcome::Anonymous { role: Role::Host }
+        let host = bearer.is_some_and(|token| is_host_token(self.host_token.as_deref(), token));
+        AuthOutcome::Anonymous {
+            role: if host { Role::Host } else { Role::Member },
+        }
     }
 }
 
-/// Build a JwksAuth from env vars if `SEAMEET_JWKS_URL`,
-/// `SEAMEET_OIDC_ISSUER`, and `SEAMEET_OIDC_AUDIENCE` are all set. Returns
-/// `None` when any required value is missing — the caller falls back to the
-/// shared-secret or open provider.
-fn build_jwks_auth() -> Option<JwksAuth> {
-    let jwks_url = var("SEAMEET_JWKS_URL").ok().filter(|s| !s.is_empty())?;
-    let issuer = var("SEAMEET_OIDC_ISSUER").ok().filter(|s| !s.is_empty())?;
-    let audience = var("SEAMEET_OIDC_AUDIENCE")
-        .ok()
-        .filter(|s| !s.is_empty())?;
-    let pid_namespace = var("SEAMEET_PID_NAMESPACE")
-        .ok()
-        .and_then(|s| Uuid::from_str(s.trim()).ok())
-        .unwrap_or(DEFAULT_PID_NAMESPACE);
-    Some(JwksAuth::new(JwksConfig {
-        issuer,
-        audience,
-        jwks_url,
-        pid_namespace,
-    }))
-}
-
-/// Shared-secret auth: the bearer token must match `SEAMEET_AUTH_TOKEN`.
+/// Shared-secret auth: the bearer token must match `SEAMEET_AUTH_TOKEN` to
+/// join as a member, or `SEAMEET_HOST_TOKEN` to join as a host.
 /// Useful for closed deployments and local testing without a real IdP.
 struct SharedSecretAuth {
     expected: String,
+    host_token: Option<String>,
 }
 
 impl AuthProvider for SharedSecretAuth {
@@ -78,14 +65,21 @@ impl AuthProvider for SharedSecretAuth {
         _room_id: &str,
         _display_name: Option<&str>,
     ) -> AuthOutcome {
-        match bearer {
-            Some(token) if secrets_match(self.expected.as_bytes(), token.as_bytes()) => {
-                AuthOutcome::Anonymous { role: Role::Member }
-            }
-            Some(_) => AuthOutcome::Rejected("invalid token".to_owned()),
-            None => AuthOutcome::Rejected("missing token".to_owned()),
+        let Some(token) = bearer else {
+            return AuthOutcome::Rejected("missing token".to_owned());
+        };
+        let host = is_host_token(self.host_token.as_deref(), token);
+        let member = secrets_match(self.expected.as_bytes(), token.as_bytes());
+        match (host, member) {
+            (true, _) => AuthOutcome::Anonymous { role: Role::Host },
+            (false, true) => AuthOutcome::Anonymous { role: Role::Member },
+            (false, false) => AuthOutcome::Rejected("invalid token".to_owned()),
         }
     }
+}
+
+fn is_host_token(host_token: Option<&str>, bearer: &str) -> bool {
+    host_token.is_some_and(|expected| secrets_match(expected.as_bytes(), bearer.as_bytes()))
 }
 
 fn secrets_match(expected: &[u8], given: &[u8]) -> bool {
@@ -164,6 +158,14 @@ fn fs_recording(builder: SeaMeetServerBuilder) -> SeaMeetServerBuilder {
     builder.recording_sink(FsSink::new(dir))
 }
 
+fn log_host_token(set: bool) {
+    if set {
+        info!("auth: SEAMEET_HOST_TOKEN grants the host role");
+    } else {
+        warn!("SEAMEET_HOST_TOKEN not set; nobody is host and clients cannot record");
+    }
+}
+
 const DEFAULT_LOG_FILTER: &str =
     "meet=info,seameet=info,tower_http=info,str0m=warn,str0m::rtp_=error";
 
@@ -178,7 +180,7 @@ async fn drain_events<T: Clone>(mut events: broadcast::Receiver<T>, mut on_event
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -197,29 +199,41 @@ async fn main() {
         .unwrap_or_else(|| "0.0.0.0:3002".parse().unwrap());
 
     // ── Auth provider selection ────────────────────────────────────────
-    let auth: Arc<dyn AuthProvider> = if let Some(jwks_auth) = build_jwks_auth() {
-        info!(
-            issuer = %jwks_auth.config().issuer,
-            audience = %jwks_auth.config().audience,
-            jwks_url = %jwks_auth.config().jwks_url,
-            "auth: JWKS (OIDC) provider enabled",
-        );
-        let arc = Arc::new(jwks_auth);
-        Arc::clone(&arc).spawn_refresh_loop(JWKS_REFRESH_INTERVAL);
-        arc
-    } else {
-        match var("SEAMEET_AUTH_TOKEN") {
-            Ok(expected) if !expected.is_empty() => {
-                info!("auth: shared-secret enabled via SEAMEET_AUTH_TOKEN");
-                Arc::new(SharedSecretAuth { expected })
-            }
-            _ => {
-                warn!(
-                    "SEAMEET_AUTH_TOKEN not set; running in OPEN mode. \
-                     Do not expose this on a public network."
-                );
-                Arc::new(OpenAuth)
-            }
+    let auth_config = match auth_config(|name| var(name).ok()) {
+        Ok(config) => config,
+        Err(error) => {
+            error!(%error, "invalid configuration, not starting");
+            return ExitCode::FAILURE;
+        }
+    };
+    let auth: Arc<dyn AuthProvider> = match auth_config {
+        AuthConfig::Jwks(config) => {
+            let jwks_auth = JwksAuth::new(config);
+            info!(
+                issuer = %jwks_auth.config().issuer,
+                audience = %jwks_auth.config().audience,
+                jwks_url = %jwks_auth.config().jwks_url,
+                "auth: JWKS (OIDC) provider enabled",
+            );
+            let arc = Arc::new(jwks_auth);
+            Arc::clone(&arc).spawn_refresh_loop(JWKS_REFRESH_INTERVAL);
+            arc
+        }
+        AuthConfig::SharedSecret { token, host_token } => {
+            info!("auth: shared-secret enabled via SEAMEET_AUTH_TOKEN");
+            log_host_token(host_token.is_some());
+            Arc::new(SharedSecretAuth {
+                expected: token,
+                host_token,
+            })
+        }
+        AuthConfig::Open { host_token } => {
+            warn!(
+                "SEAMEET_ALLOW_UNAUTHENTICATED is set; running in OPEN mode. \
+                 Do not expose this on a public network."
+            );
+            log_host_token(host_token.is_some());
+            Arc::new(OpenAuth { host_token })
         }
     };
 
@@ -280,11 +294,43 @@ async fn main() {
         builder = fs_recording(builder);
     }
 
+    let pinned_identity = match system_identity_secret(|name| var(name).ok())
+        .map(|secret| secret.map(|bytes| SystemIdentityKey::from_secret_bytes(&bytes)))
+    {
+        Ok(Some(Ok(key))) => {
+            builder = builder.system_identity_key(key);
+            true
+        }
+        Ok(None) => false,
+        Ok(Some(Err(_))) | Err(_) => {
+            error!("SEAMEET_SYSTEM_IDENTITY_KEY is not a valid P-256 secret key (64 hexadecimal characters), not starting");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match recording_shutdown_grace(|name| var(name).ok()) {
+        Ok(Some(grace)) => builder = builder.recording_shutdown_grace(grace),
+        Ok(None) => {}
+        Err(error) => {
+            error!(%error, "invalid configuration, not starting");
+            return ExitCode::FAILURE;
+        }
+    }
+
     let server = builder.build().await.expect("server init");
 
     info!("HTTP → http://{http_addr}");
     info!("WS   → ws://0.0.0.0:3001  (terminate TLS upstream in production)");
     info!("UDP  → 0.0.0.0:{}", server.udp_port());
+    let fingerprint = server.system_identity_fingerprint();
+    if pinned_identity {
+        info!(%fingerprint, "server apps identity; clients pin it with VITE_APP_IDENTITY_FINGERPRINT");
+    } else {
+        warn!(
+            %fingerprint,
+            "SEAMEET_SYSTEM_IDENTITY_KEY not set; the identity of server apps changes at every start and clients cannot pin it"
+        );
+    }
 
     // ── Background: SFU events ─────────────────────────────────────────
     tokio::spawn(drain_events(server.events(), |event| info!(?event)));
@@ -296,6 +342,7 @@ async fn main() {
     let app = router(AppState {
         auth: auth.clone(),
         allowed_origins: parse_allowed_origins(&origins),
+        shutdown: Some(server.shutdown_handle()),
     });
     let listener = tokio::net::TcpListener::bind(http_addr)
         .await
@@ -307,9 +354,14 @@ async fn main() {
     });
 
     // ── Run SFU until shutdown ─────────────────────────────────────────
-    server.run_until(shutdown_signal()).await;
+    let stopped = server.run_until(shutdown_signal()).await;
 
     http_handle.abort();
+    if let Err(error) = stopped {
+        error!(%error, "server stopped on a failure");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
 }
 
 async fn shutdown_signal() {
@@ -338,11 +390,11 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::{
-        drain_events, secrets_match, RateTable, SharedSecretAuth, DEFAULT_LOG_FILTER,
+        drain_events, secrets_match, OpenAuth, RateTable, SharedSecretAuth, DEFAULT_LOG_FILTER,
         RATE_LIMIT_MSGS, RATE_LIMIT_WINDOW,
     };
     use crate::http::{AuthOutcome, AuthProvider};
-    use seameet::ParticipantId;
+    use seameet::{ParticipantId, Role};
     use std::time::Instant;
     use tokio::sync::broadcast;
     use tracing::Level;
@@ -385,6 +437,7 @@ mod tests {
     fn shared_secret_auth_accepts_only_the_secret() {
         let auth = SharedSecretAuth {
             expected: "s3cret".to_owned(),
+            host_token: None,
         };
         assert!(matches!(
             auth.authorize(Some("s3cret"), "r", None),
@@ -394,6 +447,58 @@ mod tests {
             auth.authorize(Some("s3cre"), "r", None),
             AuthOutcome::Rejected(_)
         ));
+    }
+
+    const MEMBER: AuthOutcome = AuthOutcome::Anonymous { role: Role::Member };
+    const HOST: AuthOutcome = AuthOutcome::Anonymous { role: Role::Host };
+
+    #[test]
+    fn shared_secret_auth_grants_host_to_the_host_token_only() {
+        let auth = SharedSecretAuth {
+            expected: "s3cret".to_owned(),
+            host_token: Some("h0st".to_owned()),
+        };
+        assert_eq!(auth.authorize(Some("h0st"), "r", None), HOST);
+        assert_eq!(auth.authorize(Some("s3cret"), "r", None), MEMBER);
+        assert!(matches!(
+            auth.authorize(Some("h0s"), "r", None),
+            AuthOutcome::Rejected(_)
+        ));
+        assert!(matches!(
+            auth.authorize(None, "r", None),
+            AuthOutcome::Rejected(_)
+        ));
+    }
+
+    #[test]
+    fn shared_secret_auth_without_host_token_has_no_host() {
+        let auth = SharedSecretAuth {
+            expected: "s3cret".to_owned(),
+            host_token: None,
+        };
+        assert_eq!(auth.authorize(Some("s3cret"), "r", None), MEMBER);
+        assert!(matches!(
+            auth.authorize(Some(""), "r", None),
+            AuthOutcome::Rejected(_)
+        ));
+    }
+
+    #[test]
+    fn open_auth_without_host_token_admits_members_only() {
+        let auth = OpenAuth { host_token: None };
+        assert_eq!(auth.authorize(None, "r", None), MEMBER);
+        assert_eq!(auth.authorize(Some("anything"), "r", None), MEMBER);
+        assert_eq!(auth.authorize(Some(""), "r", None), MEMBER);
+    }
+
+    #[test]
+    fn open_auth_grants_host_to_the_host_token_only() {
+        let auth = OpenAuth {
+            host_token: Some("h0st".to_owned()),
+        };
+        assert_eq!(auth.authorize(Some("h0st"), "r", None), HOST);
+        assert_eq!(auth.authorize(Some("h0sT"), "r", None), MEMBER);
+        assert_eq!(auth.authorize(None, "r", None), MEMBER);
     }
 
     #[test]

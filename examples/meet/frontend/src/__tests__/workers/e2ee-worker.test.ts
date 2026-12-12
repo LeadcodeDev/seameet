@@ -701,9 +701,9 @@ describe('e2ee-worker decryptFrame forged frames', () => {
     return out
   }
 
-  async function install(senderId: string, rawKey: ArrayBuffer) {
+  async function install(senderId: string, rawKey: ArrayBuffer, keyId = 0) {
     await import('@/workers/e2ee-worker')
-    self.dispatchEvent(new MessageEvent('message', { data: { type: 'setKey', participantId: senderId, keyId: 0, rawKey } }))
+    self.dispatchEvent(new MessageEvent('message', { data: { type: 'setKey', participantId: senderId, keyId, rawKey } }))
     await new Promise(r => setTimeout(r, 50))
   }
 
@@ -736,5 +736,56 @@ describe('e2ee-worker decryptFrame forged frames', () => {
     const second = await sealed(enc, senderId, 2, 'two')
     const third = await sealed(enc, senderId, 3, 'three')
     expect(await run(senderId, [first, forged(2), forged(200), second, third])).toEqual(['one', 'two', 'three'])
+  })
+
+  it('starts with an empty replay window when a key id gets new key material', async () => {
+    const senderId = `reused-kid-${Math.random().toString(36).slice(2)}`
+    const before = await generateRawKey()
+    await install(senderId, before)
+    const encBefore = await initChainEntry(before, 0)
+    const old = [
+      await sealed(encBefore, senderId, 1, 'a'),
+      await sealed(encBefore, senderId, 2, 'b'),
+      await sealed(encBefore, senderId, 3, 'c'),
+    ]
+    expect(await run(senderId, old)).toEqual(['a', 'b', 'c'])
+
+    const after = await generateRawKey()
+    await install(senderId, after)
+    const encAfter = await initChainEntry(after, 0)
+    const fresh = [await sealed(encAfter, senderId, 1, 'one'), await sealed(encAfter, senderId, 2, 'two')]
+    expect(await run(senderId, fresh)).toEqual(['one', 'two'])
+  })
+
+  it('starts with an empty replay window when the one-byte key id wraps', async () => {
+    const senderId = `wrapped-kid-${Math.random().toString(36).slice(2)}`
+    const before = await generateRawKey()
+    await install(senderId, before, 0)
+    const encBefore = await initChainEntry(before, 0)
+    expect(await run(senderId, [
+      await sealed(encBefore, senderId, 1, 'a'),
+      await sealed(encBefore, senderId, 2, 'b'),
+    ])).toEqual(['a', 'b'])
+
+    const after = await generateRawKey()
+    await install(senderId, after, 256)
+    const encAfter = await initChainEntry(after, 256)
+    expect(await run(senderId, [
+      await sealed(encAfter, senderId, 1, 'one'),
+      await sealed(encAfter, senderId, 2, 'two'),
+    ])).toEqual(['one', 'two'])
+  })
+
+  it('keeps the replay window when the same key is delivered again', async () => {
+    const senderId = `redelivered-${Math.random().toString(36).slice(2)}`
+    const rawKey = await generateRawKey()
+    await install(senderId, rawKey)
+    const enc = await initChainEntry(rawKey, 0)
+    const first = await sealed(enc, senderId, 1, 'one')
+    const replayed = { data: first.data.slice(0), getMetadata: first.getMetadata }
+    expect(await run(senderId, [first])).toEqual(['one'])
+
+    await install(senderId, rawKey)
+    expect(await run(senderId, [replayed, await sealed(enc, senderId, 2, 'two')])).toEqual(['two'])
   })
 })

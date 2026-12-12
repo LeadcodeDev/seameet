@@ -16,9 +16,12 @@ categories  = ["multimedia", "network-programming", "asynchronous"]
 default     = ["tungstenite"]
 tungstenite = ["dep:tokio-tungstenite", "dep:futures-util"]
 sfu         = ["tungstenite", "dep:dashmap", "dep:str0m", "dep:bytes", "dep:socket2"]
-# Experimental: in-process `Room` with its own media pipeline. It does not
-# carry media to remote browsers yet; use `SeaMeetServer` (feature `sfu`).
+# Unstable: in-process `Room` with its own media pipeline. It does not carry
+# media to remote browsers yet; use `SeaMeetServer` (feature `sfu`). Its items
+# are hidden from the docs and outside the semver contract: they can change or
+# disappear in a patch release.
 room        = ["dep:str0m", "dep:rand", "dep:bytes", "dep:tokio-stream"]
+# Unstable as well: it only adds codecs to the `room` API.
 opus-ffi    = ["room", "dep:audiopus"]
 system-apps = ["sfu", "dep:p256", "dep:hkdf", "dep:sha2", "dep:aes-gcm", "dep:base64", "dep:zeroize"]
 recording   = ["system-apps", "dep:ogg", "tokio/fs"]

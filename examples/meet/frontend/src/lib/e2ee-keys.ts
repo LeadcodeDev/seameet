@@ -51,6 +51,53 @@ export async function decryptSenderKey(sharedSecret: CryptoKey, encryptedBase64:
 export const IDENTITY_KEY_PARAMS = { name: 'ECDSA', namedCurve: 'P-256' } as const
 export const IDENTITY_SIGN_PARAMS = { name: 'ECDSA', hash: 'SHA-256' } as const
 
+const IDENTITY_STORAGE_KEY = 'seameet-e2ee-identity'
+
+interface StoredIdentity {
+  participantId: string
+  privateKey: JsonWebKey
+  publicKey: JsonWebKey
+}
+
+async function storedIdentityKeyPair(participantId: string): Promise<CryptoKeyPair | null> {
+  try {
+    const raw = sessionStorage.getItem(IDENTITY_STORAGE_KEY)
+    if (!raw) return null
+    const stored = JSON.parse(raw) as StoredIdentity
+    if (stored.participantId !== participantId) return null
+    const [privateKey, publicKey] = await Promise.all([
+      crypto.subtle.importKey('jwk', stored.privateKey, IDENTITY_KEY_PARAMS, true, ['sign']),
+      crypto.subtle.importKey('jwk', stored.publicKey, IDENTITY_KEY_PARAMS, true, ['verify']),
+    ])
+    return { privateKey, publicKey }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Identity key pair of `participantId` for this tab. It is kept in
+ * sessionStorage, like the participant id, so that a page reload presents
+ * the identity the other participants already pinned. A new tab, or another
+ * participant id, gets a new identity.
+ */
+export async function loadOrCreateIdentityKeyPair(participantId: string): Promise<CryptoKeyPair> {
+  const stored = await storedIdentityKeyPair(participantId)
+  if (stored) return stored
+  const keyPair = await crypto.subtle.generateKey(IDENTITY_KEY_PARAMS, true, ['sign', 'verify'])
+  try {
+    const [privateKey, publicKey] = await Promise.all([
+      crypto.subtle.exportKey('jwk', keyPair.privateKey),
+      crypto.subtle.exportKey('jwk', keyPair.publicKey),
+    ])
+    const identity: StoredIdentity = { participantId, privateKey, publicKey }
+    sessionStorage.setItem(IDENTITY_STORAGE_KEY, JSON.stringify(identity))
+  } catch {
+    // Storage is unavailable: the identity lasts for this page load only.
+  }
+  return keyPair
+}
+
 export function toBase64(bytes: ArrayBuffer | Uint8Array): string {
   return btoa(String.fromCharCode(...new Uint8Array(bytes)))
 }

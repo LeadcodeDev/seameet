@@ -7,6 +7,7 @@ mod ingest;
 mod key;
 mod manifest;
 mod opus;
+mod recovery;
 #[cfg(feature = "recording-s3")]
 mod s3;
 mod sink;
@@ -21,13 +22,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{broadcast, mpsc, oneshot, RwLock};
-use tracing::error;
+use tokio::time::sleep;
+use tracing::{error, warn};
 
 pub use finalize::FinalizeError;
 pub use fs::{FsSink, FsWriter};
 pub use key::ObjectKey;
 pub use manifest::{
-    Chunk, Event, EventKind, Manifest, ManifestStatus, Presence, RecorderInfo, Segment, Track,
+    Chunk, Event, EventKind, Gap, Manifest, ManifestStatus, Presence, RecorderInfo, Segment, Track,
     TrackStatus,
 };
 #[cfg(feature = "recording-s3")]
@@ -41,6 +43,7 @@ use crate::sfu::tap::TapRegistry;
 use crate::signaling::engine::SignalingState;
 use crate::signaling::recording::RECORDING_REQUEST_CAP;
 use controller::{Command, Reply};
+use recovery::RECOVERY_QUIET;
 use supervisor::Context;
 
 pub(crate) const RECORDER_APP_NAME: &str = "Recorder";
@@ -50,6 +53,7 @@ pub(crate) const COMMAND_CAP: usize = 64;
 pub(crate) const STORAGE_QUEUE_CAP: usize = 16;
 pub(crate) const STORAGE_RETRY_BUDGET: Duration = Duration::from_secs(300);
 pub(crate) const STORAGE_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const STORAGE_TRACK_BYTES: usize = STORAGE_BUFFER_BYTES / 4;
 
 /// Failure of a recording request.
 #[derive(Debug, thiserror::Error)]
@@ -119,8 +123,9 @@ impl Recordings {
     }
 
     /// Finalises the recording whose manifest is at `manifest_key`, for example
-    /// one interrupted by a crash. A finished recording is returned as is. A
-    /// call while another finalisation of the same key runs returns
+    /// one interrupted by a crash. Chunks uploaded after the last manifest
+    /// write are folded in. A finished recording is returned as is. A call
+    /// while another finalisation of the same key runs returns
     /// [`RecordingError::Busy`].
     pub async fn finalize(&self, manifest_key: &str) -> Result<Manifest, RecordingError> {
         let key = ObjectKey::new(manifest_key)?;
@@ -133,6 +138,49 @@ impl Recordings {
 
     pub async fn delete(&self, id: RecordingId) -> Result<(), RecordingError> {
         self.request(|reply| Command::Delete { id, reply }).await
+    }
+
+    /// Finalises the recordings an earlier process left unfinished and
+    /// returns their manifests. [`SeaMeetServer::run`] does it at start.
+    ///
+    /// A recording that is live in this server is never touched. One whose
+    /// manifest was written in the last two minutes is left alone too, as its
+    /// recorder may be live in another process that shares the sink: call
+    /// again later, or finalise it by key.
+    ///
+    /// [`SeaMeetServer::run`]: crate::SeaMeetServer::run
+    pub async fn recover(&self) -> Result<Vec<Manifest>, RecordingError> {
+        let pass = self.request(|reply| Command::Recover { reply }).await?;
+        Ok(pass.finalised)
+    }
+
+    /// Runs [`Self::recover`] in the background, then looks once more at the
+    /// recordings that were too recent to judge.
+    pub(crate) fn recover_at_startup(&self) {
+        let Some(commands) = self.commands.clone() else {
+            return;
+        };
+        let recordings = self.clone();
+        tokio::spawn(async move {
+            let recent = match recordings.request(|reply| Command::Recover { reply }).await {
+                Ok(pass) => pass.recent,
+                Err(RecordingError::Stopped) => return,
+                Err(error) => {
+                    warn!(%error, "interrupted recordings could not be looked up");
+                    return;
+                }
+            };
+            if recent.is_empty() {
+                return;
+            }
+            tokio::select! {
+                () = sleep(RECOVERY_QUIET) => {}
+                () = commands.closed() => return,
+            }
+            let _ = recordings
+                .request(|reply| Command::Recheck { recent, reply })
+                .await;
+        });
     }
 
     pub(crate) async fn shutdown(&self) {

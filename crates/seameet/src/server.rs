@@ -27,6 +27,8 @@ use crate::server_event::ServerEvent;
 use crate::server_stats::ServerStats;
 
 const DEFAULT_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(feature = "recording")]
+const DEFAULT_RECORDING_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
 
 // ── Closure type aliases ─────────────────────────────────────────────
 
@@ -66,7 +68,9 @@ impl ShutdownHandle {
         self.tx.send_replace(true);
     }
 
-    fn is_shutdown(&self) -> bool {
+    /// Whether shutdown was requested. True from the first call to
+    /// [`Self::shutdown`], while the server drains and after it stopped.
+    pub fn is_shutdown(&self) -> bool {
         *self.tx.borrow()
     }
 
@@ -140,6 +144,7 @@ impl RoomControl {
 }
 
 const DEFAULT_AUTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const DEFAULT_RATE_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 // ── ClosureHooks<H> ─────────────────────────────────────────────────
 
@@ -149,6 +154,7 @@ pub(crate) struct ClosureHooks<H: SignalingHooks> {
     rate_fn: Option<RateCheckFn>,
     rate_limit: Option<RateLimit>,
     event_tx: broadcast::Sender<ServerEvent>,
+    message_tx: broadcast::Sender<ServerEvent>,
     max_room_members: Option<usize>,
     max_chat_history: Option<usize>,
     max_room_id_len: Option<usize>,
@@ -156,6 +162,7 @@ pub(crate) struct ClosureHooks<H: SignalingHooks> {
     require_e2ee: bool,
     e2ee_join_timeout: Option<std::time::Duration>,
     auth_timeout: std::time::Duration,
+    rate_check_timeout: std::time::Duration,
 }
 
 impl<H: SignalingHooks> SignalingHooks for ClosureHooks<H> {
@@ -199,7 +206,13 @@ impl<H: SignalingHooks> SignalingHooks for ClosureHooks<H> {
 
     async fn on_rate_check(&self, pid: ParticipantId) -> bool {
         let allowed = if let Some(f) = &self.rate_fn {
-            f(pid).await
+            match tokio::time::timeout(self.rate_check_timeout, f(pid)).await {
+                Ok(allowed) => allowed,
+                Err(_) => {
+                    tracing::warn!(participant = %pid, "rate check timed out, message refused");
+                    false
+                }
+            }
         } else {
             self.inner.on_rate_check(pid).await
         };
@@ -221,35 +234,29 @@ impl<H: SignalingHooks> SignalingHooks for ClosureHooks<H> {
         self_tx: &crate::signaling::engine::WsSink,
         state: &Arc<RwLock<SignalingState>>,
     ) -> bool {
-        // Snapshot room existence before dispatch for Join messages.
-        let pre_room_exists = if let SdpMessage::Join { room_id, .. } = sdp {
-            let st = state.read().await;
-            st.room(room_id).is_some()
-        } else {
-            false
-        };
-
         let suppressed = self.inner.on_message(sdp, raw, pid, self_tx, state).await;
 
-        // Emit events after inner processing.
-        if let SdpMessage::Join { room_id, .. } = sdp {
-            if !pre_room_exists {
-                let _ = self.event_tx.send(ServerEvent::RoomCreated {
-                    room_id: room_id.clone(),
-                });
-            }
-            let _ = self.event_tx.send(ServerEvent::PeerConnected {
+        if self.message_tx.receiver_count() > 0 {
+            let _ = self.message_tx.send(ServerEvent::MessageReceived {
                 participant: pid,
-                room_id: room_id.clone(),
+                message_type: sdp.kind().to_owned(),
             });
         }
 
-        let _ = self.event_tx.send(ServerEvent::MessageReceived {
-            participant: pid,
-            message_type: sdp.kind().to_owned(),
-        });
-
         suppressed
+    }
+
+    fn on_joined(&self, pid: ParticipantId, room_id: &str, room_created: bool) {
+        self.inner.on_joined(pid, room_id, room_created);
+        if room_created {
+            let _ = self.event_tx.send(ServerEvent::RoomCreated {
+                room_id: room_id.to_owned(),
+            });
+        }
+        let _ = self.event_tx.send(ServerEvent::PeerConnected {
+            participant: pid,
+            room_id: room_id.to_owned(),
+        });
     }
 
     async fn on_disconnect(
@@ -260,11 +267,14 @@ impl<H: SignalingHooks> SignalingHooks for ClosureHooks<H> {
     ) {
         self.inner.on_disconnect(pid, affected_rooms, state).await;
 
-        let rooms: Vec<String> = affected_rooms.iter().map(|(r, _)| r.clone()).collect();
-        let _ = self.event_tx.send(ServerEvent::PeerDisconnected {
-            participant: pid,
-            rooms,
-        });
+        // A connection whose join was refused was never announced.
+        if !affected_rooms.is_empty() {
+            let rooms: Vec<String> = affected_rooms.iter().map(|(r, _)| r.clone()).collect();
+            let _ = self.event_tx.send(ServerEvent::PeerDisconnected {
+                participant: pid,
+                rooms,
+            });
+        }
 
         for (room_id, emptied) in affected_rooms {
             if *emptied {
@@ -334,9 +344,12 @@ pub struct SeaMeetServerBuilder {
     require_e2ee: bool,
     e2ee_join_timeout: Option<std::time::Duration>,
     auth_timeout: std::time::Duration,
+    rate_check_timeout: std::time::Duration,
     listener: bool,
     max_connections: usize,
     shutdown_grace: std::time::Duration,
+    #[cfg(feature = "recording")]
+    recording_shutdown_grace: std::time::Duration,
     #[cfg(feature = "system-apps")]
     system_identity_key: Option<SystemIdentityKey>,
     #[cfg(feature = "recording")]
@@ -368,9 +381,12 @@ impl SeaMeetServerBuilder {
             require_e2ee: false,
             e2ee_join_timeout: None,
             auth_timeout: DEFAULT_AUTH_TIMEOUT,
+            rate_check_timeout: DEFAULT_RATE_CHECK_TIMEOUT,
             listener: true,
             max_connections: crate::signaling::ws_listener::DEFAULT_MAX_CONNECTIONS,
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
+            #[cfg(feature = "recording")]
+            recording_shutdown_grace: DEFAULT_RECORDING_SHUTDOWN_GRACE,
             #[cfg(feature = "system-apps")]
             system_identity_key: None,
             #[cfg(feature = "recording")]
@@ -392,8 +408,20 @@ impl SeaMeetServerBuilder {
         self
     }
 
+    /// How long connections get to close after shutdown is requested
+    /// before their tasks are aborted. Default: 5 seconds.
     pub fn shutdown_grace(mut self, grace: std::time::Duration) -> Self {
         self.shutdown_grace = grace;
+        self
+    }
+
+    /// How long active recordings get to stop and finalise after shutdown
+    /// is requested, independently of [`Self::shutdown_grace`]. A recording
+    /// that is not finalised in time keeps its manifest in the `recording`
+    /// state. Default: 30 seconds.
+    #[cfg(feature = "recording")]
+    pub fn recording_shutdown_grace(mut self, grace: std::time::Duration) -> Self {
+        self.recording_shutdown_grace = grace;
         self
     }
 
@@ -457,6 +485,7 @@ impl SeaMeetServerBuilder {
         self
     }
 
+    /// Chat messages kept per room for late joiners. `0` keeps none.
     pub fn max_chat_history(mut self, n: usize) -> Self {
         self.max_chat_history = Some(n);
         self
@@ -474,6 +503,8 @@ impl SeaMeetServerBuilder {
 
     // ── Events ───────────────────────────────────────────────────────
 
+    /// Events buffered per [`SeaMeetServer::events`] and
+    /// [`SeaMeetServer::message_events`] receiver. Must be at least 1.
     pub fn event_capacity(mut self, cap: usize) -> Self {
         self.event_capacity = cap;
         self
@@ -501,12 +532,22 @@ impl SeaMeetServerBuilder {
         self
     }
 
+    /// Called for every message after the join, on top of
+    /// [`Self::rate_limit`]. Return `false` to refuse the message with a
+    /// 429. A call that takes longer than [`Self::rate_check_timeout`]
+    /// refuses the message.
     pub fn on_rate_check<F, Fut>(mut self, f: F) -> Self
     where
         F: Fn(ParticipantId) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = bool> + Send + 'static,
     {
         self.rate_fn = Some(Box::new(move |pid| Box::pin(f(pid))));
+        self
+    }
+
+    /// How long [`Self::on_rate_check`] may take. Default: 1 second.
+    pub fn rate_check_timeout(mut self, dur: std::time::Duration) -> Self {
+        self.rate_check_timeout = dur;
         self
     }
 
@@ -582,7 +623,36 @@ impl SeaMeetServerBuilder {
 
     // ── Build ────────────────────────────────────────────────────────
 
+    fn validate(&self) -> Result<(), SeaMeetError> {
+        let invalid = |what: &str| Err(SeaMeetError::Config(what.to_owned()));
+        if self.event_capacity == 0 || self.event_capacity > usize::MAX / 2 {
+            return invalid("event_capacity must be between 1 and usize::MAX / 2");
+        }
+        if self.max_room_members == Some(0) {
+            return invalid("max_room_members must be at least 1");
+        }
+        if self.max_room_id_len == Some(0) {
+            return invalid("max_room_id_len must be at least 1");
+        }
+        if self.max_connections == 0 {
+            return invalid("max_connections must be at least 1");
+        }
+        if self.auth_timeout.is_zero() {
+            return invalid("auth_timeout must not be zero");
+        }
+        if self.rate_check_timeout.is_zero() {
+            return invalid("rate_check_timeout must not be zero");
+        }
+        if self.rate_limit.is_some_and(|limit| limit.burst == 0) {
+            return invalid("rate_limit burst must be at least 1; pass None to disable the limit");
+        }
+        Ok(())
+    }
+
+    /// Fails with [`SeaMeetError::Config`] when a setting cannot work, such
+    /// as a zero capacity or limit.
     pub async fn build(self) -> Result<SeaMeetServer, SeaMeetError> {
+        self.validate()?;
         if self.auth_fn.is_none() && !self.allow_unauth_joins {
             return Err(SeaMeetError::Signaling(
                 "no authentication policy configured: call \
@@ -632,6 +702,7 @@ impl SeaMeetServerBuilder {
         let udp_port = sfu.udp_local_addr().port();
 
         let (event_tx, _) = broadcast::channel::<ServerEvent>(self.event_capacity);
+        let (message_tx, _) = broadcast::channel::<ServerEvent>(self.event_capacity);
 
         let hooks = Arc::new(ClosureHooks {
             inner: sfu,
@@ -639,6 +710,7 @@ impl SeaMeetServerBuilder {
             rate_fn: self.rate_fn,
             rate_limit: self.rate_limit,
             event_tx: event_tx.clone(),
+            message_tx: message_tx.clone(),
             max_room_members: self.max_room_members,
             max_chat_history: self.max_chat_history,
             max_room_id_len: self.max_room_id_len,
@@ -646,6 +718,7 @@ impl SeaMeetServerBuilder {
             require_e2ee: self.require_e2ee,
             e2ee_join_timeout: self.e2ee_join_timeout,
             auth_timeout: self.auth_timeout,
+            rate_check_timeout: self.rate_check_timeout,
         });
 
         #[cfg(feature = "system-apps")]
@@ -683,7 +756,10 @@ impl SeaMeetServerBuilder {
             connection_fn: self.connection_fn,
             shutdown,
             shutdown_grace: self.shutdown_grace,
+            #[cfg(feature = "recording")]
+            recording_shutdown_grace: self.recording_shutdown_grace,
             event_tx,
+            message_tx,
             udp_port,
             room_control,
             #[cfg(feature = "system-apps")]
@@ -700,7 +776,10 @@ pub struct SeaMeetServer {
     connection_fn: Option<ConnectionFn>,
     shutdown: ShutdownHandle,
     shutdown_grace: std::time::Duration,
+    #[cfg(feature = "recording")]
+    recording_shutdown_grace: std::time::Duration,
     event_tx: broadcast::Sender<ServerEvent>,
+    message_tx: broadcast::Sender<ServerEvent>,
     udp_port: u16,
     room_control: RoomControl,
     #[cfg(feature = "system-apps")]
@@ -715,8 +794,19 @@ impl SeaMeetServer {
     }
 
     /// Subscribe to server events. Multiple receivers are supported.
+    ///
+    /// A receiver that falls more than `event_capacity` events behind loses
+    /// the oldest ones. [`ServerEvent::MessageReceived`] is not sent here:
+    /// see [`Self::message_events`].
     pub fn events(&self) -> broadcast::Receiver<ServerEvent> {
         self.event_tx.subscribe()
+    }
+
+    /// Subscribe to [`ServerEvent::MessageReceived`], one event per client
+    /// message. It has its own queue so that message traffic cannot push
+    /// lifecycle events out of [`Self::events`].
+    pub fn message_events(&self) -> broadcast::Receiver<ServerEvent> {
+        self.message_tx.subscribe()
     }
 
     /// The actual UDP port the SFU is listening on.
@@ -806,20 +896,37 @@ impl SeaMeetServer {
     }
 
     /// Run the accept loop until [`ShutdownHandle::shutdown`] is called.
-    pub async fn run(self) {
+    /// See [`Self::run_until`] for the error.
+    pub async fn run(self) -> Result<(), SeaMeetError> {
         self.run_until(std::future::pending()).await
     }
 
     /// Run the accept loop until `signal` completes or shutdown is requested.
-    /// On exit the listener is dropped, recordings are stopped and finalised,
-    /// and every connection is closed with an error. Whatever is still running
-    /// after the shutdown grace period is aborted, then the SFU media tasks
-    /// and the UDP reader are stopped.
-    pub async fn run_until<F: Future<Output = ()>>(mut self, signal: F) {
+    /// On exit the listener is dropped and two things happen at once: every
+    /// connection is closed with an error and aborted if it is still open
+    /// after the shutdown grace period, and recordings are stopped and
+    /// finalised within the recording shutdown grace period. Then the SFU
+    /// media tasks and the UDP reader are stopped.
+    ///
+    /// Recordings that an earlier process left unfinished in the sink are
+    /// finalised in the background once the loop starts.
+    ///
+    /// The server also stops, in the same way, when the task that reads the
+    /// UDP media socket ends on its own: no room has media without it. The
+    /// call then returns [`SeaMeetError::Media`].
+    pub async fn run_until<F: Future<Output = ()>>(
+        mut self,
+        signal: F,
+    ) -> Result<(), SeaMeetError> {
+        #[cfg(feature = "recording")]
+        self.recordings.recover_at_startup();
         let mut tasks: JoinSet<()> = JoinSet::new();
+        let mut media_down = false;
         tokio::pin!(signal);
         loop {
-            while tasks.try_join_next().is_some() {}
+            while let Some(ended) = tasks.try_join_next() {
+                log_panic(ended);
+            }
             let accepted = async {
                 match self.listener.as_mut() {
                     Some(listener) => listener.accept().await,
@@ -829,6 +936,10 @@ impl SeaMeetServer {
             tokio::select! {
                 _ = &mut signal => break,
                 _ = self.shutdown.wait() => break,
+                _ = self.handler.hooks.inner.reader_stopped() => {
+                    media_down = true;
+                    break;
+                }
                 conn = accepted => match conn {
                     Some(conn) => {
                         let handler = self.handler.clone();
@@ -846,25 +957,55 @@ impl SeaMeetServer {
             }
         }
         self.listener = None;
+        self.shutdown.shutdown();
+        let grace = self.shutdown_grace;
         let connections = async {
-            self.shutdown.shutdown();
-            while tasks.join_next().await.is_some() {}
+            let drained = async {
+                while let Some(ended) = tasks.join_next().await {
+                    log_panic(ended);
+                }
+            };
+            if tokio::time::timeout(grace, drained).await.is_err() {
+                tracing::warn!(
+                    ?grace,
+                    "shutdown grace period elapsed, aborting connections"
+                );
+            }
+            tasks.abort_all();
         };
         #[cfg(feature = "recording")]
-        let drain = async {
-            tokio::join!(self.recordings.shutdown(), connections);
-        };
-        #[cfg(not(feature = "recording"))]
-        let drain = connections;
-        if tokio::time::timeout(self.shutdown_grace, drain)
-            .await
-            .is_err()
         {
-            tracing::warn!(grace = ?self.shutdown_grace, "shutdown grace period elapsed");
+            let grace = self.recording_shutdown_grace;
+            let recordings = async {
+                if tokio::time::timeout(grace, self.recordings.shutdown())
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(
+                        ?grace,
+                        "recording shutdown grace period elapsed, recordings left unfinalised"
+                    );
+                }
+            };
+            tokio::join!(recordings, connections);
         }
-        self.shutdown.shutdown();
-        tasks.abort_all();
+        #[cfg(not(feature = "recording"))]
+        connections.await;
         self.handler.hooks.inner.shutdown();
+        if media_down {
+            return Err(SeaMeetError::Media(
+                "the UDP reader task ended, the server was stopped".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn log_panic(ended: Result<(), tokio::task::JoinError>) {
+    if let Err(e) = ended {
+        if e.is_panic() {
+            tracing::error!(error = %e, "connection task panicked");
+        }
     }
 }
 
@@ -953,6 +1094,39 @@ pub(crate) mod tests {
         }
     }
 
+    fn unbound() -> SeaMeetServerBuilder {
+        SeaMeetServer::builder()
+            .without_listener()
+            .udp_port(0)
+            .allow_unauthenticated_joins()
+    }
+
+    #[tokio::test]
+    async fn build_rejects_settings_that_cannot_work() {
+        let rejected = [
+            unbound().event_capacity(0),
+            unbound().event_capacity(usize::MAX),
+            unbound().max_room_members(0),
+            unbound().max_room_id_len(0),
+            unbound().max_connections(0),
+            unbound().auth_timeout(Duration::ZERO),
+            unbound().rate_check_timeout(Duration::ZERO),
+            unbound().rate_limit(Some(RateLimit::new(0, 10))),
+        ];
+        for builder in rejected {
+            assert!(matches!(
+                builder.build().await,
+                Err(SeaMeetError::Config(_))
+            ));
+        }
+        assert!(unbound()
+            .max_chat_history(0)
+            .rate_limit(None)
+            .build()
+            .await
+            .is_ok());
+    }
+
     #[tokio::test]
     async fn test_shutdown_releases_ports() {
         let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -975,6 +1149,7 @@ pub(crate) mod tests {
         tokio::time::timeout(Duration::from_secs(1), run)
             .await
             .expect("run_until did not return")
+            .unwrap()
             .unwrap();
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
@@ -1008,7 +1183,8 @@ pub(crate) mod tests {
             server.run_until(std::future::ready(())),
         )
         .await
-        .expect("run_until did not return");
+        .expect("run_until did not return")
+        .unwrap();
     }
 
     #[tokio::test]
@@ -1106,6 +1282,42 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn test_rate_check_hook_is_bounded_and_reported() {
+        let server = SeaMeetServer::builder()
+            .without_listener()
+            .udp_port(0)
+            .allow_unauthenticated_joins()
+            .rate_check_timeout(Duration::from_millis(50))
+            .on_rate_check(|_pid| std::future::pending())
+            .build()
+            .await
+            .unwrap();
+        let mut events = server.events();
+        let handler = server.connection_handler();
+        let (conn, in_tx, mut out_rx) = mock_connection();
+        tokio::spawn(async move { handler.handle(conn).await });
+        join_and_expect_ready(&in_tx, &mut out_rx).await;
+
+        let mute = SdpMessage::MuteAudio {
+            from: ParticipantId::new(uuid::Uuid::from_u128(1)),
+            room_id: "r".into(),
+        };
+        in_tx.send(serde_json::to_string(&mute).unwrap()).unwrap();
+
+        assert_eq!(next_error(&mut out_rx).await, 429);
+        let limited = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let Ok(ServerEvent::RateLimited { .. }) = events.recv().await {
+                    return;
+                }
+            }
+        })
+        .await;
+        assert!(limited.is_ok());
+        server.shutdown_handle().shutdown();
+    }
+
+    #[tokio::test]
     async fn test_host_admission_from_closure_is_accepted() {
         let server = SeaMeetServer::builder()
             .without_listener()
@@ -1186,7 +1398,8 @@ pub(crate) mod tests {
             server.run_until(std::future::ready(())),
         )
         .await
-        .expect("run_until did not return");
+        .expect("run_until did not return")
+        .unwrap();
 
         let mut closed_with = None;
         while let Some(raw) = out_rx.recv().await {
@@ -1227,6 +1440,7 @@ pub(crate) mod tests {
         tokio::time::timeout(Duration::from_secs(1), run)
             .await
             .expect("run did not return")
+            .unwrap()
             .unwrap();
     }
 
@@ -1284,7 +1498,273 @@ pub(crate) mod tests {
         tokio::time::timeout(Duration::from_secs(1), run)
             .await
             .expect("run did not return")
+            .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn kicked_websocket_client_gets_the_reason_and_a_close_frame() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let server = SeaMeetServer::builder()
+            .ws_addr("127.0.0.1:0")
+            .udp_port(0)
+            .allow_unauthenticated_joins()
+            .build()
+            .await
+            .unwrap();
+        let addr = server.ws_local_addr().unwrap();
+        let control = server.room_control();
+        let shutdown = server.shutdown_handle();
+        let run = tokio::spawn(server.run());
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .unwrap();
+        let pid = ParticipantId::new(uuid::Uuid::from_u128(1));
+        let join = SdpMessage::Join {
+            participant: pid,
+            room_id: "r".into(),
+            display_name: None,
+            token: None,
+        };
+        ws.send(Message::Text(serde_json::to_string(&join).unwrap()))
+            .await
+            .unwrap();
+        type Ws = tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >;
+        async fn next(ws: &mut Ws) -> Message {
+            tokio::time::timeout(Duration::from_secs(2), ws.next())
+                .await
+                .expect("timed out")
+                .expect("closed without a close frame")
+                .unwrap()
+        }
+        loop {
+            if let Message::Text(t) = next(&mut ws).await {
+                if let Ok(SdpMessage::Ready { .. }) = serde_json::from_str(&t) {
+                    break;
+                }
+            }
+        }
+
+        assert!(control.kick("r", pid).await);
+
+        let mut last_error = None;
+        let frame = loop {
+            match next(&mut ws).await {
+                Message::Text(t) => {
+                    if let Ok(SdpMessage::Error { code, message }) = serde_json::from_str(&t) {
+                        last_error = Some((code, message));
+                    }
+                }
+                Message::Close(frame) => break frame.expect("close frame without a reason"),
+                _ => {}
+            }
+        };
+        assert_eq!(last_error, Some((403, "kicked".to_owned())));
+        assert_eq!(u16::from(frame.code), 4403);
+        assert_eq!(frame.reason, "kicked");
+
+        shutdown.shutdown();
+        tokio::time::timeout(Duration::from_secs(2), run)
+            .await
+            .expect("run did not return")
+            .unwrap()
+            .unwrap();
+    }
+
+    #[cfg(feature = "recording")]
+    mod slow_sink {
+        use crate::recording::{FsSink, ObjectKey, RecordingSink, SinkError};
+        use bytes::Bytes;
+        use std::time::Duration;
+
+        pub(super) struct SlowSink {
+            pub(super) inner: FsSink,
+        }
+
+        impl RecordingSink for SlowSink {
+            type Writer = <FsSink as RecordingSink>::Writer;
+
+            async fn put(&self, key: &ObjectKey, body: Bytes) -> Result<(), SinkError> {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                self.inner.put(key, body).await
+            }
+
+            async fn get(&self, key: &ObjectKey) -> Result<Bytes, SinkError> {
+                self.inner.get(key).await
+            }
+
+            async fn create(&self, key: &ObjectKey) -> Result<Self::Writer, SinkError> {
+                self.inner.create(key).await
+            }
+
+            async fn list_prefixes(&self) -> Result<Vec<ObjectKey>, SinkError> {
+                self.inner.list_prefixes().await
+            }
+
+            async fn list(&self, prefix: &ObjectKey) -> Result<Vec<ObjectKey>, SinkError> {
+                self.inner.list(prefix).await
+            }
+
+            async fn delete(&self, key: &ObjectKey) -> Result<(), SinkError> {
+                self.inner.delete(key).await
+            }
+
+            async fn delete_prefix(&self, prefix: &ObjectKey) -> Result<(), SinkError> {
+                self.inner.delete_prefix(prefix).await
+            }
+        }
+    }
+
+    #[cfg(feature = "recording")]
+    async fn stored_status_after_shutdown(recording_grace: Duration) -> String {
+        let dir = tempfile::TempDir::new().unwrap();
+        let sink = slow_sink::SlowSink {
+            inner: recording::FsSink::new(dir.path().to_owned()),
+        };
+        let server = unbound()
+            .shutdown_grace(Duration::from_millis(50))
+            .recording_shutdown_grace(recording_grace)
+            .recording_sink(sink)
+            .build()
+            .await
+            .unwrap();
+        let _peer = join_room(&server, 1);
+        wait_for_ids(&server, "r", &[1]).await;
+        let id = server.start_recording("r").await.unwrap();
+        let stored = dir.path().join(format!("{id}/manifest.json"));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !stored.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("first manifest stored");
+
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            server.run_until(std::future::ready(())),
+        )
+        .await
+        .expect("run_until did not return")
+        .unwrap();
+
+        let raw = std::fs::read(stored).unwrap();
+        let manifest: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        manifest["status"].as_str().unwrap().to_owned()
+    }
+
+    #[cfg(feature = "recording")]
+    #[tokio::test]
+    async fn recordings_finalise_past_the_connection_grace() {
+        assert_eq!(
+            stored_status_after_shutdown(Duration::from_secs(8)).await,
+            "complete"
+        );
+    }
+
+    #[cfg(feature = "recording")]
+    #[tokio::test]
+    async fn recording_grace_bounds_finalisation() {
+        assert_eq!(
+            stored_status_after_shutdown(Duration::from_millis(100)).await,
+            "recording"
+        );
+    }
+
+    #[tokio::test]
+    async fn dead_udp_reader_stops_the_server_with_an_error() {
+        let server = unbound().build().await.unwrap();
+        let shutdown = server.shutdown_handle();
+        let mut peer = join_room(&server, 1);
+        wait_for_ids(&server, "r", &[1]).await;
+        let sfu = Arc::clone(&server.handler.hooks.inner);
+        let run = tokio::spawn(server.run());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!run.is_finished());
+
+        sfu.report_reader_stopped();
+
+        let stopped = tokio::time::timeout(Duration::from_secs(2), run)
+            .await
+            .expect("run did not return")
+            .unwrap();
+        assert!(matches!(stopped, Err(SeaMeetError::Media(_))));
+        assert!(shutdown.is_shutdown());
+        assert_eq!(next_error(&mut peer).await, 503);
+    }
+
+    fn lifecycle(events: &mut broadcast::Receiver<ServerEvent>) -> Vec<String> {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .map(|event| match event {
+                ServerEvent::RoomCreated { room_id } => format!("created {room_id}"),
+                ServerEvent::RoomDestroyed { room_id } => format!("destroyed {room_id}"),
+                ServerEvent::PeerConnected { participant, .. } => {
+                    format!("connected {}", participant.as_uuid().as_u128())
+                }
+                ServerEvent::PeerDisconnected { participant, .. } => {
+                    format!("disconnected {}", participant.as_uuid().as_u128())
+                }
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn refused_join_emits_no_lifecycle_event() {
+        let server = unbound().max_room_members(1).build().await.unwrap();
+        let mut events = server.events();
+        let _first = join_room(&server, 1);
+        wait_for_ids(&server, "r", &[1]).await;
+
+        let mut refused = join_room(&server, 2);
+        assert_eq!(next_error(&mut refused).await, 403);
+        drop(refused);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        assert_eq!(lifecycle(&mut events), ["created r", "connected 1"]);
+        server.shutdown_handle().shutdown();
+    }
+
+    #[tokio::test]
+    async fn simultaneous_first_joins_create_the_room_once() {
+        let server = unbound().build().await.unwrap();
+        let mut events = server.events();
+        let _peers: Vec<_> = (1..=8).map(|id| join_room(&server, id)).collect();
+        wait_for_ids(&server, "r", &[1, 2, 3, 4, 5, 6, 7, 8]).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let seen = lifecycle(&mut events);
+        assert_eq!(seen.iter().filter(|e| *e == "created r").count(), 1);
+        assert_eq!(seen[0], "created r");
+        assert_eq!(seen.len(), 9);
+        server.shutdown_handle().shutdown();
+    }
+
+    #[tokio::test]
+    async fn message_events_have_their_own_queue() {
+        let server = unbound().build().await.unwrap();
+        let mut events = server.events();
+        let mut messages = server.message_events();
+        let handler = server.connection_handler();
+        let (conn, in_tx, mut out_rx) = mock_connection();
+        tokio::spawn(async move { handler.handle(conn).await });
+        join_and_expect_ready(&in_tx, &mut out_rx).await;
+
+        let received = tokio::time::timeout(Duration::from_secs(1), messages.recv())
+            .await
+            .expect("no message event")
+            .unwrap();
+        assert!(matches!(
+            received,
+            ServerEvent::MessageReceived { ref message_type, .. } if message_type == "join"
+        ));
+        assert_eq!(lifecycle(&mut events), ["created r", "connected 1"]);
+        server.shutdown_handle().shutdown();
     }
 
     fn join_room(server: &SeaMeetServer, id: u128) -> mpsc::Receiver<String> {

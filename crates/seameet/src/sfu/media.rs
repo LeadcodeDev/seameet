@@ -98,15 +98,260 @@ pub struct SfuPeer {
     /// Used to gate video forwarding without affecting control commands or audio.
     pub video_inflight: Arc<AtomicUsize>,
     pub udp_inflight: Arc<AtomicUsize>,
-    pub ice_ufrag: SharedUfrag,
 }
 
-pub type SharedUfrag = Arc<std::sync::RwLock<Arc<str>>>;
-
 pub type Peers = Arc<RwLock<HashMap<ParticipantId, SfuPeer>>>;
-/// Maps remote UDP address → ParticipantId for efficient packet routing.
-/// Uses DashMap for lock-free reads on the hot UDP path.
-pub type RouteTable = Arc<DashMap<SocketAddr, ParticipantId>>;
+
+/// Routing state shared by the UDP reader and the media tasks. The reader
+/// reads it once per datagram; it is written only when a route or an ICE
+/// session changes.
+#[derive(Default)]
+pub struct Routes {
+    /// Remote address → media task, for datagrams from a known source.
+    by_addr: DashMap<SocketAddr, RouteOwner>,
+    /// Local ICE ufrag → media task, for STUN from a source without a route.
+    by_ufrag: DashMap<Arc<str>, RouteOwner>,
+}
+
+pub type RouteTable = Arc<Routes>;
+
+/// The media task a route or an ICE ufrag belongs to. The generation tells
+/// a task apart from the one that replaces it for the same participant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RouteOwner {
+    pid: ParticipantId,
+    gen: u64,
+}
+
+impl Routes {
+    pub(crate) fn participant_at(&self, source: &SocketAddr) -> Option<ParticipantId> {
+        self.by_addr.get(source).map(|owner| owner.pid)
+    }
+
+    fn owner_at(&self, source: &SocketAddr) -> Option<RouteOwner> {
+        self.by_addr.get(source).map(|owner| *owner)
+    }
+
+    fn claim(&self, source: SocketAddr, owner: RouteOwner) {
+        self.by_addr.insert(source, owner);
+    }
+
+    fn release(&self, source: &SocketAddr, owner: RouteOwner) {
+        self.by_addr.remove_if(source, |_, held| *held == owner);
+    }
+
+    pub(crate) fn remove_participant(&self, pid: ParticipantId) {
+        self.by_addr.retain(|_, owner| owner.pid != pid);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert(&self, source: SocketAddr, pid: ParticipantId) {
+        self.claim(source, RouteOwner { pid, gen: 0 });
+    }
+
+    #[cfg(test)]
+    fn routes_of(&self, pid: ParticipantId) -> usize {
+        self.by_addr.iter().filter(|r| r.value().pid == pid).count()
+    }
+
+    fn ufrag_owner(&self, ufrag: &[u8]) -> Option<RouteOwner> {
+        let ufrag = std::str::from_utf8(ufrag).ok()?;
+        self.by_ufrag.get(ufrag).map(|owner| *owner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains(&self, source: &SocketAddr) -> bool {
+        self.by_addr.contains_key(source)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ufrag_count(&self) -> usize {
+        self.by_ufrag.len()
+    }
+}
+
+/// The entry of one media task in the ufrag index. It is created with the
+/// task's `Rtc`, follows the local ufrag across ICE restarts and leaves the
+/// index when the task ends, whether it returns, panics or is aborted.
+pub(crate) struct UfragRegistration {
+    routes: RouteTable,
+    owner: RouteOwner,
+    current: Arc<str>,
+}
+
+impl UfragRegistration {
+    pub(crate) fn new(routes: &RouteTable, rtc: &mut Rtc, pid: ParticipantId, gen: u64) -> Self {
+        let registration = Self {
+            routes: Arc::clone(routes),
+            owner: RouteOwner { pid, gen },
+            current: rtc.direct_api().local_ice_credentials().ufrag.into(),
+        };
+        registration.claim();
+        registration
+    }
+
+    /// Re-reads the local ufrag, which a remote ICE restart replaces.
+    /// Returns true when it changed.
+    fn sync(&mut self, rtc: &mut Rtc) -> bool {
+        let ufrag = rtc.direct_api().local_ice_credentials().ufrag;
+        if *self.current == *ufrag {
+            return false;
+        }
+        self.release();
+        self.current = ufrag.into();
+        self.claim();
+        true
+    }
+
+    /// A ufrag is 4 random characters, so two live sessions can share one.
+    /// The first keeps it; the other cannot be reached from a new address
+    /// and ends on its path timeout, after which the client offers again.
+    fn claim(&self) {
+        use dashmap::mapref::entry::Entry;
+        match self.routes.by_ufrag.entry(Arc::clone(&self.current)) {
+            Entry::Vacant(entry) => {
+                entry.insert(self.owner);
+            }
+            Entry::Occupied(entry) if *entry.get() != self.owner => {
+                warn!(
+                    participant = %self.owner.pid,
+                    held_by = %entry.get().pid,
+                    "local ICE ufrag already in use, STUN from new addresses will not reach this session"
+                );
+            }
+            Entry::Occupied(_) => {}
+        }
+    }
+
+    fn release(&self) {
+        self.routes
+            .by_ufrag
+            .remove_if(&*self.current, |_, owner| *owner == self.owner);
+    }
+}
+
+impl Drop for UfragRegistration {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Source addresses one participant can be routed from at the same time.
+/// A client uses one per candidate pair that reached the server: a few at
+/// connection time, one more for each network switch or NAT rebinding.
+const MAX_ROUTES_PER_PARTICIPANT: usize = 16;
+
+/// A participant at its cap gives the route that has been silent the longest
+/// to a new source, provided it has been silent for this long. A path that
+/// still carries packets is never taken away.
+const ROUTE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Routes a participant may replace between two ICE restarts. str0m keeps a
+/// remote candidate for every source it has answered until an ICE restart
+/// flushes them, so this is what bounds its candidate list.
+const MAX_ROUTE_REPLACEMENTS: u32 = 64;
+
+/// The routes of one media task. Only this task adds or removes them, so the
+/// per-packet lookup needs no lock; they leave the shared table with the task.
+struct SourceRoutes {
+    table: RouteTable,
+    owner: RouteOwner,
+    live: Vec<(SocketAddr, Instant)>,
+    replacements_left: u32,
+    /// Datagrams refused since the cap started to refuse new sources.
+    refused: Option<u64>,
+}
+
+impl SourceRoutes {
+    fn new(table: RouteTable, pid: ParticipantId, gen: u64) -> Self {
+        Self {
+            table,
+            owner: RouteOwner { pid, gen },
+            live: Vec::with_capacity(MAX_ROUTES_PER_PARTICIPANT),
+            replacements_left: MAX_ROUTE_REPLACEMENTS,
+            refused: None,
+        }
+    }
+
+    /// Whether a datagram the `Rtc` accepts may be handed to it. A refused
+    /// source must not reach str0m, which would add a peer-reflexive
+    /// candidate for it. `stun` tells a connectivity check from media.
+    fn admit(&mut self, source: SocketAddr, now: Instant, stun: bool, counters: &Counters) -> bool {
+        if let Some((_, seen)) = self.live.iter_mut().find(|(addr, _)| *addr == source) {
+            *seen = now;
+            // A route another task claimed is taken back on a connectivity
+            // check, which is rare, rather than looked up for every packet.
+            if stun && self.table.owner_at(&source) != Some(self.owner) {
+                self.table.claim(source, self.owner);
+            }
+            return true;
+        }
+
+        if self.live.len() >= MAX_ROUTES_PER_PARTICIPANT {
+            let Some(idle) = self.replaceable(now) else {
+                self.refuse(counters);
+                return false;
+            };
+            let (evicted, _) = self.live.swap_remove(idle);
+            self.table.release(&evicted, self.owner);
+            self.replacements_left -= 1;
+            debug!(participant = %self.owner.pid, %evicted, "dropped idle UDP route");
+        }
+        self.live.push((source, now));
+        self.table.claim(source, self.owner);
+        info!(
+            participant = %self.owner.pid,
+            %source,
+            routes = self.live.len(),
+            "registered UDP route"
+        );
+        if let Some(refused) = self.refused.take() {
+            info!(participant = %self.owner.pid, refused, "new UDP sources accepted again");
+        }
+        true
+    }
+
+    fn replaceable(&self, now: Instant) -> Option<usize> {
+        if self.replacements_left == 0 {
+            return None;
+        }
+        let (idle, (_, seen)) = self
+            .live
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (_, seen))| *seen)?;
+        (now.saturating_duration_since(*seen) >= ROUTE_IDLE_TIMEOUT).then_some(idle)
+    }
+
+    fn refuse(&mut self, counters: &Counters) {
+        counters.route_refused();
+        match &mut self.refused {
+            Some(refused) => *refused += 1,
+            None => {
+                self.refused = Some(1);
+                warn!(
+                    participant = %self.owner.pid,
+                    routes = self.live.len(),
+                    replacements_left = self.replacements_left,
+                    "UDP route cap reached, datagrams from new sources are refused"
+                );
+            }
+        }
+    }
+
+    /// An ICE restart empties str0m's candidate list.
+    fn ice_restarted(&mut self) {
+        self.replacements_left = MAX_ROUTE_REPLACEMENTS;
+    }
+}
+
+impl Drop for SourceRoutes {
+    fn drop(&mut self) {
+        for (source, _) in &self.live {
+            self.table.release(source, self.owner);
+        }
+    }
+}
 
 /// Max audio packets in flight per peer before new audio is dropped to bound
 /// memory and isolate a slow/stalled consumer. Audio has a smaller cap so that
@@ -164,6 +409,239 @@ const PENDING_MEDIA_MAX_AGE: Duration = Duration::from_millis(1000);
 /// Whether a buffered packet captured at `wallclock` is too old to forward at `now`.
 fn is_pending_media_stale(wallclock: Instant, now: Instant) -> bool {
     now.duration_since(wallclock) > PENDING_MEDIA_MAX_AGE
+}
+
+/// One outgoing stream of a source at a receiver. `Slot` stands for the
+/// source as a whole while it has no mids at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Lane {
+    Slot,
+    Audio,
+    Video,
+    Screen,
+}
+
+impl Lane {
+    fn of(media: &ForwardedMedia) -> Self {
+        if media.is_audio {
+            Lane::Audio
+        } else if media.is_screen {
+            Lane::Screen
+        } else {
+            Lane::Video
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DropCause {
+    NoSlot,
+    NoTxStream(Mid),
+    WriteFailed,
+}
+
+/// What a receiver did with one forwarded packet.
+#[derive(Debug)]
+enum Forwarded {
+    Written,
+    /// Screen media for a slot that has no screen mid yet.
+    NoScreenMid,
+    /// No free audio and video mid for the source.
+    NoSlot,
+    NoTxStream(Mid),
+    WriteFailed(str0m::error::PacketError),
+}
+
+/// Streams one receiver cannot write, per source. A stream is logged when it
+/// starts and when it stops losing packets; the packets in between are only
+/// counted, so a receiver that never renegotiates cannot flood the log.
+struct ForwardDrops {
+    receiver: ParticipantId,
+    streams: HashMap<(ParticipantId, Lane), (DropCause, u64)>,
+}
+
+impl ForwardDrops {
+    fn new(receiver: ParticipantId) -> Self {
+        Self {
+            receiver,
+            streams: HashMap::new(),
+        }
+    }
+
+    /// Returns true when `cause` is a new state for this stream. `discarded`
+    /// is false for a packet that was buffered instead of dropped.
+    fn enter(
+        &mut self,
+        source: ParticipantId,
+        lane: Lane,
+        cause: DropCause,
+        discarded: bool,
+        counters: &Counters,
+    ) -> bool {
+        use std::collections::hash_map::Entry;
+        let (changed, state) = match self.streams.entry((source, lane)) {
+            Entry::Occupied(entry) => {
+                let state = entry.into_mut();
+                let changed = state.0 != cause;
+                if changed {
+                    *state = (cause, 0);
+                }
+                (changed, state)
+            }
+            Entry::Vacant(entry) => (true, entry.insert((cause, 0))),
+        };
+        if discarded {
+            state.1 += 1;
+            counters.unrouted();
+        }
+        changed
+    }
+
+    /// Ends the blocked state of a stream and returns how many packets it lost.
+    fn leave(&mut self, source: ParticipantId, lane: Lane) -> Option<u64> {
+        if self.streams.is_empty() {
+            return None;
+        }
+        let (cause, dropped) = self.streams.remove(&(source, lane))?;
+        info!(
+            participant = %self.receiver,
+            %source, ?lane, ?cause, dropped,
+            "forwarding resumed"
+        );
+        Some(dropped)
+    }
+
+    /// Returns true when `source` was not known to lack a slot.
+    fn no_slot(&mut self, source: ParticipantId, discarded: bool, counters: &Counters) -> bool {
+        let entered = self.enter(source, Lane::Slot, DropCause::NoSlot, discarded, counters);
+        if entered {
+            warn!(
+                participant = %self.receiver,
+                %source,
+                "no free mids for source, its media waits for a renegotiation"
+            );
+        }
+        entered
+    }
+
+    /// Sources that have media for this receiver and no slot.
+    fn slotless(&self) -> usize {
+        self.streams
+            .keys()
+            .filter(|(_, lane)| *lane == Lane::Slot)
+            .count()
+    }
+
+    fn has_slot(&mut self, source: ParticipantId) {
+        self.leave(source, Lane::Slot);
+    }
+
+    fn record(&mut self, media: &ForwardedMedia, outcome: Forwarded, counters: &Counters) {
+        let source = media.source_pid;
+        let lane = Lane::of(media);
+        match outcome {
+            Forwarded::Written => {
+                self.leave(source, lane);
+            }
+            Forwarded::NoScreenMid => {}
+            Forwarded::NoSlot => {
+                self.no_slot(source, true, counters);
+            }
+            Forwarded::NoTxStream(mid) => {
+                if self.enter(source, lane, DropCause::NoTxStream(mid), true, counters) {
+                    warn!(
+                        participant = %self.receiver,
+                        %source, ?lane, ?mid,
+                        "no TX stream for mid, RTP dropped"
+                    );
+                }
+            }
+            Forwarded::WriteFailed(error) => {
+                if self.enter(source, lane, DropCause::WriteFailed, true, counters) {
+                    warn!(
+                        participant = %self.receiver,
+                        %source, ?lane, %error,
+                        "write_rtp failed, RTP dropped"
+                    );
+                }
+            }
+        }
+    }
+
+    fn forget(&mut self, source: ParticipantId) {
+        self.streams.retain(|(pid, _), _| *pid != source);
+    }
+}
+
+/// How long a `request_renegotiation` may stay unanswered before the slots
+/// it asked for are requested again.
+const SLOT_REQUEST_RETRY: Duration = Duration::from_secs(10);
+
+/// Slots asked from the client and not negotiated yet. The client adds
+/// transceivers each time it receives `request_renegotiation`, so a missing
+/// slot is asked once, however many packets find it missing, and again only
+/// when no offer brought it within `SLOT_REQUEST_RETRY`.
+#[derive(Default)]
+struct SlotRequests {
+    outstanding: u32,
+    asked_at: Option<Instant>,
+    /// The deficit may differ from the one last computed.
+    stale: bool,
+}
+
+impl SlotRequests {
+    fn deficit_changed(&mut self) {
+        self.stale = true;
+    }
+
+    /// Whether the deficit is worth computing again.
+    fn check_due(&self, now: Instant) -> bool {
+        self.stale || self.expired(now)
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        self.asked_at
+            .is_some_and(|at| now.saturating_duration_since(at) >= SLOT_REQUEST_RETRY)
+    }
+
+    /// How many slots to ask for now, given how many are missing.
+    fn ask(&mut self, deficit: u32, now: Instant) -> Option<u32> {
+        self.stale = false;
+        if self.expired(now) {
+            self.outstanding = 0;
+        }
+        let needed = deficit.saturating_sub(self.outstanding);
+        if needed == 0 {
+            return None;
+        }
+        self.asked(needed, now);
+        Some(needed)
+    }
+
+    /// Records slots requested for a deficit computed elsewhere.
+    fn asked(&mut self, slots: u32, now: Instant) {
+        self.outstanding += slots;
+        self.asked_at = Some(now);
+    }
+
+    /// A renegotiation added `pairs` audio and video mids.
+    fn renegotiated(&mut self, pairs: u32) {
+        self.outstanding = self.outstanding.saturating_sub(pairs);
+        if self.outstanding == 0 {
+            self.asked_at = None;
+        }
+        self.stale = true;
+    }
+}
+
+fn request_slots(ws_tx: &WsSink, room_id: &str, needed_slots: u32) {
+    let msg = SdpMessage::RequestRenegotiation {
+        room_id: room_id.to_owned(),
+        needed_slots,
+    };
+    if let Ok(json) = serde_json::to_string(&msg) {
+        let _ = ws_tx.send(json);
+    }
 }
 
 // ── UDP reader (single socket, routed per peer) ─────────────────
@@ -242,28 +720,6 @@ const STUN_PER_SOURCE: u32 = 20;
 const STUN_WINDOW: Duration = Duration::from_secs(1);
 const STUN_SOURCES_CAP: usize = 4096;
 
-pub(crate) fn shared_ufrag(rtc: &mut Rtc) -> SharedUfrag {
-    Arc::new(std::sync::RwLock::new(
-        rtc.direct_api().local_ice_credentials().ufrag.into(),
-    ))
-}
-
-fn ufrag_matches(shared: &std::sync::RwLock<Arc<str>>, ufrag: &[u8]) -> bool {
-    let current = shared
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    current.as_bytes() == ufrag
-}
-
-fn sync_local_ufrag(rtc: &mut Rtc, shared: &std::sync::RwLock<Arc<str>>) {
-    let ufrag = rtc.direct_api().local_ice_credentials().ufrag;
-    if !ufrag_matches(shared, ufrag.as_bytes()) {
-        *shared
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = ufrag.into();
-    }
-}
-
 fn stun_local_ufrag(data: &[u8]) -> Option<&[u8]> {
     let body = usize::from(u16::from_be_bytes(data.get(2..4)?.try_into().ok()?));
     let data = data.get(..STUN_HEADER_LEN + body)?;
@@ -332,6 +788,26 @@ pub(crate) fn send_datagram(
     }
 }
 
+/// Where a datagram goes: the participant and, when the source was matched
+/// by ufrag, the media task generation that owns that ufrag.
+fn route_datagram(
+    routes: &Routes,
+    limiter: &mut StunLimiter,
+    data: &[u8],
+    source: SocketAddr,
+) -> Option<(ParticipantId, Option<u64>)> {
+    if let Some(pid) = routes.participant_at(&source) {
+        return Some((pid, None));
+    }
+    // An unknown source costs nothing beyond its own rate limit: the limiter
+    // runs before the username is parsed and before any shared state is read.
+    if !is_stun(data) || !limiter.allow(source, Instant::now()) {
+        return None;
+    }
+    let owner = routes.ufrag_owner(stun_local_ufrag(data)?)?;
+    Some((owner.pid, Some(owner.gen)))
+}
+
 pub async fn udp_reader(socket: Arc<UdpSocket>, peers: Peers, routes: RouteTable) {
     let mut buf = vec![0u8; 65535];
     let mut limiter = StunLimiter::default();
@@ -344,19 +820,14 @@ pub async fn udp_reader(socket: Arc<UdpSocket>, peers: Peers, routes: RouteTable
             }
         };
         let data = &buf[..n];
-        let target_pid = routes.get(&source).map(|r| *r);
+        let Some((pid, gen)) = route_datagram(&routes, &mut limiter, data, source) else {
+            continue;
+        };
 
         let p = peers.read().await;
-        let peer = match target_pid {
-            Some(pid) => p.get(&pid),
-            None if is_stun(data) => stun_local_ufrag(data)
-                .and_then(|ufrag| {
-                    p.values()
-                        .find(|peer| ufrag_matches(&peer.ice_ufrag, ufrag))
-                })
-                .filter(|_| limiter.allow(source, Instant::now())),
-            None => None,
-        };
+        let peer = p
+            .get(&pid)
+            .filter(|peer| gen.is_none_or(|gen| peer.gen == gen));
         if let Some(peer) = peer {
             if try_reserve_media_slot(&peer.udp_inflight, UDP_INFLIGHT_CAP) {
                 let data = data.to_vec();
@@ -374,8 +845,15 @@ pub async fn udp_reader(socket: Arc<UdpSocket>, peers: Peers, routes: RouteTable
 
 // ── Media task (RTP mode) ───────────────────────────────────────────────
 
+/// Why a media task ended. The variants that carry the participant's sink
+/// ended on their own, so the participant is still connected and has to be
+/// told to send a new offer.
 pub(crate) enum MediaExit {
-    Closed,
+    /// The command queue closed: the peer was removed (leave, kick, shutdown)
+    /// or replaced by a newer media task.
+    Released,
+    /// str0m ended the session, e.g. on a DTLS fingerprint mismatch.
+    Closed(WsSink),
     PathLost(WsSink),
 }
 
@@ -422,7 +900,7 @@ pub async fn run_media(
     audio_inflight: Arc<AtomicUsize>,
     video_inflight: Arc<AtomicUsize>,
     udp_inflight: Arc<AtomicUsize>,
-    ice_ufrag: SharedUfrag,
+    mut ice_ufrag: UfragRegistration,
     peers: Peers,
     routes: RouteTable,
     own_audio_pt: u8,
@@ -438,6 +916,7 @@ pub async fn run_media(
 ) -> MediaExit {
     let mut path = PathWatch::new(Instant::now(), path_timeout);
     let mut path_lost = false;
+    let mut rtc_ended = false;
     let mut own_audio_mid: Option<Mid> = None;
     let mut own_video_mid: Option<Mid> = None;
     let mut own_screen_mid: Option<Mid> = None;
@@ -463,6 +942,9 @@ pub async fn run_media(
     let mut rtp_rx_count: u64 = 0;
     let mut rtp_tx_count: u64 = 0;
     let mut pending_media: HashMap<ParticipantId, Vec<ForwardedMedia>> = HashMap::new();
+    let mut forward_drops = ForwardDrops::new(pid);
+    let mut slot_requests = SlotRequests::default();
+    let mut source_routes = SourceRoutes::new(routes, pid, my_gen);
     let mut announced_slots: HashMap<ParticipantId, (Mid, Mid)> = HashMap::new();
     let mut source_keyframe_pending: HashMap<ParticipantId, Instant> = HashMap::new();
     // Track the high-water-mark sequence per mid so that when a source leaves
@@ -592,6 +1074,7 @@ pub async fn run_media(
 
         if !rtc.is_alive() {
             debug!(participant = %pid, "rtc no longer alive");
+            rtc_ended = true;
             break;
         }
 
@@ -619,15 +1102,14 @@ pub async fn run_media(
                         if let Ok(receive) = str0m::net::Receive::new(
                             Protocol::Udp, source, local_addr, &data,
                         ) {
-                            let input = Input::Receive(Instant::now(), receive);
-                            if !rtc.accepts(&input) {
+                            let now = Instant::now();
+                            let input = Input::Receive(now, receive);
+                            if !rtc.accepts(&input)
+                                || !source_routes.admit(source, now, is_stun(&data), &counters)
+                            {
                                 continue;
                             }
                             let _ = rtc.handle_input(input);
-                            if routes.get(&source).map(|r| *r) != Some(pid) {
-                                routes.insert(source, pid);
-                                info!(participant = %pid, %source, "registered UDP route");
-                            }
                         }
                     }
                     Some(PeerCmd::IceCandidate(cand)) => {
@@ -665,17 +1147,42 @@ pub async fn run_media(
                         if !has_slot {
                             // Buffer media while waiting for renegotiation.
                             let buf = pending_media.entry(m.source_pid).or_default();
-                            if buf.len() < MEDIA_BUFFER_CAP {
+                            let buffered = buf.len() < MEDIA_BUFFER_CAP;
+                            if forward_drops.no_slot(m.source_pid, !buffered, &counters) {
+                                slot_requests.deficit_changed();
+                            }
+                            // The join-time count misses peers that joined
+                            // together: the slots are asked where one is missing.
+                            if slot_requests.check_due(m.wallclock) {
+                                let own_count = 2 + usize::from(own_screen_mid.is_some());
+                                let with_media = source_slots.len() + forward_drops.slotless();
+                                let deficit = needs_renegotiation(
+                                    &all_mids, own_count, &source_slots, with_media,
+                                )
+                                .unwrap_or(0);
+                                if let Some(needed) = slot_requests.ask(deficit, m.wallclock) {
+                                    request_slots(&ws_tx, &room_id, needed);
+                                    info!(
+                                        participant = %pid,
+                                        needed,
+                                        deficit,
+                                        "requested renegotiation for sources without a slot"
+                                    );
+                                }
+                            }
+                            if buffered {
                                 buf.push(m);
                             }
                             continue;
                         }
+                        forward_drops.has_slot(m.source_pid);
 
-                        write_forwarded_rtp(
+                        let outcome = write_forwarded_rtp(
                             &mut rtc, &m, &mut source_slots, &mut rtp_tx_count,
                             &all_mids, own_audio_mid, own_video_mid, own_screen_mid, own_audio_pt, own_video_pt,
                             &mid_seq_watermark,
                         );
+                        forward_drops.record(&m, outcome, &counters);
                         // Request keyframe when we first create a slot OR
                         // when screen_mid was just set (initial keyframe was likely missed).
                         let created_new = !had_slot && source_slots.contains_key(&m.source_pid);
@@ -740,7 +1247,9 @@ pub async fn run_media(
                             &mut rtc, &socket, &pid, sdp,
                             reply_tx, &mut all_mids, &counters,
                         );
-                        sync_local_ufrag(&mut rtc, &ice_ufrag);
+                        if ice_ufrag.sync(&mut rtc) {
+                            source_routes.ice_restarted();
+                        }
                         // Update own mids if needed.
                         for (mid, kind) in &new_mids {
                             match kind {
@@ -759,6 +1268,12 @@ pub async fn run_media(
                                 _ => {}
                             }
                         }
+
+                        let new_of = |wanted: MediaKind| {
+                            new_mids.iter().filter(|(_, kind)| *kind == wanted).count()
+                        };
+                        let new_pairs = new_of(MediaKind::Audio).min(new_of(MediaKind::Video));
+                        slot_requests.renegotiated(u32::try_from(new_pairs).unwrap_or(u32::MAX));
 
                         info!(
                             participant = %pid,
@@ -779,17 +1294,22 @@ pub async fn run_media(
                                     for m in &buffered {
                                         if is_pending_media_stale(m.wallclock, flush_now) {
                                             stale_dropped += 1;
+                                            counters.unrouted();
                                             continue;
                                         }
-                                        write_forwarded_rtp(
+                                        let outcome = write_forwarded_rtp(
                                             &mut rtc, m, &mut source_slots, &mut rtp_tx_count,
                                             &all_mids, own_audio_mid, own_video_mid, own_screen_mid, own_audio_pt, own_video_pt,
                                             &mid_seq_watermark,
                                         );
-                                        flushed_count += 1;
+                                        if matches!(outcome, Forwarded::Written) {
+                                            flushed_count += 1;
+                                        }
+                                        forward_drops.record(m, outcome, &counters);
                                     }
                                     // Request keyframe for flushed source.
                                     if source_slots.contains_key(&source_pid) {
+                                        forward_drops.has_slot(source_pid);
                                         let p = peers.read().await;
                                         if let Some(peer) = p.get(&source_pid) {
                                             let _ = peer.cmd_tx.send(PeerCmd::RequestKeyframe);
@@ -864,6 +1384,7 @@ pub async fn run_media(
                             );
                         }
                         pending_media.remove(&left_pid);
+                        forward_drops.forget(left_pid);
                         announced_slots.remove(&left_pid);
                         muted_peers.remove(&left_pid);
                         source_keyframe_pending.remove(&left_pid);
@@ -882,13 +1403,8 @@ pub async fn run_media(
                         if let Some(deficit) = needs_renegotiation(
                             &all_mids, own_count, &source_slots, remote_peer_count,
                         ) {
-                            let msg = SdpMessage::RequestRenegotiation {
-                                room_id: room_id.clone(),
-                                needed_slots: deficit,
-                            };
-                            if let Ok(json) = serde_json::to_string(&msg) {
-                                let _ = ws_tx.send(json);
-                            }
+                            request_slots(&ws_tx, &room_id, deficit);
+                            slot_requests.asked(deficit, Instant::now());
                             info!(
                                 participant = %pid,
                                 deficit,
@@ -968,8 +1484,10 @@ pub async fn run_media(
     info!(participant = %pid, "media task ended");
     if path_lost {
         MediaExit::PathLost(ws_tx)
+    } else if rtc_ended {
+        MediaExit::Closed(ws_tx)
     } else {
-        MediaExit::Closed
+        MediaExit::Released
     }
 }
 
@@ -1338,7 +1856,6 @@ fn get_or_create_slot<'a>(
     });
 
     let (Some((a_mid, _)), Some((v_mid, _))) = (free_audio, free_video) else {
-        warn!(source = %source_pid, "no free mids for lazy slot creation");
         return None;
     };
     let a_mid = *a_mid;
@@ -1417,7 +1934,7 @@ fn write_forwarded_rtp(
     own_audio_pt: u8,
     own_video_pt: u8,
     mid_seq_watermark: &HashMap<Mid, u64>,
-) {
+) -> Forwarded {
     let Some(slot) = get_or_create_slot(
         media.source_pid,
         source_slots,
@@ -1430,8 +1947,7 @@ fn write_forwarded_rtp(
         mid_seq_watermark,
         media.is_screen,
     ) else {
-        warn!(source = %media.source_pid, "write_forwarded_rtp: no slot");
-        return;
+        return Forwarded::NoSlot;
     };
 
     let (mid, next_seq, offset, pt) = if media.is_audio {
@@ -1443,7 +1959,7 @@ fn write_forwarded_rtp(
         )
     } else if media.is_screen {
         let Some(screen_mid) = slot.screen_mid else {
-            return;
+            return Forwarded::NoScreenMid;
         };
         (
             screen_mid,
@@ -1464,23 +1980,7 @@ fn write_forwarded_rtp(
 
     let mut api = rtc.direct_api();
     let Some(stream_tx) = api.stream_tx_by_mid(mid, None) else {
-        // Log all known mids and which ones have TX streams
-        let mut has_tx = Vec::new();
-        let mut no_tx = Vec::new();
-        let mut api2 = rtc.direct_api();
-        for (m, _) in all_mids.iter() {
-            if api2.stream_tx_by_mid(*m, None).is_some() {
-                has_tx.push(*m);
-            } else {
-                no_tx.push(*m);
-            }
-        }
-        warn!(
-            ?mid, source = %media.source_pid,
-            ?has_tx, ?no_tx,
-            "TX stream not found for mid — RTP dropped"
-        );
-        return;
+        return Forwarded::NoTxStream(mid);
     };
 
     *rtp_tx_count += 1;
@@ -1495,7 +1995,7 @@ fn write_forwarded_rtp(
         );
     }
 
-    if let Err(e) = stream_tx.write_rtp(
+    match stream_tx.write_rtp(
         pt.into(),
         current_seq.into(),
         media.time,
@@ -1505,7 +2005,8 @@ fn write_forwarded_rtp(
         !media.is_audio,
         media.payload.to_vec(),
     ) {
-        warn!("write_rtp error: {e}");
+        Ok(()) => Forwarded::Written,
+        Err(e) => Forwarded::WriteFailed(e),
     }
 }
 
@@ -1678,7 +2179,7 @@ mod tests {
         assert!(!is_stun(&big));
     }
 
-    fn test_peer(ufrag: &str) -> (SfuPeer, mpsc::UnboundedReceiver<PeerCmd>) {
+    fn test_peer() -> (SfuPeer, mpsc::UnboundedReceiver<PeerCmd>) {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (ws_tx, _ws_rx) = WsSink::channel(8);
         let peer = SfuPeer {
@@ -1688,7 +2189,6 @@ mod tests {
             audio_inflight: Arc::new(AtomicUsize::new(0)),
             video_inflight: Arc::new(AtomicUsize::new(0)),
             udp_inflight: Arc::new(AtomicUsize::new(0)),
-            ice_ufrag: Arc::new(std::sync::RwLock::new(ufrag.into())),
         };
         (peer, cmd_rx)
     }
@@ -1745,9 +2245,9 @@ mod tests {
                 false,
             );
         }
-        let (own, mut own_rx) = test_peer("own");
-        let (a, mut a_rx) = test_peer("a");
-        let (b, mut b_rx) = test_peer("b");
+        let (own, mut own_rx) = test_peer();
+        let (a, mut a_rx) = test_peer();
+        let (b, mut b_rx) = test_peer();
         let peers = HashMap::from([(pid(1), own), (pid(2), a), (pid(3), b)]);
 
         request_source_keyframe(&peers, &slots, slots[&pid(3)].video_mid);
@@ -1788,13 +2288,14 @@ mod tests {
 
     #[tokio::test]
     async fn run_media_ends_when_the_path_never_connects() {
-        let (server, mids, audio_pt, video_pt) = setup_server_rtc(1, 1);
+        let (mut server, mids, audio_pt, video_pt) = setup_server_rtc(1, 1);
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let local_addr = socket.local_addr().unwrap();
         let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (ws_tx, _ws_rx) = WsSink::channel(8);
         let peers: Peers = Arc::new(RwLock::new(HashMap::new()));
-        let routes: RouteTable = Arc::new(DashMap::new());
+        let routes: RouteTable = Arc::default();
+        let ice_ufrag = UfragRegistration::new(&routes, &mut server, pid(1), 0);
         let tap = crate::sfu::tap::room_tap(&Default::default(), "r");
 
         let exit = tokio::time::timeout(
@@ -1808,7 +2309,7 @@ mod tests {
                 Arc::new(AtomicUsize::new(0)),
                 Arc::new(AtomicUsize::new(0)),
                 Arc::new(AtomicUsize::new(0)),
-                Arc::new(std::sync::RwLock::new("x".into())),
+                ice_ufrag,
                 peers,
                 routes,
                 audio_pt,
@@ -1826,6 +2327,66 @@ mod tests {
         .await
         .expect("media task still running");
         assert!(matches!(exit, MediaExit::PathLost(_)));
+    }
+
+    async fn run_media_to_exit(
+        mut server: str0m::Rtc,
+        mids: Vec<(Mid, MediaKind)>,
+        cmd_rx: mpsc::UnboundedReceiver<PeerCmd>,
+    ) -> MediaExit {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let local_addr = socket.local_addr().unwrap();
+        let (ws_tx, _ws_rx) = WsSink::channel(8);
+        let routes: RouteTable = Arc::default();
+        let ice_ufrag = UfragRegistration::new(&routes, &mut server, pid(1), 0);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run_media(
+                server,
+                socket,
+                local_addr,
+                pid(1),
+                cmd_rx,
+                Arc::new(AtomicUsize::new(0)),
+                Arc::new(AtomicUsize::new(0)),
+                Arc::new(AtomicUsize::new(0)),
+                ice_ufrag,
+                Arc::new(RwLock::new(HashMap::new())),
+                routes,
+                111,
+                96,
+                mids,
+                ws_tx,
+                "r".into(),
+                0,
+                crate::sfu::tap::room_tap(&Default::default(), "r"),
+                Duration::from_secs(60),
+                Arc::new(RoomSpeakers::default()),
+                Arc::new(Counters::default()),
+            ),
+        )
+        .await
+        .expect("media task still running")
+    }
+
+    #[tokio::test]
+    async fn run_media_reports_a_session_ended_by_str0m() {
+        let (mut server, mids, _, _) = setup_server_rtc(1, 1);
+        server.disconnect();
+        let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+
+        let exit = run_media_to_exit(server, mids, cmd_rx).await;
+        assert!(matches!(exit, MediaExit::Closed(_)));
+    }
+
+    #[tokio::test]
+    async fn run_media_reports_a_released_peer_when_its_queue_closes() {
+        let (server, mids, _, _) = setup_server_rtc(1, 1);
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        drop(cmd_tx);
+
+        let exit = run_media_to_exit(server, mids, cmd_rx).await;
+        assert!(matches!(exit, MediaExit::Released));
     }
 
     fn stun_binding_for(username: &[u8]) -> Vec<u8> {
@@ -1909,8 +2470,9 @@ mod tests {
         let mut server = str0m::RtcConfig::new().build();
         let answer = server.sdp_api().accept_offer(offer).unwrap();
         browser.sdp_api().accept_answer(pending, answer).unwrap();
-        let shared = shared_ufrag(&mut server);
-        let before: Arc<str> = Arc::clone(&shared.read().unwrap());
+        let routes: RouteTable = Arc::default();
+        let mut registration = UfragRegistration::new(&routes, &mut server, pid(1), 0);
+        let before = Arc::clone(&registration.current);
 
         let mut changes = browser.sdp_api();
         changes.ice_restart(false);
@@ -1927,9 +2489,12 @@ mod tests {
             &mut all_mids,
             &Counters::default(),
         );
-        sync_local_ufrag(&mut server, &shared);
-        let after: Arc<str> = Arc::clone(&shared.read().unwrap());
+        assert!(registration.sync(&mut server));
+        assert!(!registration.sync(&mut server));
+        let after = Arc::clone(&registration.current);
         assert_ne!(before, after);
+        assert_eq!(routes.ufrag_owner(before.as_bytes()), None);
+        assert_eq!(routes.ufrag_count(), 1);
         assert!(reply_rx
             .await
             .unwrap()
@@ -1937,14 +2502,142 @@ mod tests {
 
         let reader_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let server_addr = reader_socket.local_addr().unwrap();
-        let (mut peer, mut rx) = test_peer("unused");
-        peer.ice_ufrag = Arc::clone(&shared);
+        let (peer, mut rx) = test_peer();
         let peers: Peers = Arc::new(RwLock::new(HashMap::from([(pid(1), peer)])));
-        tokio::spawn(udp_reader(reader_socket, peers, Arc::new(DashMap::new())));
+        tokio::spawn(udp_reader(reader_socket, peers, Arc::clone(&routes)));
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let stale = stun_binding_for(format!("{before}:cli").as_bytes());
+        client.send_to(&stale, server_addr).await.unwrap();
         let check = stun_binding_for(format!("{after}:cli").as_bytes());
         client.send_to(&check, server_addr).await.unwrap();
         assert_eq!(recv_udp(&mut rx).await, check);
+
+        drop(registration);
+        assert_eq!(routes.ufrag_count(), 0);
+    }
+
+    fn register_ufrag(routes: &Routes, ufrag: &str, pid: ParticipantId, gen: u64) {
+        routes
+            .by_ufrag
+            .insert(ufrag.into(), RouteOwner { pid, gen });
+    }
+
+    fn rtc_with_ufrag(ufrag: &str) -> str0m::Rtc {
+        let mut rtc = str0m::Rtc::new();
+        rtc.direct_api().set_local_ice_credentials(str0m::IceCreds {
+            ufrag: ufrag.into(),
+            pass: "p".repeat(22),
+        });
+        rtc
+    }
+
+    #[test]
+    fn unknown_stun_is_rate_limited_before_its_ufrag_is_looked_up() {
+        let routes = Routes::default();
+        register_ufrag(&routes, "srv1", pid(1), 7);
+        let mut limiter = StunLimiter::default();
+        let flooder: SocketAddr = "10.0.0.1:1000".parse().unwrap();
+        let other: SocketAddr = "10.0.0.2:1000".parse().unwrap();
+        let wrong = stun_binding_for(b"nope:cli");
+        let valid = stun_binding_for(b"srv1:cli");
+
+        for _ in 0..STUN_PER_SOURCE {
+            assert_eq!(route_datagram(&routes, &mut limiter, &wrong, flooder), None);
+        }
+        // The wrong ufrags used up the source's allowance.
+        assert_eq!(route_datagram(&routes, &mut limiter, &valid, flooder), None);
+        assert_eq!(
+            route_datagram(&routes, &mut limiter, &valid, other),
+            Some((pid(1), Some(7)))
+        );
+    }
+
+    #[test]
+    fn only_stun_from_an_unknown_source_reaches_the_limiter() {
+        let routes = Routes::default();
+        let mut limiter = StunLimiter::default();
+        let known: SocketAddr = "10.0.0.1:1000".parse().unwrap();
+        let unknown: SocketAddr = "10.0.0.2:1000".parse().unwrap();
+        routes.insert(known, pid(1));
+
+        let rtp = [0x80u8; 64];
+        assert_eq!(route_datagram(&routes, &mut limiter, &rtp, unknown), None);
+        assert_eq!(
+            route_datagram(&routes, &mut limiter, &rtp, known),
+            Some((pid(1), None))
+        );
+        assert_eq!(
+            route_datagram(&routes, &mut limiter, &stun_binding(), known),
+            Some((pid(1), None))
+        );
+        assert!(limiter.sources.is_empty());
+
+        assert_eq!(
+            route_datagram(&routes, &mut limiter, &stun_binding(), unknown),
+            None
+        );
+        assert_eq!(limiter.sources.len(), 1);
+    }
+
+    #[test]
+    fn ufrag_index_holds_one_entry_per_live_media_task() {
+        let routes: RouteTable = Arc::default();
+        let owner = |pid, gen| Some(RouteOwner { pid, gen });
+
+        let old = UfragRegistration::new(&routes, &mut rtc_with_ufrag("aaaa"), pid(1), 1);
+        let other = UfragRegistration::new(&routes, &mut rtc_with_ufrag("bbbb"), pid(2), 2);
+        // The same participant offers again: both tasks are indexed until
+        // the replaced one ends.
+        let new = UfragRegistration::new(&routes, &mut rtc_with_ufrag("cccc"), pid(1), 3);
+        assert_eq!(routes.ufrag_owner(b"aaaa"), owner(pid(1), 1));
+        assert_eq!(routes.ufrag_owner(b"cccc"), owner(pid(1), 3));
+        assert_eq!(routes.ufrag_count(), 3);
+
+        drop(old);
+        assert_eq!(routes.ufrag_owner(b"aaaa"), None);
+        assert_eq!(routes.ufrag_owner(b"cccc"), owner(pid(1), 3));
+        drop(new);
+        drop(other);
+        assert_eq!(routes.ufrag_count(), 0);
+    }
+
+    #[test]
+    fn colliding_ufrag_stays_with_its_first_owner() {
+        let routes: RouteTable = Arc::default();
+        let first = UfragRegistration::new(&routes, &mut rtc_with_ufrag("same"), pid(1), 1);
+        let second = UfragRegistration::new(&routes, &mut rtc_with_ufrag("same"), pid(2), 2);
+        let first_owner = Some(RouteOwner {
+            pid: pid(1),
+            gen: 1,
+        });
+        assert_eq!(routes.ufrag_owner(b"same"), first_owner);
+
+        drop(second);
+        assert_eq!(routes.ufrag_owner(b"same"), first_owner);
+        drop(first);
+        assert_eq!(routes.ufrag_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn udp_reader_drops_stun_for_a_replaced_media_task() {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let server_addr = socket.local_addr().unwrap();
+        let (mut current, mut rx) = test_peer();
+        current.gen = 2;
+        let peers: Peers = Arc::new(RwLock::new(HashMap::from([(pid(1), current)])));
+        let routes: RouteTable = Arc::default();
+        register_ufrag(&routes, "old1", pid(1), 1);
+        register_ufrag(&routes, "new2", pid(1), 2);
+        tokio::spawn(udp_reader(socket, peers, Arc::clone(&routes)));
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let to_old = stun_binding_for(b"old1:cli");
+        client.send_to(&to_old, server_addr).await.unwrap();
+        let to_new = stun_binding_for(b"new2:cli");
+        client.send_to(&to_new, server_addr).await.unwrap();
+
+        assert_eq!(recv_udp(&mut rx).await, to_new);
+        assert!(rx.try_recv().is_err());
     }
 
     async fn recv_udp(rx: &mut mpsc::UnboundedReceiver<PeerCmd>) -> Vec<u8> {
@@ -1958,10 +2651,12 @@ mod tests {
     async fn udp_reader_routes_unknown_stun_by_ufrag_only() {
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let server_addr = socket.local_addr().unwrap();
-        let (a, mut a_rx) = test_peer("ufraga");
-        let (b, mut b_rx) = test_peer("ufragb");
+        let (a, mut a_rx) = test_peer();
+        let (b, mut b_rx) = test_peer();
         let peers: Peers = Arc::new(RwLock::new(HashMap::from([(pid(1), a), (pid(2), b)])));
-        let routes: RouteTable = Arc::new(DashMap::new());
+        let routes: RouteTable = Arc::default();
+        register_ufrag(&routes, "ufraga", pid(1), 0);
+        register_ufrag(&routes, "ufragb", pid(2), 0);
         tokio::spawn(udp_reader(socket, Arc::clone(&peers), Arc::clone(&routes)));
 
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1986,11 +2681,11 @@ mod tests {
     async fn udp_reader_bounds_queued_packets_per_peer() {
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let server_addr = socket.local_addr().unwrap();
-        let (a, mut a_rx) = test_peer("ufraga");
+        let (a, mut a_rx) = test_peer();
         let inflight = Arc::clone(&a.udp_inflight);
         inflight.store(UDP_INFLIGHT_CAP - 1, Ordering::Relaxed);
         let peers: Peers = Arc::new(RwLock::new(HashMap::from([(pid(1), a)])));
-        let routes: RouteTable = Arc::new(DashMap::new());
+        let routes: RouteTable = Arc::default();
         tokio::spawn(udp_reader(socket, Arc::clone(&peers), Arc::clone(&routes)));
 
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -3142,11 +3837,11 @@ a=mid:3\r\n";
 
     #[test]
     fn fan_out_counts_forwarded_and_capped_packets() {
-        let (open, mut open_rx) = test_peer("open");
-        let (full, mut full_rx) = test_peer("full");
+        let (open, mut open_rx) = test_peer();
+        let (full, mut full_rx) = test_peer();
         full.video_inflight
             .store(VIDEO_INFLIGHT_CAP, Ordering::Relaxed);
-        let (source, mut source_rx) = test_peer("source");
+        let (source, mut source_rx) = test_peer();
         let peers = HashMap::from([(pid(1), source), (pid(2), open), (pid(3), full)]);
         let counters = Counters::default();
         let media = || ForwardedMedia {
@@ -3939,6 +4634,8 @@ a=mid:3\r\n";
         cmd_tx: mpsc::UnboundedSender<PeerCmd>,
         source_rx: mpsc::UnboundedReceiver<PeerCmd>,
         ws_rx: mpsc::Receiver<String>,
+        peers: Peers,
+        counters: Arc<Counters>,
     }
 
     fn video_from(source: ParticipantId) -> PeerCmd {
@@ -3960,13 +4657,16 @@ a=mid:3\r\n";
     }
 
     async fn spawn_media_loop_after(first: &[ParticipantId]) -> MediaLoop {
-        let (server, mids, audio_pt, video_pt) = setup_server_rtc(2, 3);
+        let (mut server, mids, audio_pt, video_pt) = setup_server_rtc(2, 3);
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let local_addr = socket.local_addr().unwrap();
-        let (source, source_rx) = test_peer("source");
+        let routes: RouteTable = Arc::default();
+        let ice_ufrag = UfragRegistration::new(&routes, &mut server, pid(1), 0);
+        let (source, source_rx) = test_peer();
         let peers: Peers = Arc::new(RwLock::new(HashMap::from([(pid(2), source)])));
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (ws_tx, ws_rx) = WsSink::channel(64);
+        let counters = Arc::new(Counters::default());
         tokio::spawn(run_media(
             server,
             socket,
@@ -3976,9 +4676,9 @@ a=mid:3\r\n";
             Arc::new(AtomicUsize::new(0)),
             Arc::new(AtomicUsize::new(1)),
             Arc::new(AtomicUsize::new(0)),
-            Arc::new(std::sync::RwLock::new("own".into())),
-            peers,
-            Arc::new(DashMap::new()),
+            ice_ufrag,
+            Arc::clone(&peers),
+            routes,
             audio_pt,
             video_pt,
             mids,
@@ -3988,7 +4688,7 @@ a=mid:3\r\n";
             Arc::new(RoomTap::default()),
             Duration::from_secs(60),
             Arc::new(RoomSpeakers::default()),
-            Arc::new(Counters::default()),
+            Arc::clone(&counters),
         ));
         for source in first {
             cmd_tx.send(video_from(*source)).unwrap();
@@ -3998,7 +4698,26 @@ a=mid:3\r\n";
             cmd_tx,
             source_rx,
             ws_rx,
+            peers,
+            counters,
         }
+    }
+
+    fn send_video(media: &MediaLoop, source: ParticipantId, count: usize) {
+        for _ in 0..count {
+            media.cmd_tx.send(video_from(source)).unwrap();
+        }
+    }
+
+    async fn unrouted_reaches(counters: &Counters, expected: u64) {
+        let reached = async {
+            while counters.snapshot(0, 0).packets_unrouted < expected {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), reached)
+            .await
+            .expect("drops not counted");
     }
 
     fn keyframe_requests(rx: &mut mpsc::UnboundedReceiver<PeerCmd>) -> usize {
@@ -4072,5 +4791,391 @@ a=mid:3\r\n";
             }
         }
         assert_eq!(routed, vec![pid(2)]);
+    }
+
+    #[test]
+    fn forward_drops_change_state_once_and_count_the_rest() {
+        let counters = Counters::default();
+        let mut drops = ForwardDrops::new(pid(1));
+        let source = pid(2);
+
+        assert!(drops.enter(source, Lane::Slot, DropCause::NoSlot, false, &counters));
+        assert_eq!(counters.snapshot(0, 0).packets_unrouted, 0);
+        for _ in 0..1_000 {
+            assert!(!drops.enter(source, Lane::Slot, DropCause::NoSlot, true, &counters));
+        }
+        assert_eq!(counters.snapshot(0, 0).packets_unrouted, 1_000);
+        assert_eq!(drops.streams.len(), 1);
+
+        assert_eq!(drops.leave(source, Lane::Slot), Some(1_000));
+        assert_eq!(drops.leave(source, Lane::Slot), None);
+        assert!(drops.enter(source, Lane::Slot, DropCause::NoSlot, true, &counters));
+    }
+
+    #[test]
+    fn forward_drops_track_each_source_and_stream_apart() {
+        let counters = Counters::default();
+        let mut drops = ForwardDrops::new(pid(1));
+        let no_stream = DropCause::NoTxStream(mid("7"));
+
+        assert!(drops.enter(pid(2), Lane::Video, no_stream, true, &counters));
+        assert!(drops.enter(pid(3), Lane::Video, no_stream, true, &counters));
+        assert!(drops.enter(pid(2), Lane::Audio, no_stream, true, &counters));
+        assert!(!drops.enter(pid(2), Lane::Video, no_stream, true, &counters));
+        assert!(drops.enter(pid(2), Lane::Video, DropCause::WriteFailed, true, &counters));
+
+        // Audio that still flows does not end the video stream's state.
+        assert_eq!(drops.leave(pid(2), Lane::Screen), None);
+        assert_eq!(drops.leave(pid(2), Lane::Video), Some(1));
+        drops.forget(pid(2));
+        assert_eq!(drops.streams.len(), 1);
+        assert_eq!(counters.snapshot(0, 0).packets_unrouted, 5);
+    }
+
+    #[test]
+    fn write_forwarded_rtp_reports_why_a_packet_was_not_written() {
+        let (mut server, mut mids, audio_pt, video_pt) = setup_server_rtc(1, 1);
+        let own_audio_mid = Some(mids[0].0);
+        let own_video_mid = Some(mids[1].0);
+        let media = match video_from(pid(42)) {
+            PeerCmd::Media(media) => media,
+            _ => unreachable!(),
+        };
+        let mut slots = HashMap::new();
+        let mut written = 0;
+        let mut write = |server: &mut str0m::Rtc, mids: &[(Mid, MediaKind)]| {
+            write_forwarded_rtp(
+                server,
+                &media,
+                &mut slots,
+                &mut written,
+                mids,
+                own_audio_mid,
+                own_video_mid,
+                None,
+                audio_pt,
+                video_pt,
+                &no_watermarks(),
+            )
+        };
+
+        assert!(matches!(write(&mut server, &mids), Forwarded::NoSlot));
+
+        // Mids the Rtc never negotiated: a slot exists, its stream does not.
+        mids.push((mid("x1"), MediaKind::Audio));
+        mids.push((mid("x2"), MediaKind::Video));
+        match write(&mut server, &mids) {
+            Forwarded::NoTxStream(missing) => assert_eq!(missing, mid("x2")),
+            other => panic!("expected NoTxStream, got {other:?}"),
+        }
+        assert_eq!(written, 0);
+    }
+
+    #[tokio::test]
+    async fn media_without_a_slot_is_counted_once_its_buffer_is_full() {
+        let media = spawn_media_loop().await;
+        let (starved, _starved_rx) = test_peer();
+        media.peers.write().await.insert(pid(3), starved);
+
+        send_video(&media, pid(3), MEDIA_BUFFER_CAP);
+        send_video(&media, pid(3), 40);
+        unrouted_reaches(&media.counters, 40).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        assert_eq!(media.counters.snapshot(0, 0).packets_unrouted, 40);
+    }
+
+    fn addr(n: u16) -> SocketAddr {
+        SocketAddr::from(([203, 0, 113, 7], 10_000 + n))
+    }
+
+    fn fill_routes(routes: &mut SourceRoutes, counters: &Counters, t0: Instant) {
+        for n in 0..MAX_ROUTES_PER_PARTICIPANT as u16 {
+            assert!(routes.admit(addr(n), t0, true, counters));
+        }
+    }
+
+    #[test]
+    fn route_cap_refuses_the_next_source_and_counts_it() {
+        let table: RouteTable = Arc::default();
+        let counters = Counters::default();
+        let mut routes = SourceRoutes::new(Arc::clone(&table), pid(1), 1);
+        let t0 = Instant::now();
+        fill_routes(&mut routes, &counters, t0);
+        let extra = addr(900);
+
+        for _ in 0..50 {
+            assert!(!routes.admit(extra, t0 + Duration::from_secs(1), true, &counters));
+        }
+        assert_eq!(counters.snapshot(0, 0).route_refusals, 50);
+        assert_eq!(routes.refused, Some(50));
+        assert_eq!(table.routes_of(pid(1)), MAX_ROUTES_PER_PARTICIPANT);
+        assert!(!table.contains(&extra));
+
+        // Sources that already have a route keep working at the cap.
+        assert!(routes.admit(addr(0), t0 + Duration::from_secs(2), false, &counters));
+        assert_eq!(counters.snapshot(0, 0).route_refusals, 50);
+    }
+
+    #[test]
+    fn idle_route_gives_its_place_to_a_new_source() {
+        let table: RouteTable = Arc::default();
+        let counters = Counters::default();
+        let mut routes = SourceRoutes::new(Arc::clone(&table), pid(1), 1);
+        let t0 = Instant::now();
+        fill_routes(&mut routes, &counters, t0);
+
+        // Every route but the first keeps receiving packets.
+        let later = t0 + ROUTE_IDLE_TIMEOUT;
+        for n in 1..MAX_ROUTES_PER_PARTICIPANT as u16 {
+            assert!(routes.admit(addr(n), later - Duration::from_secs(1), false, &counters));
+        }
+        let moved = addr(900);
+        assert!(!routes.admit(moved, later - Duration::from_millis(1), true, &counters));
+        assert!(routes.admit(moved, later, true, &counters));
+
+        assert_eq!(routes.refused, None);
+        assert!(table.contains(&moved));
+        assert!(!table.contains(&addr(0)));
+        assert_eq!(table.routes_of(pid(1)), MAX_ROUTES_PER_PARTICIPANT);
+        // The remaining routes are active: the next source has to wait.
+        assert!(!routes.admit(addr(901), later, true, &counters));
+    }
+
+    #[test]
+    fn route_replacements_are_bounded_until_an_ice_restart() {
+        let table: RouteTable = Arc::default();
+        let counters = Counters::default();
+        let mut routes = SourceRoutes::new(Arc::clone(&table), pid(1), 1);
+        let mut now = Instant::now();
+        fill_routes(&mut routes, &counters, now);
+
+        for n in 0..MAX_ROUTE_REPLACEMENTS as u16 {
+            now += ROUTE_IDLE_TIMEOUT;
+            assert!(routes.admit(addr(1_000 + n), now, true, &counters));
+        }
+        now += ROUTE_IDLE_TIMEOUT;
+        assert!(!routes.admit(addr(5_000), now, true, &counters));
+        assert_eq!(table.routes_of(pid(1)), MAX_ROUTES_PER_PARTICIPANT);
+
+        routes.ice_restarted();
+        assert!(routes.admit(addr(5_000), now, true, &counters));
+        assert_eq!(table.routes_of(pid(1)), MAX_ROUTES_PER_PARTICIPANT);
+    }
+
+    #[test]
+    fn routes_leave_the_table_with_their_media_task() {
+        let table: RouteTable = Arc::default();
+        let counters = Counters::default();
+        let t0 = Instant::now();
+        let mut old = SourceRoutes::new(Arc::clone(&table), pid(1), 1);
+        let mut other = SourceRoutes::new(Arc::clone(&table), pid(2), 2);
+        assert!(old.admit(addr(1), t0, true, &counters));
+        assert!(old.admit(addr(2), t0, true, &counters));
+        assert!(other.admit(addr(3), t0, true, &counters));
+
+        // The participant offers again from one of its addresses.
+        let mut new = SourceRoutes::new(Arc::clone(&table), pid(1), 3);
+        assert!(new.admit(addr(2), t0, true, &counters));
+        drop(old);
+
+        assert!(!table.contains(&addr(1)));
+        assert_eq!(table.participant_at(&addr(2)), Some(pid(1)));
+        assert_eq!(table.participant_at(&addr(3)), Some(pid(2)));
+        drop(new);
+        drop(other);
+        assert_eq!(table.by_addr.len(), 0);
+    }
+
+    #[test]
+    fn known_source_claims_its_route_back_on_a_connectivity_check() {
+        let table: RouteTable = Arc::default();
+        let counters = Counters::default();
+        let t0 = Instant::now();
+        let mut routes = SourceRoutes::new(Arc::clone(&table), pid(1), 1);
+        assert!(routes.admit(addr(1), t0, true, &counters));
+        table.insert(addr(1), pid(2));
+
+        assert!(routes.admit(addr(1), t0, false, &counters));
+        assert_eq!(table.participant_at(&addr(1)), Some(pid(2)));
+        assert!(routes.admit(addr(1), t0, true, &counters));
+        assert_eq!(table.participant_at(&addr(1)), Some(pid(1)));
+    }
+
+    /// A server `Rtc` listening on `local_addr` and a connectivity check its
+    /// ICE agent accepts, taken from a client `Rtc` that negotiated with it.
+    fn server_rtc_and_binding_request(
+        local_addr: SocketAddr,
+    ) -> (str0m::Rtc, Vec<(Mid, MediaKind)>, Vec<u8>) {
+        let mut client = str0m::Rtc::builder().set_rtp_mode(true).build();
+        let mut changes = client.sdp_api();
+        changes.add_media(MediaKind::Audio, Direction::SendRecv, None, None);
+        changes.add_media(MediaKind::Video, Direction::SendRecv, None, None);
+        let (offer, pending) = changes.apply().unwrap();
+
+        let mut server = RtcConfig::new().set_rtp_mode(true).build();
+        server.add_local_candidate(Candidate::host(local_addr, Protocol::Udp).unwrap());
+        let answer = server.sdp_api().accept_offer(offer).unwrap();
+        let mids = parse_mids_from_sdp(&answer.to_sdp_string());
+        client.sdp_api().accept_answer(pending, answer).unwrap();
+
+        let client_addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        client.add_local_candidate(Candidate::host(client_addr, Protocol::Udp).unwrap());
+        client.add_remote_candidate(Candidate::host(local_addr, Protocol::Udp).unwrap());
+        let mut now = Instant::now();
+        for _ in 0..50 {
+            client.handle_input(Input::Timeout(now)).unwrap();
+            loop {
+                match client.poll_output().unwrap() {
+                    Output::Transmit(t) if t.destination == local_addr && is_stun(&t.contents) => {
+                        return (server, mids, t.contents.to_vec());
+                    }
+                    Output::Timeout(_) => break,
+                    _ => {}
+                }
+            }
+            now += Duration::from_millis(50);
+        }
+        panic!("the client sent no connectivity check");
+    }
+
+    #[tokio::test]
+    async fn source_past_the_route_cap_never_reaches_str0m() {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let local_addr = socket.local_addr().unwrap();
+        let (mut server, mids, check) = server_rtc_and_binding_request(local_addr);
+        let routes: RouteTable = Arc::default();
+        let ice_ufrag = UfragRegistration::new(&routes, &mut server, pid(1), 0);
+        let counters = Arc::new(Counters::default());
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (ws_tx, _ws_rx) = WsSink::channel(8);
+        let udp_inflight = Arc::new(AtomicUsize::new(0));
+        tokio::spawn(run_media(
+            server,
+            socket,
+            local_addr,
+            pid(1),
+            cmd_rx,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::clone(&udp_inflight),
+            ice_ufrag,
+            Arc::new(RwLock::new(HashMap::new())),
+            Arc::clone(&routes),
+            111,
+            96,
+            mids,
+            ws_tx,
+            "r".into(),
+            0,
+            Arc::new(RoomTap::default()),
+            Duration::from_secs(60),
+            Arc::new(RoomSpeakers::default()),
+            Arc::clone(&counters),
+        ));
+
+        // str0m answers a connectivity check it handled: a reply tells
+        // whether the datagram reached it.
+        let mut sources = Vec::new();
+        for _ in 0..MAX_ROUTES_PER_PARTICIPANT + 1 {
+            sources.push(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        }
+        let mut reply = [0u8; 1500];
+        for (n, source) in sources.iter().enumerate() {
+            udp_inflight.fetch_add(1, Ordering::Relaxed);
+            cmd_tx
+                .send(PeerCmd::UdpPacket {
+                    data: check.clone(),
+                    source: source.local_addr().unwrap(),
+                })
+                .unwrap();
+            let within_cap = n < MAX_ROUTES_PER_PARTICIPANT;
+            let wait = Duration::from_millis(if within_cap { 5_000 } else { 300 });
+            let answered = tokio::time::timeout(wait, source.recv_from(&mut reply))
+                .await
+                .is_ok();
+            assert_eq!(answered, within_cap, "source {n}");
+        }
+
+        let refused = sources[MAX_ROUTES_PER_PARTICIPANT].local_addr().unwrap();
+        assert!(!routes.contains(&refused));
+        assert_eq!(routes.routes_of(pid(1)), MAX_ROUTES_PER_PARTICIPANT);
+        assert_eq!(counters.snapshot(0, 0).route_refusals, 1);
+    }
+
+    #[test]
+    fn missing_slots_are_asked_once_until_the_retry_delay() {
+        let t0 = Instant::now();
+        let mut requests = SlotRequests::default();
+        assert!(!requests.check_due(t0));
+
+        requests.deficit_changed();
+        assert!(requests.check_due(t0));
+        assert_eq!(requests.ask(1, t0), Some(1));
+        // Every later packet of the starved source finds nothing to do.
+        let soon = t0 + SLOT_REQUEST_RETRY - Duration::from_millis(1);
+        assert!(!requests.check_due(soon));
+        assert_eq!(requests.ask(1, soon), None);
+
+        // A second source without a slot is asked for on top of the first.
+        requests.deficit_changed();
+        assert_eq!(requests.ask(2, soon), Some(1));
+        assert_eq!(requests.outstanding, 2);
+
+        // The client never offered: the whole deficit is asked again.
+        let late = soon + SLOT_REQUEST_RETRY;
+        assert!(requests.check_due(late));
+        assert_eq!(requests.ask(2, late), Some(2));
+        assert_eq!(requests.ask(2, late), None);
+    }
+
+    #[test]
+    fn renegotiated_slots_are_no_longer_outstanding() {
+        let t0 = Instant::now();
+        let mut requests = SlotRequests::default();
+        requests.asked(2, t0);
+
+        // An offer that adds no audio and video pair answers nothing.
+        requests.renegotiated(0);
+        assert_eq!(requests.ask(2, t0), None);
+
+        requests.renegotiated(1);
+        assert!(requests.check_due(t0));
+        assert_eq!(requests.ask(1, t0), None);
+        assert_eq!(requests.ask(2, t0), Some(1));
+
+        requests.renegotiated(5);
+        assert_eq!(requests.outstanding, 0);
+        assert!(!requests.expired(t0 + SLOT_REQUEST_RETRY));
+    }
+
+    fn slot_requests(ws_rx: &mut mpsc::Receiver<String>) -> Vec<u32> {
+        let mut needed = Vec::new();
+        while let Ok(json) = ws_rx.try_recv() {
+            if let Ok(SdpMessage::RequestRenegotiation { needed_slots, .. }) =
+                serde_json::from_str(&json)
+            {
+                needed.push(needed_slots);
+            }
+        }
+        needed
+    }
+
+    #[tokio::test]
+    async fn media_without_a_slot_asks_for_one_renegotiation_per_source() {
+        let mut media = spawn_media_loop().await;
+        let (third, _third_rx) = test_peer();
+        let (fourth, _fourth_rx) = test_peer();
+        media.peers.write().await.insert(pid(3), third);
+        media.peers.write().await.insert(pid(4), fourth);
+
+        send_video(&media, pid(3), MEDIA_BUFFER_CAP + 100);
+        unrouted_reaches(&media.counters, 100).await;
+        assert_eq!(slot_requests(&mut media.ws_rx), vec![1]);
+
+        send_video(&media, pid(4), MEDIA_BUFFER_CAP + 100);
+        send_video(&media, pid(3), 100);
+        unrouted_reaches(&media.counters, 300).await;
+        assert_eq!(slot_requests(&mut media.ws_rx), vec![1]);
     }
 }

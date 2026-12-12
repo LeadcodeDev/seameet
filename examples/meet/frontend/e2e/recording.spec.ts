@@ -51,6 +51,8 @@ test('three participants are recorded with one decrypted track each', async ({ b
   const pages = await Promise.all(contexts.map((c) => c.newPage()))
 
   try {
+    // Matches SEAMEET_HOST_TOKEN in playwright.config.ts: Alice joins as host.
+    await pages[0].goto('/#token=e2e-host-token')
     for (let i = 0; i < names.length; i++) {
       await joinRoomWithMedia(pages[i], room, names[i], { camera: true, mic: true })
     }
@@ -64,6 +66,10 @@ test('three participants are recorded with one decrypted track each', async ({ b
       await expect(page.locator('[data-testid="recording-banner"]')).toBeVisible({ timeout: 10_000 })
     }
     await expect(alice.locator('[data-testid="btn-record"]')).toHaveAttribute('data-recording', 'on')
+    for (const page of pages) {
+      await page.click('[data-testid="app-key-request"] [data-testid="btn-app-allow"]', { timeout: 10_000 })
+      await expect(page.locator('[data-testid="app-key-notice"][data-status="accepted"]')).toBeVisible()
+    }
 
     await alice.waitForTimeout(6000)
     await alice.click('[data-testid="btn-record"]')

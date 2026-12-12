@@ -17,15 +17,28 @@ use crate::signaling::apps::{AppSignal, KeyAnnouncement};
 use crate::signaling::message::AppStatus;
 use crate::signaling::message::{ParticipantStatus, SdpMessage};
 use crate::signaling::recording::{RecordingAction, RecordingRequest, RoomRecordingState};
-use crate::signaling::transport::IncomingConnection;
 #[cfg(test)]
 use crate::signaling::transport::OUTBOUND_QUEUE_CAP;
+use crate::signaling::transport::{Close, IncomingConnection};
 use serde::{Deserialize, Serialize};
 
 pub use crate::signaling::transport::WsSink;
 
 /// How long a connection may stay open without an admitted join.
 const JOIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long the writer of a transport without graceful close is given to
+/// put a final error on the wire before it is aborted.
+const CLOSE_FLUSH_DELAY: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// How long a transport may take to carry out a close request.
+const CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// WebSocket close code for a join the server refused.
+const CLOSE_POLICY_VIOLATION: u16 = 1008;
+
+/// Offset of the application close codes: `4000 + status`.
+const CLOSE_CODE_BASE: u16 = 4000;
 
 /// Messages a connection may send before its join is admitted.
 const MAX_MESSAGES_BEFORE_JOIN: u32 = 8;
@@ -104,11 +117,17 @@ impl Room {
         }
     }
 
-    /// Appends a raw JSON chat message to the room history.
-    /// If the history exceeds `max_entries`, the oldest message is removed.
+    /// Appends a raw JSON chat message to the room history, dropping the
+    /// oldest ones beyond `max_entries`. With `max_entries == 0` nothing is
+    /// kept.
     pub fn push_chat(&mut self, raw: &str, max_entries: usize) {
-        if self.chat_history.len() >= max_entries && max_entries > 0 {
-            self.chat_history.remove(0);
+        if max_entries == 0 {
+            self.chat_history.clear();
+            return;
+        }
+        if self.chat_history.len() >= max_entries {
+            let excess = self.chat_history.len() + 1 - max_entries;
+            self.chat_history.drain(..excess);
         }
         self.chat_history.push(raw.to_owned());
     }
@@ -450,6 +469,12 @@ impl SignalingState {
         true
     }
 
+    fn claimed_by_another_connection(&self, id: &ParticipantId, sink: &WsSink) -> bool {
+        self.connection_gens
+            .get(id)
+            .is_some_and(|claim| !claim.sink.same_channel(sink))
+    }
+
     pub(crate) fn evict(&mut self, id: &ParticipantId, room_id: &str, reason: Eviction) -> bool {
         let Some(member) = self
             .rooms
@@ -623,6 +648,11 @@ pub trait SignalingHooks: Send + Sync + 'static {
         self_tx: &WsSink,
         state: &Arc<RwLock<SignalingState>>,
     ) -> impl Future<Output = bool> + Send;
+
+    /// Called once the join of `pid` into `room_id` is admitted and the
+    /// member is in the room. `room_created` is true when this join created
+    /// the room.
+    fn on_joined(&self, _pid: ParticipantId, _room_id: &str, _room_created: bool) {}
 
     /// Called when a participant disconnects from all rooms.
     fn on_disconnect(
@@ -814,6 +844,37 @@ fn is_p256_public_key(key: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || *b == b'+' || *b == b'/')
 }
 
+/// Longest `identity_key`, `signature` or `encrypted_key` accepted, in
+/// bytes. The values clients send are base64 strings of 80 to 96 characters.
+const MAX_E2EE_FIELD_BYTES: usize = 256;
+
+/// Names the E2EE message whose key material is longer than any client
+/// produces, if `sdp` is one.
+fn oversized_e2ee_field(sdp: &SdpMessage) -> Option<&'static str> {
+    let too_long = |field: &str| field.len() > MAX_E2EE_FIELD_BYTES;
+    match sdp {
+        SdpMessage::E2eePublicKey {
+            identity_key,
+            signature,
+            ..
+        } if identity_key.as_deref().is_some_and(too_long)
+            || signature.as_deref().is_some_and(too_long) =>
+        {
+            Some("e2ee_public_key")
+        }
+        SdpMessage::E2eeSenderKey { encrypted_key, .. } if too_long(encrypted_key) => {
+            Some("e2ee_sender_key")
+        }
+        _ => None,
+    }
+}
+
+/// Serializes a client message from its typed fields, so that a relay never
+/// carries JSON the server did not parse.
+fn relayed(sdp: &SdpMessage) -> Option<String> {
+    serde_json::to_string(sdp).ok()
+}
+
 fn send_error(tx: &WsSink, code: u16, message: impl Into<String>) {
     let err = SdpMessage::Error {
         code,
@@ -881,13 +942,22 @@ async fn check_bound_to_connection(
 
 // ── Dispatch ────────────────────────────────────────────────────────────
 
+/// An admitted join.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Joined {
+    /// Whether the room did not exist before this join.
+    pub room_created: bool,
+}
+
 /// Dispatches a single signaling message through the engine's default logic.
 ///
 /// The `max_chat_history` parameter controls how many chat messages are
-/// retained per room for late joiners (0 = unlimited, for backward compat).
+/// retained per room for late joiners (0 keeps none).
 /// The `max_room_members` parameter is re-checked atomically under the write
 /// lock in the `Join` branch to close the TOCTOU race with the pre-check in
 /// `run_connection`.
+///
+/// Returns `Some` when the message was a join and it was admitted.
 #[allow(clippy::too_many_arguments)]
 pub async fn dispatch(
     sdp: &SdpMessage,
@@ -898,7 +968,7 @@ pub async fn dispatch(
     state: &Arc<RwLock<SignalingState>>,
     max_chat_history: usize,
     max_room_members: usize,
-) {
+) -> Option<Joined> {
     match sdp {
         SdpMessage::Join {
             participant,
@@ -907,6 +977,14 @@ pub async fn dispatch(
             ..
         } => {
             let mut st = state.write().await;
+
+            // A newer connection may have claimed this identity while the
+            // caller was waiting; only the current claim writes membership.
+            if st.claimed_by_another_connection(participant, self_tx) {
+                warn!(participant = %participant, room = %room_id, "join from a superseded connection refused");
+                send_error(self_tx, 409, SUPERSEDED);
+                return None;
+            }
 
             // Prune zombie members whose WS connection closed but whose
             // disconnect handler hasn't run yet (race on tab refresh).
@@ -925,8 +1003,8 @@ pub async fn dispatch(
                 .is_some_and(|r| r.is_full_for(participant, max_room_members));
             if st.room(room_id).is_some_and(|r| r.has_app(participant)) {
                 warn!(participant = %participant, room = %room_id, "join with an app id refused");
-                send_error(self_tx, 409, "participant id is taken");
-                return;
+                send_error(self_tx, 409, ID_TAKEN);
+                return None;
             }
             if full {
                 warn!(participant = %participant, room = %room_id, "room full (atomic re-check)");
@@ -937,8 +1015,10 @@ pub async fn dispatch(
                 if let Ok(json) = serde_json::to_string(&err) {
                     let _ = self_tx.send(json);
                 }
-                return;
+                return None;
             }
+
+            let room_created = st.room(room_id).is_none();
 
             // Collect existing peer IDs and display names *before* joining.
             let existing_peers: Vec<ParticipantId> = st
@@ -983,6 +1063,7 @@ pub async fn dispatch(
             drop(st);
 
             info!(participant = %participant, room = room_id, "joined");
+            return Some(Joined { room_created });
         }
         SdpMessage::Leave {
             participant,
@@ -1055,8 +1136,9 @@ pub async fn dispatch(
             }
             let peers = st.peers(room_id, &pid);
             drop(st);
+            let json = relayed(sdp)?;
             for peer_tx in peers {
-                let _ = peer_tx.send(raw.to_owned());
+                let _ = peer_tx.send(json.clone());
             }
         }
         SdpMessage::ScreenShareStopped { room_id, .. } => {
@@ -1066,16 +1148,18 @@ pub async fn dispatch(
             }
             let peers = st.peers(room_id, &pid);
             drop(st);
+            let json = relayed(sdp)?;
             for peer_tx in peers {
-                let _ = peer_tx.send(raw.to_owned());
+                let _ = peer_tx.send(json.clone());
             }
         }
         SdpMessage::VideoConfigChanged { room_id, .. } => {
             let st = state.read().await;
             let peers = st.peers(room_id, &pid);
             drop(st);
+            let json = relayed(sdp)?;
             for peer_tx in peers {
-                let _ = peer_tx.send(raw.to_owned());
+                let _ = peer_tx.send(json.clone());
             }
         }
         SdpMessage::ChatMessage {
@@ -1087,12 +1171,8 @@ pub async fn dispatch(
             ..
         } => {
             let mut st = state.write().await;
-            let Some(room) = st.room_mut(room_id) else {
-                return;
-            };
-            let Some(sender) = room.get(&pid) else {
-                return;
-            };
+            let room = st.room_mut(room_id)?;
+            let sender = room.get(&pid)?;
             let rebuilt = SdpMessage::ChatMessage {
                 from: pid,
                 room_id: room_id.clone(),
@@ -1102,9 +1182,7 @@ pub async fn dispatch(
                 encrypted: *encrypted,
                 key_id: *key_id,
             };
-            let Ok(json) = serde_json::to_string(&rebuilt) else {
-                return;
-            };
+            let json = serde_json::to_string(&rebuilt).ok()?;
             room.broadcast_all(&json);
             room.push_chat(&json, max_chat_history);
         }
@@ -1118,10 +1196,11 @@ pub async fn dispatch(
             signature,
             ..
         } => {
+            let json = relayed(sdp)?;
             let mut st = state.write().await;
             if let Some(room) = st.room_mut(room_id) {
                 room.set_e2ee(&pid, true);
-                room.broadcast(raw, &pid);
+                room.broadcast(&json, &pid);
                 let announcement = KeyAnnouncement {
                     public_key: public_key.clone(),
                     identity_key: identity_key.clone(),
@@ -1138,10 +1217,11 @@ pub async fn dispatch(
         SdpMessage::E2eeKeyRotation {
             room_id, key_id, ..
         } => {
+            let json = relayed(sdp)?;
             let mut st = state.write().await;
             if let Some(room) = st.room_mut(room_id) {
                 room.set_e2ee(&pid, true);
-                room.broadcast(raw, &pid);
+                room.broadcast(&json, &pid);
                 room.notify_apps(&AppSignal::KeyRotation {
                     from: pid,
                     key_id: *key_id,
@@ -1167,10 +1247,10 @@ pub async fn dispatch(
                         encrypted_key: encrypted_key.clone(),
                     },
                 );
-                return;
+                return None;
             }
             if let Some(peer_tx) = st.sink(to) {
-                let _ = peer_tx.send(raw.to_owned());
+                let _ = peer_tx.send(relayed(sdp)?);
             }
         }
         SdpMessage::StartRecording { room_id, .. } => {
@@ -1191,11 +1271,158 @@ pub async fn dispatch(
         }
         _ => {}
     }
+    None
 }
 
 // ── Connection lifecycle ────────────────────────────────────────────────
 
 pub(crate) const SERVER_SHUTDOWN: &str = "server shutting down";
+const SUPERSEDED: &str = "superseded by a newer connection";
+const ID_TAKEN: &str = "participant id is taken";
+
+/// Why the server ends a connection that the client did not close.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Closing {
+    /// The join was refused and the reason is already queued.
+    JoinRefused,
+    Unauthorized,
+    IdTaken,
+    Shutdown,
+    Kicked,
+    RoomClosed,
+    Superseded,
+    E2eeRequired,
+}
+
+impl Closing {
+    fn evicted(evicted: Result<Eviction, oneshot::error::RecvError>) -> Self {
+        match evicted {
+            Ok(Eviction::Kicked) => Self::Kicked,
+            Ok(Eviction::RoomClosed) => Self::RoomClosed,
+            Err(_) => Self::Superseded,
+        }
+    }
+
+    fn error(self) -> Option<(u16, &'static str)> {
+        Some(match self {
+            Self::JoinRefused => return None,
+            Self::Unauthorized => (401, "unauthorized"),
+            Self::IdTaken => (409, ID_TAKEN),
+            Self::Shutdown => (503, SERVER_SHUTDOWN),
+            Self::Kicked => (403, "kicked"),
+            Self::RoomClosed => (410, "room closed"),
+            Self::Superseded => (409, SUPERSEDED),
+            Self::E2eeRequired => (403, "e2ee_required"),
+        })
+    }
+}
+
+/// Tells the client why the connection ends, then closes it: with a close
+/// frame when the transport supports it, otherwise by leaving its writer a
+/// short delay before the caller aborts it.
+async fn close_connection(tx: &WsSink, closing: Closing) {
+    let (close, error) = match closing.error() {
+        Some((code, message)) => {
+            let error = serde_json::to_string(&SdpMessage::Error {
+                code,
+                message: message.to_owned(),
+            })
+            .ok();
+            (
+                Close::new(CLOSE_CODE_BASE + code, message, error.clone()),
+                error,
+            )
+        }
+        None => (
+            Close::new(CLOSE_POLICY_VIOLATION, "join refused", None),
+            None,
+        ),
+    };
+    if tx.close(close) {
+        if tokio::time::timeout(CLOSE_TIMEOUT, tx.closed())
+            .await
+            .is_err()
+        {
+            warn!("connection did not close in time, dropping it");
+        }
+        return;
+    }
+    if let Some(json) = error {
+        let _ = tx.send(json);
+    }
+    tokio::time::sleep(CLOSE_FLUSH_DELAY).await;
+}
+
+/// Ends a connection's membership when the connection ends for any reason,
+/// including a cancelled or panicking task: the cleanup runs in its own task
+/// so that it always completes.
+struct ConnectionGuard<H: SignalingHooks> {
+    state: Arc<RwLock<SignalingState>>,
+    hooks: Arc<H>,
+    writer: Option<tokio::task::AbortHandle>,
+    participant: Option<ParticipantId>,
+    gen: u64,
+}
+
+impl<H: SignalingHooks> ConnectionGuard<H> {
+    fn release(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        // Aborting the writer drops its receiver, so `sink.is_closed()` is
+        // true for every clone of the sink and `prune_stale` sees the dead
+        // connection.
+        if let Some(writer) = self.writer.take() {
+            writer.abort();
+        }
+        let pid = self.participant.take()?;
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        Some(runtime.spawn(disconnect(
+            Arc::clone(&self.state),
+            Arc::clone(&self.hooks),
+            pid,
+            self.gen,
+        )))
+    }
+}
+
+impl<H: SignalingHooks> Drop for ConnectionGuard<H> {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+async fn disconnect<H: SignalingHooks>(
+    state: Arc<RwLock<SignalingState>>,
+    hooks: Arc<H>,
+    pid: ParticipantId,
+    gen: u64,
+) {
+    info!(participant = %pid, "disconnected");
+
+    // A newer connection that replaced this one owns the membership now.
+    let affected = {
+        let mut st = state.write().await;
+        if st.connection_gen(&pid) != Some(gen) {
+            info!(participant = %pid, gen, "skipping stale disconnect (peer reconnected)");
+            return;
+        }
+        st.disconnect(&pid)
+    };
+
+    if affected.is_empty() {
+        warn!(participant = %pid, "disconnect: no affected rooms");
+    }
+
+    for (room_id, _) in &affected {
+        let st = state.read().await;
+        info!(
+            participant = %pid,
+            room = %room_id,
+            "broadcasting room_status after disconnect"
+        );
+        broadcast_room_status(&st, room_id);
+    }
+
+    hooks.on_disconnect(pid, &affected, &state).await;
+}
 
 /// Runs the full lifecycle of a single connection through the signaling engine.
 ///
@@ -1226,6 +1453,13 @@ pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
     let my_gen = NEXT_CONN_GEN.fetch_add(1, Ordering::Relaxed);
     let (superseded_tx, mut superseded_rx) = oneshot::channel::<Eviction>();
     let mut superseded_tx = Some(superseded_tx);
+    let mut guard = ConnectionGuard {
+        state: Arc::clone(&state),
+        hooks: Arc::clone(&hooks),
+        writer: writer_handle,
+        participant: None,
+        gen: my_gen,
+    };
 
     // Deadline to receive an `e2ee_public_key` from this connection. Armed
     // after `Join` when `require_e2ee()` is true, disarmed when the key
@@ -1240,67 +1474,27 @@ pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
         .map(|limit| TokenBucket::new(limit, Instant::now()));
     let mut last_limit_reply: Option<Instant> = None;
 
-    loop {
+    let closing = loop {
         let msg = tokio::select! {
             biased;
-            _ = &mut stop => {
-                send_error(&tx, 503, SERVER_SHUTDOWN);
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                break;
-            }
+            _ = &mut stop => break Some(Closing::Shutdown),
             _ = &mut join_deadline, if participant_id.is_none() => {
                 warn!("no admitted join before the join timeout — disconnecting");
-                break;
+                break None;
             }
-            _ = tx.closed() => break,
+            _ = tx.closed() => break None,
             evicted = &mut superseded_rx, if participant_id.is_some() => {
-                match evicted {
-                    Ok(Eviction::Kicked) => {
-                        warn!(participant = ?participant_id, "kicked by the host");
-                        send_error(&tx, 403, "kicked");
-                    }
-                    Ok(Eviction::RoomClosed) => {
-                        warn!(participant = ?participant_id, "room closed by the host");
-                        send_error(&tx, 410, "room closed");
-                    }
-                    Err(_) => {
-                        warn!(participant = ?participant_id, "superseded by a newer connection");
-                        send_error(&tx, 409, "superseded by a newer connection");
-                    }
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                break;
+                break Some(Closing::evicted(evicted));
             }
             _ = async {
                 match e2ee_deadline.as_mut() {
                     Some(deadline) => deadline.await,
                     None => std::future::pending().await,
                 }
-            }, if e2ee_deadline.is_some() => {
-                let pid_str = participant_id
-                    .map(|p| p.to_string())
-                    .unwrap_or_else(|| "<unknown>".to_owned());
-                warn!(
-                    participant = %pid_str,
-                    "E2EE handshake timed out — disconnecting"
-                );
-                let err = SdpMessage::Error {
-                    code: 403,
-                    message: "e2ee_required".into(),
-                };
-                if let Ok(json) = serde_json::to_string(&err) {
-                    let _ = tx.send(json);
-                }
-                // Yield briefly so the writer task drains the buffered
-                // error frame to the WS sink before we abort it on the
-                // disconnect path. Without this the client sees a raw
-                // socket close instead of a structured 403.
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                break;
-            }
+            }, if e2ee_deadline.is_some() => break Some(Closing::E2eeRequired),
             msg = reader.recv() => msg,
         };
-        let Some(msg) = msg else { break };
+        let Some(msg) = msg else { break None };
 
         if let Some(bucket) = bucket.as_mut() {
             let now = Instant::now();
@@ -1315,7 +1509,7 @@ pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
             messages_before_join += 1;
             if messages_before_join > MAX_MESSAGES_BEFORE_JOIN {
                 warn!("too many messages before join — disconnecting");
-                break;
+                break None;
             }
         }
 
@@ -1354,10 +1548,13 @@ pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
                 }
 
                 // ── Authenticate ───────────────────────────────────────
-                let auth = match hooks
-                    .on_authenticate(*participant, room_id, token.as_deref())
-                    .await
-                {
+                let auth = tokio::select! {
+                    biased;
+                    _ = &mut stop => break Some(Closing::Shutdown),
+                    _ = tx.closed() => break None,
+                    auth = hooks.on_authenticate(*participant, room_id, token.as_deref()) => auth,
+                };
+                let auth = match auth {
                     Ok(admission) => match admission.identity {
                         Some(identity) if identity != *participant => {
                             Err("participant id does not match token".to_owned())
@@ -1370,14 +1567,7 @@ pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
                     Ok(admission) => admission,
                     Err(reason) => {
                         warn!(participant = %participant, room = room_id, reason = ?clip(&reason), "auth rejected");
-                        let err = SdpMessage::Error {
-                            code: 401,
-                            message: "unauthorized".to_owned(),
-                        };
-                        if let Ok(json) = serde_json::to_string(&err) {
-                            let _ = tx.send(json);
-                        }
-                        return; // close connection
+                        break Some(Closing::Unauthorized);
                     }
                 };
 
@@ -1424,10 +1614,10 @@ pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
                 };
                 if !claimed {
                     warn!(participant = %participant, room = room_id, "anonymous join with a live id refused");
-                    send_error(&tx, 409, "participant id is taken");
-                    return;
+                    break Some(Closing::IdTaken);
                 }
                 participant_id = Some(*participant);
+                guard.participant = participant_id;
                 connection_role = admission.role;
 
                 // Rebuild the Join message with the sanitized display name
@@ -1444,7 +1634,9 @@ pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
                 let handled = hooks
                     .on_message(&sanitized_sdp, &sanitized_raw, pid, &tx, &state)
                     .await;
-                if !handled {
+                let joined = if handled {
+                    None
+                } else {
                     dispatch(
                         &sanitized_sdp,
                         &sanitized_raw,
@@ -1455,19 +1647,15 @@ pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
                         hooks.max_chat_history(),
                         hooks.max_room_members(),
                     )
-                    .await;
+                    .await
+                };
+                if let Some(joined) = joined {
+                    hooks.on_joined(pid, room_id, joined.room_created);
                 }
 
-                let admitted = handled
-                    || state
-                        .read()
-                        .await
-                        .room(room_id)
-                        .is_some_and(|room| room.get(&pid).is_some());
-                if !admitted {
+                if !handled && joined.is_none() {
                     warn!(participant = %pid, room = room_id, "join not admitted, closing connection");
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                    break;
+                    break Some(Closing::JoinRefused);
                 }
 
                 joined_room = room_id.clone();
@@ -1485,7 +1673,16 @@ pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
 
         let pid = participant_id.expect("set above");
 
-        if !hooks.on_rate_check(pid).await {
+        // The hook belongs to the host and may wait on a remote store:
+        // shutdown and eviction must not wait behind it.
+        let allowed = tokio::select! {
+            biased;
+            _ = &mut stop => break Some(Closing::Shutdown),
+            evicted = &mut superseded_rx => break Some(Closing::evicted(evicted)),
+            _ = tx.closed() => break None,
+            allowed = hooks.on_rate_check(pid) => allowed,
+        };
+        if !allowed {
             warn!(participant = %pid, kind = sdp.kind(), "rate limited");
             reply_rate_limited(&tx, &mut last_limit_reply, Instant::now());
             continue;
@@ -1514,7 +1711,13 @@ pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
 
         if matches!(&sdp, SdpMessage::Leave { .. }) {
             info!(participant = %pid, room = %joined_room, "leave: closing connection");
-            break;
+            break None;
+        }
+
+        if let Some(kind) = oversized_e2ee_field(&sdp) {
+            warn!(participant = %pid, kind, "oversized e2ee field dropped");
+            send_error(&tx, 400, format!("malformed {kind}"));
+            continue;
         }
 
         // Past the connection guard, the key comes from this participant
@@ -1543,48 +1746,17 @@ pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
             )
             .await;
         }
+    };
+
+    if let Some(closing) = closing {
+        warn!(participant = ?participant_id, reason = ?closing, "closing connection");
+        close_connection(&tx, closing).await;
     }
 
-    // Abort the writer task so its channel receiver is dropped immediately.
-    // This makes `sink.is_closed()` return true for any clone of our WsSink,
-    // allowing `prune_stale` to detect the dead connection reliably.
-    if let Some(handle) = writer_handle {
-        handle.abort();
-    }
-
-    // Connection closed — clean up all rooms.
-    if let Some(pid) = participant_id {
-        info!(participant = %pid, "disconnected");
-
-        // If a newer connection already replaced ours, skip cleanup entirely
-        // to avoid destroying the new session's state.
-        let affected = {
-            let mut st = state.write().await;
-            if st.connection_gen(&pid) != Some(my_gen) {
-                info!(participant = %pid, gen = my_gen, "skipping stale disconnect (peer reconnected)");
-                return;
-            }
-            st.disconnect(&pid)
-        };
-
-        if affected.is_empty() {
-            warn!(participant = %pid, "disconnect: no affected rooms");
+    if let Some(cleanup) = guard.release() {
+        if let Err(e) = cleanup.await {
+            warn!(participant = ?participant_id, error = %e, "disconnect cleanup did not complete");
         }
-
-        // Broadcast room_status to remaining peers (replaces individual PeerLeft).
-        for (room_id, _) in &affected {
-            let st = state.read().await;
-            info!(
-                participant = %pid,
-                room = %room_id,
-                "broadcasting room_status after disconnect"
-            );
-            broadcast_room_status(&st, room_id);
-            drop(st);
-        }
-
-        // Notify hooks about the disconnect.
-        hooks.on_disconnect(pid, &affected, &state).await;
     }
 }
 
@@ -1596,6 +1768,23 @@ pub(crate) mod tests {
     use crate::domain::{ParticipantId, Role};
     use crate::signaling::transport::ConnectionReader;
     use tokio::sync::mpsc;
+
+    #[test]
+    fn chat_history_keeps_the_newest_entries() {
+        let mut room = Room::new();
+        for n in 0..5 {
+            room.push_chat(&n.to_string(), 3);
+        }
+        assert_eq!(room.chat_history(), ["2", "3", "4"]);
+    }
+
+    #[test]
+    fn chat_history_of_zero_keeps_nothing() {
+        let mut room = Room::new();
+        room.push_chat("a", 0);
+        room.push_chat("b", 0);
+        assert!(room.chat_history().is_empty());
+    }
 
     /// Fill a room to exactly `cap` members via `dispatch`, then verify that
     /// a (cap+1)-th `Join` via `dispatch` is rejected with a 403 and does NOT
@@ -1765,6 +1954,14 @@ pub(crate) mod tests {
             state: &Arc<RwLock<SignalingState>>,
             hooks: H,
         ) -> Self {
+            Self::connect_until(state, hooks, std::future::pending()).0
+        }
+
+        pub(crate) fn connect_until<H: SignalingHooks>(
+            state: &Arc<RwLock<SignalingState>>,
+            hooks: H,
+            stop: impl Future<Output = ()> + Send + 'static,
+        ) -> (Self, tokio::task::JoinHandle<()>) {
             let (input, rx) = mpsc::unbounded_channel();
             let (writer, output) = WsSink::channel(OUTBOUND_QUEUE_CAP);
             let conn = IncomingConnection {
@@ -1772,13 +1969,23 @@ pub(crate) mod tests {
                 writer,
                 writer_handle: None,
             };
-            tokio::spawn(run_connection(
+            let task = tokio::spawn(run_connection(
                 conn,
                 Arc::clone(state),
                 Arc::new(hooks),
-                std::future::pending(),
+                stop,
             ));
-            Self { input, output }
+            (Self { input, output }, task)
+        }
+
+        pub(crate) fn mute(&self, pid: ParticipantId) {
+            let mute = SdpMessage::MuteAudio {
+                from: pid,
+                room_id: "room".to_owned(),
+            };
+            self.input
+                .send(serde_json::to_string(&mute).unwrap())
+                .unwrap();
         }
 
         pub(crate) fn join(&self, pid: ParticipantId, display_name: Option<&str>) {
@@ -2078,6 +2285,273 @@ pub(crate) mod tests {
         assert!(check_bound_to_connection(&msg, a, "room", 1, &state)
             .await
             .is_err());
+    }
+
+    #[derive(Clone, Default)]
+    struct CountingDisconnects {
+        disconnects: Arc<std::sync::atomic::AtomicUsize>,
+        panic_on_rate_check: bool,
+    }
+
+    impl SignalingHooks for CountingDisconnects {
+        async fn on_message(
+            &self,
+            _sdp: &SdpMessage,
+            _raw: &str,
+            _pid: ParticipantId,
+            _self_tx: &WsSink,
+            _state: &Arc<RwLock<SignalingState>>,
+        ) -> bool {
+            false
+        }
+
+        async fn on_disconnect(
+            &self,
+            _pid: ParticipantId,
+            _affected_rooms: &[(String, bool)],
+            _state: &Arc<RwLock<SignalingState>>,
+        ) {
+            self.disconnects.fetch_add(1, Ordering::SeqCst);
+        }
+
+        async fn on_rate_check(&self, _pid: ParticipantId) -> bool {
+            assert!(!self.panic_on_rate_check, "host hook panicked");
+            true
+        }
+    }
+
+    async fn wait_for_cleanup(state: &Arc<RwLock<SignalingState>>, hooks: &CountingDisconnects) {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while state.read().await.room("room").is_some()
+                || hooks.disconnects.load(Ordering::SeqCst) == 0
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("member removed and hooks told");
+    }
+
+    #[tokio::test]
+    async fn cancelled_connection_task_removes_its_member() {
+        let state = Arc::new(RwLock::new(SignalingState::new()));
+        let hooks = CountingDisconnects::default();
+        let a = ParticipantId::random();
+        let (mut client, task) =
+            Client::connect_until(&state, hooks.clone(), std::future::pending());
+        client.join(a, None);
+        client.room_status().await;
+
+        task.abort();
+
+        wait_for_cleanup(&state, &hooks).await;
+        assert_eq!(hooks.disconnects.load(Ordering::SeqCst), 1);
+        assert!(state.read().await.connection_gen(&a).is_none());
+    }
+
+    #[tokio::test]
+    async fn panicking_hook_removes_the_member() {
+        let state = Arc::new(RwLock::new(SignalingState::new()));
+        let hooks = CountingDisconnects {
+            panic_on_rate_check: true,
+            ..CountingDisconnects::default()
+        };
+        let a = ParticipantId::random();
+        let (mut client, task) =
+            Client::connect_until(&state, hooks.clone(), std::future::pending());
+        client.join(a, None);
+        client.room_status().await;
+
+        client.mute(a);
+
+        assert!(task.await.unwrap_err().is_panic());
+        wait_for_cleanup(&state, &hooks).await;
+    }
+
+    fn p256_key() -> String {
+        format!("B{}=", "A".repeat(86))
+    }
+
+    #[tokio::test]
+    async fn relayed_e2ee_messages_carry_only_typed_fields() {
+        let state = Arc::new(RwLock::new(SignalingState::new()));
+        let (a, b) = (ParticipantId::random(), ParticipantId::random());
+        let mut sender = Client::connect(&state, NoopHooks);
+        sender.join(a, None);
+        sender.room_status().await;
+        let mut receiver = Client::connect(&state, NoopHooks);
+        receiver.join(b, None);
+        receiver.ready().await;
+
+        let padding = "x".repeat(32 * 1024);
+        for body in [
+            format!(r#""type":"e2ee_public_key","public_key":"{}""#, p256_key()),
+            r#""type":"e2ee_key_rotation","key_id":2"#.to_owned(),
+            format!(r#""type":"e2ee_sender_key","to":"{b}","encrypted_key":"AAAA","key_id":2"#),
+        ] {
+            sender
+                .input
+                .send(format!(
+                    r#"{{{body},"from":"{a}","room_id":"room","padding":"{padding}"}}"#
+                ))
+                .unwrap();
+        }
+
+        let mut kinds = Vec::new();
+        while kinds.len() < 3 {
+            let raw =
+                tokio::time::timeout(std::time::Duration::from_secs(2), receiver.output.recv())
+                    .await
+                    .expect("timeout")
+                    .expect("closed");
+            let msg: SdpMessage = serde_json::from_str(&raw).unwrap();
+            if msg.kind().starts_with("e2ee_") {
+                assert!(raw.len() < 512, "{} bytes relayed", raw.len());
+                kinds.push(msg.kind());
+            }
+        }
+        assert_eq!(
+            kinds,
+            ["e2ee_public_key", "e2ee_key_rotation", "e2ee_sender_key"]
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_e2ee_fields_are_refused() {
+        let state = Arc::new(RwLock::new(SignalingState::new()));
+        let (a, b) = (ParticipantId::random(), ParticipantId::random());
+        let mut sender = Client::connect(&state, NoopHooks);
+        sender.join(a, None);
+        sender.room_status().await;
+        let mut receiver = Client::connect(&state, NoopHooks);
+        receiver.join(b, None);
+        receiver.ready().await;
+        let long = "A".repeat(MAX_E2EE_FIELD_BYTES + 1);
+
+        for msg in [
+            SdpMessage::E2eePublicKey {
+                from: a,
+                room_id: "room".to_owned(),
+                public_key: p256_key(),
+                identity_key: None,
+                signature: Some(long.clone()),
+            },
+            SdpMessage::E2eeSenderKey {
+                from: a,
+                to: b,
+                room_id: "room".to_owned(),
+                encrypted_key: long.clone(),
+                key_id: 1,
+            },
+        ] {
+            sender
+                .input
+                .send(serde_json::to_string(&msg).unwrap())
+                .unwrap();
+            assert_eq!(error_code(&mut sender).await, 400);
+        }
+        let relayed = drain(&mut receiver, std::time::Duration::from_millis(100)).await;
+        assert!(relayed.iter().all(|m| !m.kind().starts_with("e2ee_")));
+    }
+
+    struct StalledRateCheck;
+
+    impl SignalingHooks for StalledRateCheck {
+        async fn on_message(
+            &self,
+            _sdp: &SdpMessage,
+            _raw: &str,
+            _pid: ParticipantId,
+            _self_tx: &WsSink,
+            _state: &Arc<RwLock<SignalingState>>,
+        ) -> bool {
+            false
+        }
+
+        async fn on_disconnect(
+            &self,
+            _pid: ParticipantId,
+            _affected_rooms: &[(String, bool)],
+            _state: &Arc<RwLock<SignalingState>>,
+        ) {
+        }
+
+        async fn on_rate_check(&self, _pid: ParticipantId) -> bool {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_rate_check_does_not_hide_shutdown() {
+        let state = Arc::new(RwLock::new(SignalingState::new()));
+        let a = ParticipantId::random();
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let (mut client, task) = Client::connect_until(&state, StalledRateCheck, async {
+            let _ = stop_rx.await;
+        });
+        client.join(a, None);
+        client.room_status().await;
+        client.mute(a);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        stop_tx.send(()).unwrap();
+
+        assert_eq!(error_code(&mut client).await, 503);
+        tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("connection still waiting on the hook")
+            .unwrap();
+        assert!(state.read().await.room("room").is_none());
+    }
+
+    #[tokio::test]
+    async fn stalled_rate_check_does_not_hide_a_kick() {
+        let state = Arc::new(RwLock::new(SignalingState::new()));
+        let a = ParticipantId::random();
+        let mut client = Client::connect(&state, StalledRateCheck);
+        client.join(a, None);
+        client.room_status().await;
+        client.mute(a);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        assert!(state.write().await.evict(&a, "room", Eviction::Kicked));
+
+        assert_eq!(error_code(&mut client).await, 403);
+        assert!(closed(&mut client).await);
+    }
+
+    #[tokio::test]
+    async fn late_join_from_a_superseded_connection_keeps_the_live_one() {
+        let state = Arc::new(RwLock::new(SignalingState::new()));
+        let a = ParticipantId::random();
+        let (old_sink, mut old_rx) = WsSink::channel(OUTBOUND_QUEUE_CAP);
+        let (live_sink, _live_rx) = WsSink::channel(OUTBOUND_QUEUE_CAP);
+        let join = SdpMessage::Join {
+            participant: a,
+            room_id: "room".to_owned(),
+            display_name: None,
+            token: None,
+        };
+        let raw = serde_json::to_string(&join).unwrap();
+        {
+            let mut st = state.write().await;
+            let (old_superseded, _) = oneshot::channel();
+            assert!(st.claim_connection(a, 1, &old_sink, false, old_superseded));
+            let (superseded, _) = oneshot::channel();
+            assert!(st.claim_connection(a, 2, &live_sink, false, superseded));
+        }
+        dispatch(&join, &raw, a, Role::Member, &live_sink, &state, 10, 10).await;
+
+        dispatch(&join, &raw, a, Role::Member, &old_sink, &state, 10, 10).await;
+
+        let st = state.read().await;
+        let member = st.room("room").and_then(|r| r.get(&a)).expect("member");
+        assert!(member.sink.same_channel(&live_sink));
+        assert!(st.sink(&a).is_some_and(|s| s.same_channel(&live_sink)));
+        let refused = std::iter::from_fn(|| old_rx.try_recv().ok())
+            .filter_map(|raw| serde_json::from_str(&raw).ok())
+            .any(|msg| matches!(msg, SdpMessage::Error { code: 409, .. }));
+        assert!(refused);
     }
 
     #[test]
