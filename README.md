@@ -384,11 +384,11 @@ Use this list before exposing seameet to anyone outside your local machine.
 - [ ] **Rate limiting.** Implement `on_rate_check`. The example uses an in-memory fixed-window counter (200 messages per second per participant) that does not survive restarts and does not coordinate across instances — wire it to Redis or your existing limiter in production.
 - [ ] **TLS termination upstream.** seameet listens in plain `ws://`. Put nginx, Caddy, or your cloud load balancer in front and serve `wss://`. Forward the original client IP via `X-Forwarded-For` for your auth/rate-limit logic.
 - [ ] **CORS & origin validation.** Restrict the WebSocket Origin header at the reverse proxy.
-- [ ] **Message size.** seameet rejects WebSocket messages over 64 KiB, caps chat content at 8 KiB and closes connections whose outbound queue overflows; cap request sizes at the proxy as well.
+- [ ] **Message size.** seameet rejects WebSocket messages over 64 KiB, caps chat content at 8 KiB once escaped as JSON and closes connections whose outbound queue overflows; cap request sizes at the proxy as well.
 - [ ] **Audit trail.** Subscribe to `server.events()` and ship the stream to your log aggregator. Track `AuthRejected`, `RateLimited`, `PeerConnected`, `RoomCreated`/`Destroyed` at minimum.
 - [ ] **Logging hygiene.** Set `RUST_LOG` to `info` or higher in production. Tokens may appear in `warn`-level logs when rejected; redact them in your log pipeline if you cannot lower the level.
 - [ ] **Public IP / NAT.** Call `host_ip(...)` and, behind NAT, `public_ip(...)` on the builder, or ICE will fail for remote peers. The library reads no environment variable; the example maps `HOST_IP` and `PUBLIC_IP` to these calls.
-- [ ] **Resource ceilings.** seameet enforces per-room limits (`max_room_members`, `max_chat_history`); plan a global ceiling on the number of rooms at the application layer.
+- [ ] **Resource ceilings.** seameet enforces per-room limits (`max_room_members`, `max_chat_history`) and a global one on the number of rooms (`max_rooms`, unset by default); set `max_rooms` to what the host can carry.
 - [ ] **E2EE on by default** for end-user-facing deployments, as the example does.
 - [ ] **Safety-number UX.** Decide whether your users need to verify safety numbers and surface them prominently if so.
 

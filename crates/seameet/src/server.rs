@@ -337,6 +337,7 @@ pub struct SeaMeetServerBuilder {
     rate_limit: Option<RateLimit>,
     allow_unauth_joins: bool,
     max_room_members: Option<usize>,
+    max_rooms: Option<usize>,
     max_chat_history: Option<usize>,
     max_room_id_len: Option<usize>,
     max_display_name_len: Option<usize>,
@@ -375,6 +376,7 @@ impl SeaMeetServerBuilder {
             rate_limit: Some(RateLimit::default()),
             allow_unauth_joins: false,
             max_room_members: None,
+            max_rooms: None,
             max_chat_history: None,
             max_room_id_len: None,
             max_display_name_len: None,
@@ -493,6 +495,14 @@ impl SeaMeetServerBuilder {
 
     pub fn max_room_members(mut self, n: usize) -> Self {
         self.max_room_members = Some(n);
+        self
+    }
+
+    /// Caps the number of rooms open at once: a join that would create one
+    /// more is refused with error 503. Default: no cap beyond
+    /// [`Self::max_connections`]. Must be at least 1.
+    pub fn max_rooms(mut self, n: usize) -> Self {
+        self.max_rooms = Some(n);
         self
     }
 
@@ -642,6 +652,9 @@ impl SeaMeetServerBuilder {
         if self.max_room_members == Some(0) {
             return invalid("max_room_members must be at least 1");
         }
+        if self.max_rooms == Some(0) {
+            return invalid("max_rooms must be at least 1");
+        }
         if self.max_room_id_len == Some(0) {
             return invalid("max_room_id_len must be at least 1");
         }
@@ -721,6 +734,7 @@ impl SeaMeetServerBuilder {
         #[cfg(feature = "recording")]
         let taps = sfu.taps();
         let state = sfu.signaling_state();
+        state.write().await.set_max_rooms(self.max_rooms);
         if self.require_e2ee {
             state.write().await.set_e2ee_required(true);
         }
@@ -1159,6 +1173,7 @@ pub(crate) mod tests {
             unbound().event_capacity(0),
             unbound().event_capacity(usize::MAX),
             unbound().max_room_members(0),
+            unbound().max_rooms(0),
             unbound().max_room_id_len(0),
             unbound().max_connections(0),
             unbound().auth_timeout(Duration::ZERO),

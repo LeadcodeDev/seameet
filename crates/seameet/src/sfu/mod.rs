@@ -4040,6 +4040,39 @@ mod tests {
         assert!(st.room("room1").unwrap().chat_history().is_empty());
     }
 
+    #[tokio::test]
+    async fn chat_size_is_measured_after_json_escaping() {
+        let ctx = TestCtx::new().await;
+        let (mut a, _ha) = ctx.connect_peer();
+        join_and_register(&ctx, &mut a, pid(1), "room1").await;
+        a.drain().await;
+        let chat = |content: String| SdpMessage::ChatMessage {
+            from: pid(1),
+            room_id: "room1".into(),
+            display_name: None,
+            content,
+            timestamp: 0,
+            encrypted: false,
+            key_id: None,
+        };
+        let limit = crate::signaling::engine::MAX_CHAT_CONTENT_BYTES;
+
+        a.send(&chat("\u{1}".repeat(limit)));
+        match a.recv_skip_status().await {
+            SdpMessage::Error { code, .. } => assert_eq!(code, 413),
+            other => panic!("expected Error, got {:?}", other),
+        }
+        a.send(&chat("x".repeat(limit)));
+        match a.recv_skip_status().await {
+            SdpMessage::ChatMessage { content, .. } => assert_eq!(content.len(), limit),
+            other => panic!("expected ChatMessage, got {:?}", other),
+        }
+        let st = ctx.state.read().await;
+        let history = st.room("room1").unwrap().chat_history();
+        assert_eq!(history.len(), 1);
+        assert!(history[0].len() < limit + 512);
+    }
+
     #[cfg(feature = "recording")]
     #[tokio::test]
     async fn closing_a_room_drops_its_idle_tap() {

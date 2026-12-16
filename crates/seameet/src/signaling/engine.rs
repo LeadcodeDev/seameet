@@ -43,8 +43,21 @@ const CLOSE_CODE_BASE: u16 = 4000;
 /// Messages a connection may send before its join is admitted.
 const MAX_MESSAGES_BEFORE_JOIN: u32 = 8;
 
-/// Maximum size in bytes of a chat message's content.
+/// Maximum size in bytes of a chat message's content, once escaped as a
+/// JSON string.
 pub const MAX_CHAT_CONTENT_BYTES: usize = 8 * 1024;
+
+const TOO_MANY_ROOMS: &str = "too many rooms";
+
+fn json_escaped_len(text: &str) -> usize {
+    text.bytes()
+        .map(|byte| match byte {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
+            0x00..=0x1f => 6,
+            _ => 1,
+        })
+        .sum()
+}
 
 // ── Domain types ────────────────────────────────────────────────────────
 
@@ -331,6 +344,7 @@ pub struct SignalingState {
     /// the SFU is going to kick non-E2EE peers. Set once at boot via
     /// `set_e2ee_required`.
     e2ee_required: bool,
+    max_rooms: Option<usize>,
     /// Where host recording requests go. `None` when the server does not record.
     pub(super) recording_requests: Option<mpsc::Sender<RecordingRequest>>,
 }
@@ -343,12 +357,24 @@ impl SignalingState {
             connections: HashMap::new(),
             connection_gens: HashMap::new(),
             e2ee_required: false,
+            max_rooms: None,
             recording_requests: None,
         }
     }
 
     /// Toggle the global E2EE-required flag. Callers should set this once
     /// at boot before accepting connections.
+    /// Caps the number of rooms: a join that would create one more is
+    /// refused. `None` leaves the count bounded by the open connections.
+    pub fn set_max_rooms(&mut self, max: Option<usize>) {
+        self.max_rooms = max;
+    }
+
+    fn room_limit_reached(&self, room_id: &str) -> bool {
+        self.max_rooms
+            .is_some_and(|max| !self.rooms.contains_key(room_id) && self.rooms.len() >= max)
+    }
+
     pub fn set_e2ee_required(&mut self, required: bool) {
         self.e2ee_required = required;
     }
@@ -1004,6 +1030,11 @@ pub async fn dispatch(
             if st.room(room_id).is_some_and(|r| r.has_app(participant)) {
                 warn!(participant = %participant, room = %room_id, "join with an app id refused");
                 send_error(self_tx, 409, ID_TAKEN);
+                return None;
+            }
+            if st.room_limit_reached(room_id) {
+                warn!(participant = %participant, room = %room_id, "room limit reached");
+                send_error(self_tx, 503, TOO_MANY_ROOMS);
                 return None;
             }
             if full {
@@ -1702,7 +1733,7 @@ pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
         }
 
         if let SdpMessage::ChatMessage { content, .. } = &sdp {
-            if content.len() > MAX_CHAT_CONTENT_BYTES {
+            if json_escaped_len(content) > MAX_CHAT_CONTENT_BYTES {
                 warn!(participant = %pid, "dropped: chat message too long");
                 send_error(&tx, 413, "chat message too long");
                 continue;
@@ -1768,6 +1799,61 @@ pub(crate) mod tests {
     use crate::domain::{ParticipantId, Role};
     use crate::signaling::transport::ConnectionReader;
     use tokio::sync::mpsc;
+
+    #[test]
+    fn escaped_length_matches_serde_json() {
+        let all_ascii: String = (0u8..128).map(char::from).collect();
+        for text in [
+            String::new(),
+            "plain".to_owned(),
+            all_ascii,
+            "é\u{2028}😀\"\\".to_owned(),
+            "\u{1}".repeat(8),
+        ] {
+            let serialized = serde_json::to_string(&text).unwrap();
+            assert_eq!(json_escaped_len(&text), serialized.len() - 2, "{text:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_join_beyond_max_rooms_is_refused_and_existing_rooms_stay_open() {
+        let state = Arc::new(RwLock::new(SignalingState::new()));
+        state.write().await.set_max_rooms(Some(1));
+        let join = |pid: ParticipantId, room: &str| {
+            let sdp = SdpMessage::Join {
+                participant: pid,
+                room_id: room.to_owned(),
+                display_name: None,
+                token: None,
+            };
+            let raw = serde_json::to_string(&sdp).unwrap();
+            (sdp, raw)
+        };
+        let (a, b, c) = (
+            ParticipantId::random(),
+            ParticipantId::random(),
+            ParticipantId::random(),
+        );
+        let (a_tx, _a_rx) = WsSink::channel(OUTBOUND_QUEUE_CAP);
+        let (b_tx, mut b_rx) = WsSink::channel(OUTBOUND_QUEUE_CAP);
+        let (c_tx, _c_rx) = WsSink::channel(OUTBOUND_QUEUE_CAP);
+
+        let (sdp, raw) = join(a, "first");
+        assert!(dispatch(&sdp, &raw, a, Role::Member, &a_tx, &state, 10, 10)
+            .await
+            .is_some());
+        let (sdp, raw) = join(b, "second");
+        assert!(dispatch(&sdp, &raw, b, Role::Member, &b_tx, &state, 10, 10)
+            .await
+            .is_none());
+        let refused: SdpMessage = serde_json::from_str(&b_rx.recv().await.unwrap()).unwrap();
+        assert!(matches!(refused, SdpMessage::Error { code: 503, .. }));
+        let (sdp, raw) = join(c, "first");
+        assert!(dispatch(&sdp, &raw, c, Role::Member, &c_tx, &state, 10, 10)
+            .await
+            .is_some());
+        assert!(state.read().await.room("second").is_none());
+    }
 
     #[test]
     fn chat_history_keeps_the_newest_entries() {
