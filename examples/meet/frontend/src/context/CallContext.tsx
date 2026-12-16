@@ -273,7 +273,7 @@ export function CallProvider({ participantId, displayName, roomId, authToken, in
       joinedRef.current = true
       awaitingReadyRef.current = true
       console.log(`[CallContext] joining room ${roomId} as ${participantId.slice(0, 8)}`)
-      signaling.join(participantId, roomId, displayName, authToken)
+      signaling.join(participantId, roomId, displayName, authToken || undefined)
       // Signal current mute state (correct on first join and on reconnection)
       signaling.send({ type: videoEnabledRef.current ? 'unmute_video' : 'mute_video', from: participantId, room_id: roomId })
       signaling.send({ type: audioEnabledRef.current ? 'unmute_audio' : 'mute_audio', from: participantId, room_id: roomId })
