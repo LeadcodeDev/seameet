@@ -47,6 +47,7 @@ async fn an_offer_for_a_full_room_negotiates_through_the_listener() {
         room_id: ROOM.into(),
         display_name: None,
         token: None,
+        protocol: None,
     }))
     .await
     .expect("join");

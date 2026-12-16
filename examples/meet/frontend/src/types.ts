@@ -3,9 +3,9 @@ export interface RoomRecording { recording_id: string; elapsed_ms: number }
 export interface AppStatus { id: string; name: string; purpose: string }
 
 export type SignalingMessage =
-  | { type: 'join'; participant: string; room_id: string; display_name?: string; token?: string }
+  | { type: 'join'; participant: string; room_id: string; display_name?: string; token?: string; protocol?: number }
   | { type: 'leave'; participant: string; room_id: string }
-  | { type: 'ready'; room_id: string; initiator: boolean; peers: string[]; display_names?: Record<string, string> }
+  | { type: 'ready'; room_id: string; initiator: boolean; peers: string[]; display_names?: Record<string, string>; protocol?: number }
   | { type: 'offer'; from: string; to: string | null; room_id: string; sdp: string }
   | { type: 'answer'; from: string; to: string; room_id: string; sdp: string }
   | { type: 'ice_candidate'; from: string; to: string; room_id: string; candidate: string; sdp_mid: string | null; sdp_mline_index: number | null }

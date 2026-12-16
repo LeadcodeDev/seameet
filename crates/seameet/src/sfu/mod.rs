@@ -1281,6 +1281,7 @@ mod tests {
             room_id: room_id.into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         peer.recv().await; // Ready
         ctx.register_sfu_peer(peer, id, room_id).await;
@@ -1312,6 +1313,7 @@ mod tests {
             room_id: "room1".into(),
             display_name: Some("Alice".into()),
             token: None,
+            protocol: None,
         });
         let ready = a.recv().await;
         assert!(matches!(
@@ -1327,6 +1329,7 @@ mod tests {
             room_id: "room1".into(),
             display_name: Some("Bob".into()),
             token: None,
+            protocol: None,
         });
         let ready_b = b.recv().await;
         match &ready_b {
@@ -1371,6 +1374,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         a.recv().await; // Ready
         b.send(&SdpMessage::Join {
@@ -1378,6 +1382,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         b.recv().await; // Ready
                         // Drain A's RoomStatus from both joins
@@ -1389,6 +1394,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         let ready_c = c.recv().await;
         match &ready_c {
@@ -1431,6 +1437,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         a.recv().await;
         b.send(&SdpMessage::Join {
@@ -1438,6 +1445,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         b.recv().await;
         a.recv().await;
@@ -1766,6 +1774,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         a.recv().await;
         b.send(&SdpMessage::Join {
@@ -1773,6 +1782,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         b.recv().await;
         a.recv().await;
@@ -1801,6 +1811,7 @@ mod tests {
             room_id: "r1".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         a.recv().await;
         a.send(&SdpMessage::Join {
@@ -1808,6 +1819,7 @@ mod tests {
             room_id: "r2".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
 
         let code = loop {
@@ -1834,6 +1846,7 @@ mod tests {
             room_id: room_id.into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         peer.recv().await;
     }
@@ -1882,6 +1895,7 @@ mod tests {
                 room_id: "r".into(),
                 display_name: Some(name.into()),
                 token: None,
+                protocol: None,
             });
             peer.recv().await;
         }
@@ -2050,6 +2064,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         assert!(matches!(
             new.recv_skip_status().await,
@@ -2073,6 +2088,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         assert!(matches!(
             new.recv_skip_status().await,
@@ -2814,6 +2830,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         a.recv().await;
 
@@ -2840,6 +2857,7 @@ mod tests {
                 room_id: "big".into(),
                 display_name: Some(format!("P{i}")),
                 token: None,
+                protocol: None,
             });
             let ready = p.recv().await;
             match &ready {
@@ -2875,6 +2893,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         a.recv().await;
 
@@ -2883,6 +2902,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         b.recv().await;
         a.recv().await;
@@ -2897,6 +2917,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         let ready = c.recv().await;
         match &ready {
@@ -2930,6 +2951,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         a.recv().await;
 
@@ -2940,6 +2962,7 @@ mod tests {
                 room_id: "r".into(),
                 display_name: None,
                 token: None,
+                protocol: None,
             });
             p.recv().await;
             p.disconnect();
@@ -3289,6 +3312,7 @@ mod tests {
             room_id: "r".into(),
             display_name: Some("Alice".into()),
             token: None,
+            protocol: None,
         });
         a.recv().await;
 
@@ -3297,6 +3321,7 @@ mod tests {
             room_id: "r".into(),
             display_name: Some("Bob".into()),
             token: None,
+            protocol: None,
         });
         let ready = b.recv().await;
         match &ready {
@@ -3402,6 +3427,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         a.recv().await;
         b.send(&SdpMessage::Join {
@@ -3409,6 +3435,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         b.recv().await;
         a.recv().await;
@@ -3417,6 +3444,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         c.recv().await;
         a.recv().await;
@@ -3471,6 +3499,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         a.recv().await;
         b.send(&SdpMessage::Join {
@@ -3478,6 +3507,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         b.recv().await;
         a.recv().await;
@@ -3486,6 +3516,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         c.recv().await;
         a.recv().await;
@@ -3610,6 +3641,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         a.recv().await;
         b1.send(&SdpMessage::Join {
@@ -3617,6 +3649,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         b1.recv().await;
         a.recv().await;
@@ -3631,6 +3664,7 @@ mod tests {
             room_id: "r".into(),
             display_name: Some("Bob v2".into()),
             token: None,
+            protocol: None,
         });
         let ready = b2.recv().await;
         match &ready {
@@ -3906,6 +3940,7 @@ mod tests {
             room_id: "room1".into(),
             display_name: Some("bb".into()),
             token: None,
+            protocol: None,
         });
         let ready = b_new.recv().await;
         match ready {
@@ -3950,6 +3985,7 @@ mod tests {
             room_id: "room1".into(),
             display_name: Some("bb".into()),
             token: None,
+            protocol: None,
         });
         b_new.recv_skip_status().await;
 
@@ -4009,6 +4045,7 @@ mod tests {
             room_id: "room1".into(),
             display_name: Some("cc".into()),
             token: None,
+            protocol: None,
         });
         let ready = c.recv().await;
         match ready {

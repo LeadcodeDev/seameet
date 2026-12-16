@@ -89,6 +89,7 @@ mod tests {
             room_id: "room-1".into(),
             display_name: None,
             token: None,
+            protocol: None,
         })
         .await
         .expect("A join");
@@ -98,6 +99,7 @@ mod tests {
             room_id: "room-1".into(),
             display_name: None,
             token: None,
+            protocol: None,
         })
         .await
         .expect("B join");
@@ -156,6 +158,7 @@ mod tests {
             room_id: "room-ice".into(),
             display_name: None,
             token: None,
+            protocol: None,
         })
         .await
         .expect("A join");
@@ -164,6 +167,7 @@ mod tests {
             room_id: "room-ice".into(),
             display_name: None,
             token: None,
+            protocol: None,
         })
         .await
         .expect("B join");
@@ -208,6 +212,7 @@ mod tests {
             room_id: "room-leave".into(),
             display_name: None,
             token: None,
+            protocol: None,
         })
         .await
         .expect("A join");
@@ -216,6 +221,7 @@ mod tests {
             room_id: "room-leave".into(),
             display_name: None,
             token: None,
+            protocol: None,
         })
         .await
         .expect("B join");
@@ -304,6 +310,7 @@ mod tests {
             room_id: "alpha".into(),
             display_name: None,
             token: None,
+            protocol: None,
         })
         .await
         .expect("A join alpha");
@@ -312,6 +319,7 @@ mod tests {
             room_id: "beta".into(),
             display_name: None,
             token: None,
+            protocol: None,
         })
         .await
         .expect("A join beta");
@@ -330,6 +338,7 @@ mod tests {
             room_id: "beta".into(),
             display_name: None,
             token: None,
+            protocol: None,
         })
         .await
         .expect("B join beta");
@@ -361,6 +370,7 @@ mod tests {
                 room_id: "r1".into(),
                 display_name: None,
                 token: None,
+                protocol: None,
             })
             .await
             .expect("join");
@@ -408,6 +418,7 @@ mod tests {
             room_id: "init-room".into(),
             display_name: None,
             token: None,
+            protocol: None,
         })
         .await
         .expect("A join");
@@ -429,6 +440,7 @@ mod tests {
             room_id: "init-room".into(),
             display_name: None,
             token: None,
+            protocol: None,
         })
         .await
         .expect("B join");
@@ -463,6 +475,7 @@ mod tests {
             room_id: "alpha".into(),
             display_name: None,
             token: None,
+            protocol: None,
         })
         .await
         .expect("A join alpha");
@@ -471,6 +484,7 @@ mod tests {
             room_id: "beta".into(),
             display_name: None,
             token: None,
+            protocol: None,
         })
         .await
         .expect("A join beta");
@@ -479,6 +493,7 @@ mod tests {
             room_id: "alpha".into(),
             display_name: None,
             token: None,
+            protocol: None,
         })
         .await
         .expect("B join alpha");
@@ -487,6 +502,7 @@ mod tests {
             room_id: "beta".into(),
             display_name: None,
             token: None,
+            protocol: None,
         })
         .await
         .expect("C join beta");
@@ -544,6 +560,7 @@ mod tests {
             room_id: "screen-room".into(),
             display_name: None,
             token: None,
+            protocol: None,
         })
         .await
         .expect("A join");
@@ -552,6 +569,7 @@ mod tests {
             room_id: "screen-room".into(),
             display_name: None,
             token: None,
+            protocol: None,
         })
         .await
         .expect("B join");
@@ -604,6 +622,7 @@ mod tests {
             room_id: "e2ee-room".into(),
             display_name: None,
             token: None,
+            protocol: None,
         })
         .await
         .expect("join");
@@ -645,6 +664,7 @@ mod tests {
             room_id: "reconnect-room".into(),
             display_name: None,
             token: None,
+            protocol: None,
         })
         .await
         .expect("B join");
@@ -656,6 +676,7 @@ mod tests {
             room_id: "reconnect-room".into(),
             display_name: None,
             token: None,
+            protocol: None,
         })
         .await
         .expect("A1 join");
@@ -686,6 +707,7 @@ mod tests {
             room_id: "reconnect-room".into(),
             display_name: None,
             token: None,
+            protocol: None,
         })
         .await
         .expect("A2 join");
@@ -727,6 +749,7 @@ mod tests {
             room_id: "e2ee-room".into(),
             display_name: None,
             token: None,
+            protocol: None,
         })
         .await
         .expect("join");
@@ -765,6 +788,7 @@ mod tests {
             room_id: "e2ee-room".into(),
             display_name: None,
             token: None,
+            protocol: None,
         })
         .await
         .expect("join");

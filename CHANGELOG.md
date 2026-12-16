@@ -55,6 +55,9 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Breaking
 
+- `SdpMessage::Join` gains `protocol: Option<u32>` and `SdpMessage::Ready`
+  gains `protocol: u32` (`PROTOCOL_VERSION`, 1). A `join` that names another
+  version is refused with error 426; one without the field is taken as 1.
 - Recording: finalisation fails with `FinalizeError::MissingChunk` when a chunk
   the manifest lists is gone, instead of filling it with silence; the chunks
   are kept and the manifest stays retryable. `Manifest` has a new `lease`

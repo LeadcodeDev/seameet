@@ -246,6 +246,7 @@ mod tests {
             room_id: "demo".into(),
             display_name: None,
             token: None,
+            protocol: None,
         };
         ws.send(ClientMessage::Text(
             serde_json::to_string(&join).expect("serialize"),

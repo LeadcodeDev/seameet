@@ -49,6 +49,14 @@ pub const MAX_CHAT_CONTENT_BYTES: usize = 8 * 1024;
 
 const TOO_MANY_ROOMS: &str = "too many rooms";
 
+/// Signaling protocol version this server speaks, sent in `ready`. A `join`
+/// that names another version is refused with error 426.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+fn supports_protocol(version: u32) -> bool {
+    version == PROTOCOL_VERSION
+}
+
 fn json_escaped_len(text: &str) -> usize {
     text.bytes()
         .map(|byte| match byte {
@@ -1147,6 +1155,7 @@ pub async fn dispatch(
                 initiator,
                 peers: existing_peers,
                 display_names: existing_display_names,
+                protocol: PROTOCOL_VERSION,
             };
             if let Ok(json) = serde_json::to_string(&ready) {
                 let _ = self_tx.send(json);
@@ -1631,6 +1640,7 @@ pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
                 room_id,
                 display_name,
                 token,
+                protocol,
             } = &sdp
             {
                 // ── Validate room ID ───────────────────────────────────
@@ -1649,6 +1659,18 @@ pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
                         let _ = tx.send(json);
                     }
                     continue;
+                }
+
+                if !protocol.is_none_or(supports_protocol) {
+                    warn!(participant = %participant, ?protocol, "unsupported protocol version");
+                    send_error(
+                        &tx,
+                        426,
+                        format!(
+                            "unsupported protocol version, this server speaks {PROTOCOL_VERSION}"
+                        ),
+                    );
+                    break Some(Closing::JoinRefused);
                 }
 
                 // ── Authenticate ───────────────────────────────────────
@@ -1732,7 +1754,8 @@ pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
                     participant: *participant,
                     room_id: room_id.clone(),
                     display_name: sanitized_name,
-                    token: None, // strip token from forwarding
+                    token: None,
+                    protocol: *protocol,
                 };
                 let sanitized_raw =
                     serde_json::to_string(&sanitized_sdp).unwrap_or_else(|_| msg.clone());
@@ -1909,6 +1932,7 @@ pub(crate) mod tests {
                 room_id: room.to_owned(),
                 display_name: None,
                 token: None,
+                protocol: None,
             };
             let raw = serde_json::to_string(&sdp).unwrap();
             (sdp, raw)
@@ -2002,6 +2026,7 @@ pub(crate) mod tests {
                 room_id: room_id.to_owned(),
                 display_name: None,
                 token: None,
+                protocol: None,
             };
             let raw = serde_json::to_string(&join_msg).unwrap();
             dispatch(
@@ -2035,6 +2060,7 @@ pub(crate) mod tests {
             room_id: room_id.to_owned(),
             display_name: None,
             token: None,
+            protocol: None,
         };
         let overflow_raw = serde_json::to_string(&overflow_join).unwrap();
         dispatch(
@@ -2270,6 +2296,7 @@ pub(crate) mod tests {
                 room_id: "room".to_owned(),
                 display_name: display_name.map(str::to_owned),
                 token: None,
+                protocol: None,
             };
             self.input
                 .send(serde_json::to_string(&join).unwrap())
@@ -2499,6 +2526,45 @@ pub(crate) mod tests {
         })
         .await
         .is_ok()
+    }
+
+    fn join_speaking(client: &Client, pid: ParticipantId, protocol: Option<u32>) {
+        let join = SdpMessage::Join {
+            participant: pid,
+            room_id: "room".to_owned(),
+            display_name: None,
+            token: None,
+            protocol,
+        };
+        client
+            .input
+            .send(serde_json::to_string(&join).unwrap())
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_join_with_another_protocol_version_is_refused_with_426() {
+        let state = Arc::new(RwLock::new(SignalingState::new()));
+        let mut client = Client::connect(&state, NoopHooks);
+        join_speaking(&client, ParticipantId::random(), Some(PROTOCOL_VERSION + 1));
+        assert_eq!(error_code(&mut client).await, 426);
+        assert!(closed(&mut client).await);
+        assert!(state.read().await.room("room").is_none());
+    }
+
+    #[tokio::test]
+    async fn ready_names_the_protocol_version_for_current_and_unversioned_clients() {
+        let state = Arc::new(RwLock::new(SignalingState::new()));
+        for protocol in [None, Some(PROTOCOL_VERSION)] {
+            let mut client = Client::connect(&state, NoopHooks);
+            join_speaking(&client, ParticipantId::random(), protocol);
+            let ready = loop {
+                if let SdpMessage::Ready { protocol, .. } = client.next().await {
+                    break protocol;
+                }
+            };
+            assert_eq!(ready, PROTOCOL_VERSION);
+        }
     }
 
     #[tokio::test]
@@ -2844,6 +2910,7 @@ pub(crate) mod tests {
             room_id: "room".to_owned(),
             display_name: None,
             token: None,
+            protocol: None,
         };
         let raw = serde_json::to_string(&join).unwrap();
         {

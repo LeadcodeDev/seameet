@@ -1229,6 +1229,7 @@ pub(crate) mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         };
         in_tx.send(serde_json::to_string(&join).unwrap()).unwrap();
         loop {
@@ -1467,6 +1468,7 @@ pub(crate) mod tests {
             room_id: "r".into(),
             display_name: None,
             token: Some("t".into()),
+            protocol: None,
         };
         in_tx.send(serde_json::to_string(&join).unwrap()).unwrap();
         loop {
@@ -1587,6 +1589,7 @@ pub(crate) mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         };
         ws.send(Message::Text(serde_json::to_string(&join).unwrap()))
             .await
@@ -1833,6 +1836,7 @@ pub(crate) mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         };
         ws.send(Message::Text(serde_json::to_string(&join).unwrap()))
             .await
@@ -1887,6 +1891,7 @@ pub(crate) mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         };
         ws.send(Message::Text(serde_json::to_string(&join).unwrap()))
             .await
@@ -2135,6 +2140,7 @@ pub(crate) mod tests {
                 room_id: "r".into(),
                 display_name: None,
                 token: None,
+                protocol: None,
             };
             in_tx.send(serde_json::to_string(&join).unwrap()).unwrap();
             handler.handle(conn).await

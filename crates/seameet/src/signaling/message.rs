@@ -68,6 +68,10 @@ pub enum SdpMessage {
         /// if the server provides a custom implementation.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         token: Option<String>,
+        /// Signaling protocol version the client speaks. A client that
+        /// omits it is taken to speak version 1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        protocol: Option<u32>,
     },
     /// Notification that a participant has left a room.
     Leave {
@@ -125,6 +129,10 @@ pub enum SdpMessage {
         /// Display names of the existing peers, keyed by participant ID.
         #[serde(default, skip_serializing_if = "HashMap::is_empty")]
         display_names: HashMap<String, String>,
+        /// Signaling protocol version the server speaks; 0 from a server
+        /// older than the field.
+        #[serde(default)]
+        protocol: u32,
     },
     /// Emitted by the client when a screen share starts.
     ScreenShareStarted {
@@ -565,6 +573,7 @@ mod tests {
                 room_id: "room-42".into(),
                 display_name: None,
                 token: None,
+                protocol: None,
             },
             SdpMessage::Leave {
                 participant: id_a(),
@@ -575,6 +584,7 @@ mod tests {
                 initiator: true,
                 peers: vec![],
                 display_names: HashMap::new(),
+                protocol: 0,
             },
             SdpMessage::RequestRenegotiation {
                 room_id: "r1".into(),
@@ -600,6 +610,7 @@ mod tests {
             room_id: "test".into(),
             display_name: None,
             token: None,
+            protocol: None,
         };
         let json = serde_json::to_string(&msg).expect("serialize");
         assert!(json.contains("\"type\":\"join\""));
@@ -613,6 +624,7 @@ mod tests {
                 room_id: "r1".into(),
                 display_name: None,
                 token: None,
+                protocol: None,
             }
             .room_id(),
             Some("r1")
@@ -641,6 +653,7 @@ mod tests {
                 initiator: false,
                 peers: vec![],
                 display_names: HashMap::new(),
+                protocol: 0,
             }
             .room_id(),
             Some("r4")

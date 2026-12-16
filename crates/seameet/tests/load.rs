@@ -161,6 +161,7 @@ async fn negotiate(
         room_id: ROOM.into(),
         display_name: None,
         token: None,
+        protocol: None,
     });
     signaling
         .expect(|m| matches!(m, SdpMessage::Ready { .. }))
