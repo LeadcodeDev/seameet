@@ -385,7 +385,15 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined, exp
       // Send our sender key to peers whose pubkeys arrived before keys were
       // ready. Without this, the remote peer has our pubkey (and can send us
       // their sender key) but never receives ours — asymmetric decrypt fail.
+      const mayReceiveKey = (peerId: string) => {
+        const decision = appAccessRef.current.get(peerId)
+        return decision === undefined || appKeyStatus(
+          decision, identityFingerprintsRef.current.get(peerId), expectedAppFingerprintRef.current,
+        ) === 'accepted'
+      }
+
       for (const peerId of pendingPeers) {
+        if (!mayReceiveKey(peerId)) continue
         if (!roomMembersRef.current.has(peerId)) {
           awaitingMembershipRef.current.add(peerId)
           continue
@@ -404,7 +412,7 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined, exp
       }
 
       for (const [peerId, sharedSecret] of knownMembers) {
-        if (pendingPeers.includes(peerId) || !senderKeyRawRef.current) continue
+        if (pendingPeers.includes(peerId) || !senderKeyRawRef.current || !mayReceiveKey(peerId)) continue
         const encrypted = await encryptSenderKey(sharedSecret, senderKeyRawRef.current)
         signalingRef.current.send({
           type: 'e2ee_sender_key',
@@ -955,6 +963,7 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined, exp
 
   const onAppAttached = useCallback(async (appId: string) => {
     if (!enabled) return
+    if (roomMembersRef.current.has(appId) && !appAccessRef.current.has(appId)) return
     awaitingMembershipRef.current.delete(appId)
     if (!appAccessRef.current.has(appId)) setAppDecision(appId, 'pending')
   }, [enabled, setAppDecision])
@@ -978,7 +987,7 @@ export function useE2EE({ enabled, participantId, roomId, signaling, joined, exp
   }, [enabled, setAppDecision])
 
   const onAppDetached = useCallback((appId: string) => {
-    if (!enabled) return
+    if (!enabled || !appAccessRef.current.has(appId)) return
     setAppDecision(appId, null)
     roomMembersRef.current.delete(appId)
     awaitingMembershipRef.current.delete(appId)
