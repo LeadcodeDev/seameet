@@ -858,7 +858,12 @@ fn route_datagram(
     Some((owner.pid, Some(owner.gen)))
 }
 
-pub async fn udp_reader(socket: Arc<UdpSocket>, peers: Peers, routes: RouteTable) {
+pub async fn udp_reader(
+    socket: Arc<UdpSocket>,
+    peers: Peers,
+    routes: RouteTable,
+    counters: Arc<Counters>,
+) {
     let mut buf = vec![0u8; 65535];
     let mut limiter = StunLimiter::default();
     let mut recv_errors: u32 = 0;
@@ -898,6 +903,8 @@ pub async fn udp_reader(socket: Arc<UdpSocket>, peers: Peers, routes: RouteTable
                 {
                     peer.udp_inflight.fetch_sub(1, Ordering::Relaxed);
                 }
+            } else {
+                counters.datagram_dropped();
             }
         }
     }
@@ -1736,12 +1743,6 @@ async fn drain_outputs(
                         *ice_connected = false;
                     }
                 }
-                Event::RawPacket(_) => {
-                    *rtp_rx_count += 1;
-                    if *rtp_rx_count <= 20 || (*rtp_rx_count).is_multiple_of(1000) {
-                        info!(participant = %pid, total = *rtp_rx_count, "RawPacket (unknown SSRC?)");
-                    }
-                }
                 _ => {}
             },
             Ok(Output::Timeout(t)) => return Some(t),
@@ -2549,7 +2550,12 @@ mod tests {
         let server_addr = reader_socket.local_addr().unwrap();
         let (peer, mut rx) = test_peer();
         let peers: Peers = Arc::new(RwLock::new(HashMap::from([(pid(1), peer)])));
-        tokio::spawn(udp_reader(reader_socket, peers, Arc::clone(&routes)));
+        tokio::spawn(udp_reader(
+            reader_socket,
+            peers,
+            Arc::clone(&routes),
+            Arc::default(),
+        ));
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let stale = stun_binding_for(format!("{before}:cli").as_bytes());
         client.send_to(&stale, server_addr).await.unwrap();
@@ -2673,7 +2679,12 @@ mod tests {
         let routes: RouteTable = Arc::default();
         register_ufrag(&routes, "old1", pid(1), 1);
         register_ufrag(&routes, "new2", pid(1), 2);
-        tokio::spawn(udp_reader(socket, peers, Arc::clone(&routes)));
+        tokio::spawn(udp_reader(
+            socket,
+            peers,
+            Arc::clone(&routes),
+            Arc::default(),
+        ));
 
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let to_old = stun_binding_for(b"old1:cli");
@@ -2702,7 +2713,12 @@ mod tests {
         let routes: RouteTable = Arc::default();
         register_ufrag(&routes, "ufraga", pid(1), 0);
         register_ufrag(&routes, "ufragb", pid(2), 0);
-        tokio::spawn(udp_reader(socket, Arc::clone(&peers), Arc::clone(&routes)));
+        tokio::spawn(udp_reader(
+            socket,
+            Arc::clone(&peers),
+            Arc::clone(&routes),
+            Arc::default(),
+        ));
 
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         client.send_to(&[0x80; 64], server_addr).await.unwrap();
@@ -2731,7 +2747,13 @@ mod tests {
         inflight.store(UDP_INFLIGHT_CAP - 1, Ordering::Relaxed);
         let peers: Peers = Arc::new(RwLock::new(HashMap::from([(pid(1), a)])));
         let routes: RouteTable = Arc::default();
-        tokio::spawn(udp_reader(socket, Arc::clone(&peers), Arc::clone(&routes)));
+        let counters = Arc::new(Counters::default());
+        tokio::spawn(udp_reader(
+            socket,
+            Arc::clone(&peers),
+            Arc::clone(&routes),
+            Arc::clone(&counters),
+        ));
 
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         routes.insert(client.local_addr().unwrap(), pid(1));
@@ -2746,6 +2768,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(a_rx.try_recv().is_err());
         assert_eq!(inflight.load(Ordering::Relaxed), UDP_INFLIGHT_CAP);
+        assert_eq!(counters.snapshot(0, 0).datagrams_dropped, 2);
     }
 
     // ── parse_mids_from_sdp ─────────────────────────────────────────
@@ -3933,10 +3956,7 @@ a=mid:3\r\n";
         video_count: usize,
     ) -> (str0m::Rtc, Vec<(Mid, MediaKind)>, u8, u8) {
         // Browser side: create offer with N audio + M video transceivers.
-        let mut browser = str0m::Rtc::builder()
-            .set_rtp_mode(true)
-            .enable_raw_packets(true)
-            .build();
+        let mut browser = str0m::Rtc::builder().set_rtp_mode(true).build();
 
         let mut changes = browser.sdp_api();
         for _ in 0..audio_count {
@@ -3952,10 +3972,7 @@ a=mid:3\r\n";
         let patched_sdp = patch_sdp_directions(&offer_sdp);
 
         // Server side: accept the offer.
-        let mut server = RtcConfig::new()
-            .set_rtp_mode(true)
-            .enable_raw_packets(true)
-            .build();
+        let mut server = RtcConfig::new().set_rtp_mode(true).build();
 
         let offer = str0m::change::SdpOffer::from_sdp_string(&patched_sdp).unwrap();
         let answer = server.sdp_api().accept_offer(offer).unwrap();
@@ -4309,10 +4326,7 @@ a=mid:3\r\n";
         assert_eq!(initial_mids.len(), 2);
 
         // Simulate renegotiation: browser adds more transceivers.
-        let mut browser = str0m::Rtc::builder()
-            .set_rtp_mode(true)
-            .enable_raw_packets(true)
-            .build();
+        let mut browser = str0m::Rtc::builder().set_rtp_mode(true).build();
         let mut changes = browser.sdp_api();
         // 2 audio + 4 video (original + pool for 1 peer).
         for _ in 0..2 {

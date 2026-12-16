@@ -92,6 +92,21 @@ impl ShutdownHandle {
     }
 }
 
+/// Reads [`ServerStats`] from a server, including one that is running.
+#[derive(Clone)]
+pub struct StatsHandle {
+    hooks: Arc<ClosureHooks<SfuServer>>,
+    state: Arc<RwLock<SignalingState>>,
+}
+
+impl StatsHandle {
+    /// A snapshot of the server counters and room occupancy.
+    pub async fn stats(&self) -> ServerStats {
+        let (rooms, participants) = self.state.read().await.occupancy();
+        self.hooks.inner.counters().snapshot(rooms, participants)
+    }
+}
+
 /// Runs the default SFU signaling flow for connections accepted by the host.
 #[derive(Clone)]
 pub struct ConnectionHandler {
@@ -950,18 +965,20 @@ impl SeaMeetServer {
         self.rejection_tx.subscribe()
     }
 
-    /// The actual UDP port the SFU is listening on.
-    /// The address the WebSocket listener is bound to, or `None` when built
-    /// with `without_listener()`.
-    pub async fn stats(&self) -> ServerStats {
-        let (rooms, participants) = self.handler.state.read().await.occupancy();
-        self.handler
-            .hooks
-            .inner
-            .counters()
-            .snapshot(rooms, participants)
+    /// A cloneable handle to [`Self::stats`] that stays usable after [`Self::run`].
+    pub fn stats_handle(&self) -> StatsHandle {
+        StatsHandle {
+            hooks: Arc::clone(&self.handler.hooks),
+            state: Arc::clone(&self.handler.state),
+        }
     }
 
+    pub async fn stats(&self) -> ServerStats {
+        self.stats_handle().stats().await
+    }
+
+    /// The address the WebSocket listener is bound to, or `None` when built
+    /// with `without_listener()`.
     pub fn ws_local_addr(&self) -> Option<std::net::SocketAddr> {
         #[cfg(feature = "tungstenite")]
         {
@@ -1377,6 +1394,32 @@ pub(crate) mod tests {
         .await
         .expect("run_until did not return")
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn stats_handle_taken_before_run_reads_a_running_server() {
+        let server = SeaMeetServer::builder()
+            .without_listener()
+            .udp_port(0)
+            .local_only()
+            .allow_unauthenticated_joins()
+            .build()
+            .await
+            .unwrap();
+        let handle = server.stats_handle();
+        let shutdown = server.shutdown_handle();
+        let run = tokio::spawn(server.run());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!run.is_finished());
+
+        assert_eq!(handle.stats().await, ServerStats::default());
+
+        shutdown.shutdown();
+        tokio::time::timeout(Duration::from_secs(2), run)
+            .await
+            .expect("run did not return")
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]

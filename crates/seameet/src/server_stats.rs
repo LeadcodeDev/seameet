@@ -15,4 +15,6 @@ pub struct ServerStats {
     /// Datagrams refused because they came from a new source address of a
     /// participant that already had its maximum number of UDP routes.
     pub route_refusals: u64,
+    /// Datagrams dropped because the participant's media task already had `UDP_INFLIGHT_CAP` datagrams waiting.
+    pub datagrams_dropped: u64,
 }

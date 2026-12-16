@@ -179,12 +179,14 @@ impl SfuServer {
 
         let all_peers: Peers = Arc::new(RwLock::new(HashMap::new()));
         let routes: RouteTable = Arc::default();
+        let counters: Arc<Counters> = Arc::default();
 
         // Spawn UDP reader.
         let reader = tokio::spawn(udp_reader(
             Arc::clone(&shared_socket),
             Arc::clone(&all_peers),
             Arc::clone(&routes),
+            Arc::clone(&counters),
         ));
         let reader_abort = reader.abort_handle();
         let reader_stopped = watch::Sender::new(false);
@@ -207,7 +209,7 @@ impl SfuServer {
             media_tasks: std::sync::Mutex::new(tokio::task::JoinSet::new()),
             taps: TapRegistry::default(),
             signaling: Arc::new(RwLock::new(SignalingState::new())),
-            counters: Arc::default(),
+            counters,
         }))
     }
 
@@ -939,10 +941,7 @@ impl SfuServer {
 /// enabled: forwarded RTP is relabelled with the receiver's payload type,
 /// which is only correct when sender and receiver use the same codec.
 fn sfu_rtc_config(bwe: Option<Bitrate>) -> RtcConfig {
-    let mut config = RtcConfig::new()
-        .set_rtp_mode(true)
-        .enable_raw_packets(true)
-        .enable_bwe(bwe);
+    let mut config = RtcConfig::new().set_rtp_mode(true).enable_bwe(bwe);
     let cc = config.codec_config();
     cc.enable_h264(false);
     cc.enable_vp9(false);

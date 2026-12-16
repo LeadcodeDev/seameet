@@ -8,6 +8,10 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `ServerStats::datagrams_dropped`: datagrams dropped because a
+  participant's media task already had 1,024 waiting.
+- `SeaMeetServer::stats_handle()` returns a `StatsHandle` that reads the
+  counters while the server runs.
 - `ConnectionContext` on `IncomingConnection`: the client address (filled
   by the listener) and an optional `Admission` for a connection the host
   already authenticated, which then skips `on_authenticate`.
@@ -98,6 +102,8 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Raw packet events are no longer enabled on each participant's `Rtc`; they
+  only fed a log line.
 - seameet is published as a single crate. The former `seameet-core`,
   `-signaling`, `-rtp`, `-codec`, `-pipeline` and `-sfu` crates are modules,
   and the optional parts are the `tungstenite`, `sfu`, `room` and

@@ -122,7 +122,7 @@ pub use recording::{
 #[cfg(feature = "sfu")]
 pub use server::{
     AuthRequest, ConnectionHandler, RoomControl, RoomInfo, SeaMeetServer, SeaMeetServerBuilder,
-    ShutdownHandle,
+    ShutdownHandle, StatsHandle,
 };
 #[cfg(feature = "sfu")]
 pub use server_event::ServerEvent;
