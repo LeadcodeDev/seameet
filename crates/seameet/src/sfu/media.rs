@@ -64,6 +64,7 @@ pub enum PeerCmd {
     SourceScreenStopped {
         pid: ParticipantId,
     },
+    SetPausedSources(std::collections::HashSet<ParticipantId>),
 }
 
 pub struct ForwardedMedia {
@@ -380,11 +381,38 @@ fn try_reserve_media_slot(inflight: &AtomicUsize, cap: usize) -> bool {
     true
 }
 
+const DROP_KEYFRAME_INTERVAL: Duration = Duration::from_secs(1);
+
+fn request_keyframe_after_drop(
+    peers: &HashMap<ParticipantId, SfuPeer>,
+    from: &ParticipantId,
+    receiver: ParticipantId,
+    last_request: &mut HashMap<ParticipantId, Instant>,
+) {
+    let now = Instant::now();
+    if last_request
+        .get(&receiver)
+        .is_some_and(|at| now.duration_since(*at) < DROP_KEYFRAME_INTERVAL)
+    {
+        return;
+    }
+    if last_request.len() > peers.len() {
+        last_request.retain(|id, _| peers.contains_key(id));
+    }
+    last_request.insert(receiver, now);
+    if let Some(source) = peers.get(from) {
+        let _ = source.cmd_tx.send(PeerCmd::RequestKeyframe {
+            from: KeyframeRequester::Server(receiver),
+        });
+    }
+}
+
 fn fan_out(
     peers: &HashMap<ParticipantId, SfuPeer>,
     from: &ParticipantId,
     is_audio: bool,
     counters: &Counters,
+    last_drop_keyframe: &mut HashMap<ParticipantId, Instant>,
     media: impl Fn() -> ForwardedMedia,
 ) {
     for (id, peer) in peers {
@@ -398,6 +426,9 @@ fn fan_out(
         };
         if !try_reserve_media_slot(inflight, cap) {
             counters.dropped();
+            if !is_audio {
+                request_keyframe_after_drop(peers, from, *id, last_drop_keyframe);
+            }
             continue;
         }
         if peer.cmd_tx.send(PeerCmd::Media(media())).is_ok() {
@@ -1003,6 +1034,9 @@ pub async fn run_media(
     let mut source_slots: HashMap<ParticipantId, SourceSlot> = HashMap::new();
     let mut safety_pli_tick = periodic(SAFETY_PLI_PERIOD);
     let mut last_bwe_notify = Instant::now();
+    let mut last_drop_keyframe: HashMap<ParticipantId, Instant> = HashMap::new();
+    let mut paused_sources: std::collections::HashSet<ParticipantId> =
+        std::collections::HashSet::new();
     let mut last_remote_peer_count: usize = 0;
     let mut source_keyframe_retry_tick = periodic(SOURCE_KEYFRAME_RETRY_PERIOD);
     let mut all_mids: Vec<(Mid, MediaKind)> = Vec::new();
@@ -1060,6 +1094,7 @@ pub async fn run_media(
             &mut path,
             &ws_tx,
             &mut last_bwe_notify,
+            &mut last_drop_keyframe,
             &speakers,
             &tap,
             &counters,
@@ -1164,6 +1199,9 @@ pub async fn run_media(
                         }
                         // Skip audio from muted peers.
                         if m.is_audio && muted_peers.contains(&m.source_pid) {
+                            continue;
+                        }
+                        if !m.is_audio && !m.is_screen && paused_sources.contains(&m.source_pid) {
                             continue;
                         }
                         // Capture whether slot existed BEFORE potential creation.
@@ -1411,7 +1449,24 @@ pub async fn run_media(
                         }
                         info!(participant = %pid, peer = %peer_pid, muted = is_muted, "peer mute state updated");
                     }
+                    Some(PeerCmd::SetPausedSources(next)) => {
+                        let resumed: Vec<ParticipantId> =
+                            paused_sources.difference(&next).copied().collect();
+                        paused_sources = next;
+                        if !resumed.is_empty() {
+                            let p = peers.read().await;
+                            for source_pid in resumed {
+                                if let Some(peer) = p.get(&source_pid) {
+                                    let _ = peer.cmd_tx.send(PeerCmd::RequestKeyframe {
+                                        from: KeyframeRequester::Server(pid),
+                                    });
+                                }
+                                source_keyframe_pending.insert(source_pid, Instant::now());
+                            }
+                        }
+                    }
                     Some(PeerCmd::PeerLeft { pid: left_pid }) => {
+                        paused_sources.remove(&left_pid);
                         if let Some(slot) = source_slots.remove(&left_pid) {
                             // Preserve sequence watermarks so a new source reusing
                             // the same mid continues with monotonic seq numbers.
@@ -1633,6 +1688,7 @@ async fn drain_outputs(
     path: &mut PathWatch,
     ws_tx: &WsSink,
     last_bwe_notify: &mut Instant,
+    last_drop_keyframe: &mut HashMap<ParticipantId, Instant>,
     speakers: &RoomSpeakers,
     tap: &RoomTap,
     counters: &Counters,
@@ -1701,16 +1757,18 @@ async fn drain_outputs(
                     }
                     let ext_vals = Arc::new(pkt.header.ext_vals.clone());
                     let p = peers.read().await;
-                    fan_out(&p, pid, is_audio, counters, || ForwardedMedia {
-                        seq_no: (*pkt.seq_no),
-                        time: pkt.header.timestamp,
-                        marker: pkt.header.marker,
-                        payload: payload.clone(),
-                        is_audio,
-                        is_screen,
-                        source_pid: *pid,
-                        wallclock: now,
-                        ext_vals: Arc::clone(&ext_vals),
+                    fan_out(&p, pid, is_audio, counters, last_drop_keyframe, || {
+                        ForwardedMedia {
+                            seq_no: (*pkt.seq_no),
+                            time: pkt.header.timestamp,
+                            marker: pkt.header.marker,
+                            payload: payload.clone(),
+                            is_audio,
+                            is_screen,
+                            source_pid: *pid,
+                            wallclock: now,
+                            ext_vals: Arc::clone(&ext_vals),
+                        }
                     });
                 }
                 Event::EgressBitrateEstimate(bwe) => {
@@ -3923,13 +3981,77 @@ a=mid:3\r\n";
             wallclock: Instant::now(),
             ext_vals: Arc::new(ExtensionValues::default()),
         };
-        fan_out(&peers, &pid(1), false, &counters, media);
-        fan_out(&peers, &pid(1), false, &counters, media);
+        let mut last = HashMap::new();
+        fan_out(&peers, &pid(1), false, &counters, &mut last, media);
+        fan_out(&peers, &pid(1), false, &counters, &mut last, media);
         let stats = counters.snapshot(0, 0);
         assert_eq!(stats.packets_forwarded, 2);
         assert_eq!(stats.packets_dropped, 2);
         assert!(matches!(open_rx.try_recv(), Ok(PeerCmd::Media(_))));
         assert!(full_rx.try_recv().is_err());
+        assert_eq!(keyframe_requests(&mut source_rx), 1);
+        assert!(source_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn fan_out_drop_requests_one_keyframe_per_receiver_and_source_each_second() {
+        let (full, _full_rx) = test_peer();
+        let (other, _other_rx) = test_peer();
+        full.video_inflight
+            .store(VIDEO_INFLIGHT_CAP, Ordering::Relaxed);
+        other
+            .video_inflight
+            .store(VIDEO_INFLIGHT_CAP, Ordering::Relaxed);
+        let (source, mut source_rx) = test_peer();
+        let peers = HashMap::from([(pid(1), source), (pid(2), full), (pid(3), other)]);
+        let counters = Counters::default();
+        let media = || ForwardedMedia {
+            seq_no: 1,
+            time: 0,
+            marker: false,
+            payload: Bytes::from_static(b"v"),
+            is_audio: false,
+            is_screen: false,
+            source_pid: pid(1),
+            wallclock: Instant::now(),
+            ext_vals: Arc::new(ExtensionValues::default()),
+        };
+        let mut last = HashMap::new();
+        for _ in 0..100 {
+            fan_out(&peers, &pid(1), false, &counters, &mut last, media);
+        }
+        let mut requesters = Vec::new();
+        while let Ok(PeerCmd::RequestKeyframe {
+            from: KeyframeRequester::Server(receiver),
+        }) = source_rx.try_recv()
+        {
+            requesters.push(receiver);
+        }
+        requesters.sort_by_key(|id| id.to_string());
+        assert_eq!(requesters, vec![pid(2), pid(3)]);
+        assert_eq!(counters.snapshot(0, 0).packets_dropped, 200);
+    }
+
+    #[test]
+    fn fan_out_audio_drop_requests_no_keyframe() {
+        let (full, _full_rx) = test_peer();
+        full.audio_inflight
+            .store(AUDIO_INFLIGHT_CAP, Ordering::Relaxed);
+        let (source, mut source_rx) = test_peer();
+        let peers = HashMap::from([(pid(1), source), (pid(2), full)]);
+        let counters = Counters::default();
+        let media = || ForwardedMedia {
+            seq_no: 1,
+            time: 0,
+            marker: false,
+            payload: Bytes::from_static(b"a"),
+            is_audio: true,
+            is_screen: false,
+            source_pid: pid(1),
+            wallclock: Instant::now(),
+            ext_vals: Arc::new(ExtensionValues::default()),
+        };
+        fan_out(&peers, &pid(1), true, &counters, &mut HashMap::new(), media);
         assert!(source_rx.try_recv().is_err());
     }
 
@@ -5289,5 +5411,49 @@ a=mid:3\r\n";
         send_video(&media, pid(3), 100);
         unrouted_reaches(&media.counters, 300).await;
         assert_eq!(slot_requests(&mut media.ws_rx), vec![1]);
+    }
+
+    #[tokio::test]
+    async fn paused_source_video_is_not_written_while_another_source_is() {
+        let media = spawn_media_loop().await;
+        let (third, _third_rx) = test_peer();
+        let (fourth, _fourth_rx) = test_peer();
+        media.peers.write().await.insert(pid(3), third);
+        media.peers.write().await.insert(pid(4), fourth);
+        media
+            .cmd_tx
+            .send(PeerCmd::SetPausedSources([pid(3)].into_iter().collect()))
+            .unwrap();
+
+        send_video(&media, pid(3), MEDIA_BUFFER_CAP + 100);
+        send_video(&media, pid(4), MEDIA_BUFFER_CAP + 100);
+        unrouted_reaches(&media.counters, 100).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        assert_eq!(media.counters.snapshot(0, 0).packets_unrouted, 100);
+    }
+
+    #[tokio::test]
+    async fn resuming_a_paused_source_requests_a_keyframe_from_it() {
+        let mut media = spawn_media_loop().await;
+        let (third, mut third_rx) = test_peer();
+        media.peers.write().await.insert(pid(3), third);
+        media
+            .cmd_tx
+            .send(PeerCmd::SetPausedSources([pid(3)].into_iter().collect()))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(keyframe_requests(&mut third_rx), 0);
+
+        media
+            .cmd_tx
+            .send(PeerCmd::SetPausedSources(Default::default()))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(keyframe_requests(&mut third_rx) >= 1);
+        assert!(matches!(
+            media.source_rx.try_recv(),
+            Ok(PeerCmd::RequestKeyframe { .. }) | Err(_)
+        ));
     }
 }

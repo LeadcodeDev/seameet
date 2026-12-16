@@ -939,6 +939,9 @@ fn is_p256_public_key(key: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || *b == b'+' || *b == b'/')
 }
 
+/// Most sources one `video_subscription` may pause.
+const MAX_PAUSED_SOURCES: usize = 256;
+
 /// Longest `identity_key`, `signature` or `encrypted_key` accepted, in
 /// bytes. The values clients send are base64 strings of 80 to 96 characters.
 const MAX_E2EE_FIELD_BYTES: usize = 256;
@@ -1809,6 +1812,14 @@ pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
             if json_escaped_len(content) > MAX_CHAT_CONTENT_BYTES {
                 warn!(participant = %pid, "dropped: chat message too long");
                 send_error(&tx, 413, "chat message too long");
+                continue;
+            }
+        }
+
+        if let SdpMessage::VideoSubscription { paused, .. } = &sdp {
+            if paused.len() > MAX_PAUSED_SOURCES {
+                warn!(participant = %pid, "dropped: video_subscription too long");
+                send_error(&tx, 400, "malformed video_subscription");
                 continue;
             }
         }
@@ -2718,6 +2729,42 @@ pub(crate) mod tests {
         }
         let relayed = drain(&mut receiver, std::time::Duration::from_millis(100)).await;
         assert!(relayed.iter().all(|m| !m.kind().starts_with("e2ee_")));
+    }
+
+    #[tokio::test]
+    async fn video_subscription_is_bound_to_the_connection_and_bounded() {
+        let state = Arc::new(RwLock::new(SignalingState::new()));
+        let (a, b) = (ParticipantId::random(), ParticipantId::random());
+        let mut sender = Client::connect(&state, NoopHooks);
+        sender.join(a, None);
+        sender.room_status().await;
+        let mut other = Client::connect(&state, NoopHooks);
+        other.join(b, None);
+        other.ready().await;
+
+        let spoofed = SdpMessage::VideoSubscription {
+            from: b,
+            room_id: "room".to_owned(),
+            paused: vec![],
+        };
+        sender
+            .input
+            .send(serde_json::to_string(&spoofed).unwrap())
+            .unwrap();
+        let oversized = SdpMessage::VideoSubscription {
+            from: a,
+            room_id: "room".to_owned(),
+            paused: (0..=MAX_PAUSED_SOURCES)
+                .map(|_| ParticipantId::random())
+                .collect(),
+        };
+        sender
+            .input
+            .send(serde_json::to_string(&oversized).unwrap())
+            .unwrap();
+        assert_eq!(error_code(&mut sender).await, 400);
+        let relayed = drain(&mut other, std::time::Duration::from_millis(100)).await;
+        assert!(relayed.iter().all(|m| m.kind() != "video_subscription"));
     }
 
     struct StalledRateCheck;

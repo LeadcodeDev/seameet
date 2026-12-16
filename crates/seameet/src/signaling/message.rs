@@ -204,6 +204,16 @@ pub enum SdpMessage {
         /// The room this request belongs to.
         room_id: String,
     },
+    /// Client → server: the sources whose camera video this participant does
+    /// not want to receive. Replaces the previous list.
+    VideoSubscription {
+        /// The participant making the request.
+        from: ParticipantId,
+        /// The room this request belongs to.
+        room_id: String,
+        /// Sources whose camera video is paused for `from`.
+        paused: Vec<ParticipantId>,
+    },
     /// Server-driven snapshot of all participants' media state in a room.
     RoomStatus {
         /// The room this status belongs to.
@@ -392,6 +402,7 @@ impl SdpMessage {
             | Self::VideoConfigChanged { room_id, .. }
             | Self::RequestRenegotiation { room_id, .. }
             | Self::RequestKeyframe { room_id, .. }
+            | Self::VideoSubscription { room_id, .. }
             | Self::RoomStatus { room_id, .. }
             | Self::AppAttached { room_id, .. }
             | Self::AppDetached { room_id, .. }
@@ -429,6 +440,7 @@ impl SdpMessage {
             Self::VideoConfigChanged { .. } => "video_config_changed",
             Self::RequestRenegotiation { .. } => "request_renegotiation",
             Self::RequestKeyframe { .. } => "request_keyframe",
+            Self::VideoSubscription { .. } => "video_subscription",
             Self::RoomStatus { .. } => "room_status",
             Self::AppAttached { .. } => "app_attached",
             Self::AppDetached { .. } => "app_detached",
@@ -465,6 +477,7 @@ impl SdpMessage {
             | Self::UnmuteVideo { from, .. }
             | Self::VideoConfigChanged { from, .. }
             | Self::RequestKeyframe { from, .. }
+            | Self::VideoSubscription { from, .. }
             | Self::StartRecording { from, .. }
             | Self::StopRecording { from, .. }
             | Self::E2eePublicKey { from, .. }
@@ -951,6 +964,24 @@ mod tests {
         assert_eq!(back, msg);
         assert_eq!(msg.room_id(), Some("r1"));
         assert_eq!(msg.kind(), "request_keyframe");
+    }
+
+    #[test]
+    fn test_video_subscription_serde() {
+        let msg = SdpMessage::VideoSubscription {
+            from: id_a(),
+            room_id: "r1".into(),
+            paused: vec![id_b()],
+        };
+        let json = serde_json::to_string(&msg).expect("ser");
+        assert!(json.contains("\"type\":\"video_subscription\""));
+        assert!(json.contains("\"paused\":["));
+        let back: SdpMessage = serde_json::from_str(&json).expect("de");
+        assert_eq!(back, msg);
+        assert_eq!(msg.room_id(), Some("r1"));
+        assert_eq!(msg.kind(), "video_subscription");
+        assert_eq!(msg.sender(), Some(id_a()));
+        assert_eq!(msg.target(), None);
     }
 
     #[test]

@@ -601,6 +601,18 @@ impl SignalingHooks for SfuServer {
                 true
             }
 
+            SdpMessage::VideoSubscription { paused, .. } => {
+                if let Some(room_peers) = self.room_peers_for(&pid).await {
+                    let p = room_peers.read().await;
+                    if let Some(peer) = p.get(&pid) {
+                        let _ = peer
+                            .cmd_tx
+                            .send(PeerCmd::SetPausedSources(paused.iter().copied().collect()));
+                    }
+                }
+                true
+            }
+
             SdpMessage::ScreenShareStarted {
                 from,
                 room_id,

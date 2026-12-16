@@ -9,6 +9,7 @@ import type { SignalingMessage } from '@/types'
 import { classifyIds, reduceConnectedApps, type ConnectedApps, type IdClasses } from '@/lib/connectedApps'
 import { reduceRecording, isRecordingNotice, type RecordingState } from '@/lib/recording'
 import { pushRecentSpeaker } from '@/lib/roomMode'
+import { pausedVideoIds, VideoSubscriptionTracker } from '@/lib/videoSubscription'
 import { useVerification, type VerificationStatus } from '@/hooks/useVerification'
 import { appKeyStatus, parseExpectedFingerprint, type AppKeyStatus } from '@/lib/appTrust'
 
@@ -88,6 +89,7 @@ interface CallContextValue {
   /** Clear a peer's verification flag (manual revoke / dismiss warning). */
   clearPeerVerification: (peerId: string) => void
   mediaError: string | null
+  setVisibleVideo: (ids: ReadonlySet<string>) => void
 }
 
 const CallContext = createContext<CallContextValue | null>(null)
@@ -393,6 +395,20 @@ export function CallProvider({ participantId, displayName, roomId, authToken, in
     prevAppIdsRef.current = currentIds
   }, [connectedApps, e2ee])
 
+  const [visibleVideo, setVisibleVideo] = useState<ReadonlySet<string> | null>(null)
+  const subscriptionRef = useRef(new VideoSubscriptionTracker())
+  useEffect(() => {
+    if (!joined || signaling.state !== 'open') {
+      subscriptionRef.current.reset()
+      return
+    }
+    if (visibleVideo === null) return
+    const paused = subscriptionRef.current.next(pausedVideoIds(Array.from(webrtc.remotePeers.keys()), visibleVideo))
+    if (paused !== null) {
+      signaling.send({ type: 'video_subscription', from: participantId, room_id: roomId, paused })
+    }
+  }, [joined, signaling, visibleVideo, webrtc.remotePeers, participantId, roomId])
+
   const handleSendChatMessage = useCallback((content: string) => {
     if (signaling.state !== 'open') {
       const ts = Date.now()
@@ -518,6 +534,7 @@ export function CallProvider({ participantId, displayName, roomId, authToken, in
     markPeerVerified: verification.markVerified,
     clearPeerVerification: verification.clear,
     mediaError: media.error,
+    setVisibleVideo,
   }
 
   return (

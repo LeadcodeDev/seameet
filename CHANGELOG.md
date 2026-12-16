@@ -8,6 +8,9 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `video_subscription` signaling message: a receiver lists the sources whose
+  camera video it does not want; the SFU stops forwarding it, keeps the slot,
+  and asks the source for a keyframe when the source is resumed.
 - `ServerStats::datagrams_dropped`: datagrams dropped because a
   participant's media task already had 1,024 waiting.
 - `SeaMeetServer::stats_handle()` returns a `StatsHandle` that reads the
@@ -125,6 +128,8 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A video packet dropped at a receiver's full queue now requests a keyframe
+  from its source, at most once per second per receiver and source.
 - A persistent `accept` error (such as `EMFILE`) pauses the listener for
   100 ms instead of spinning, and repeated UDP `recv_from` errors pause the
   media reader for 50 ms and log once.
