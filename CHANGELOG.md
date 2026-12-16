@@ -8,6 +8,9 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `vendored-openssl` feature (default): str0m's OpenSSL is compiled from
+  source as before; without it the system OpenSSL is linked. The README
+  lists the build requirements of each.
 - `video_subscription` signaling message: a receiver lists the sources whose
   camera video it does not want; the SFU stops forwarding it, keeps the slot,
   and asks the source for a keyframe when the source is resumed.

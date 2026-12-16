@@ -13,7 +13,8 @@ keywords    = ["webrtc", "audio", "video", "real-time", "tokio"]
 categories  = ["multimedia", "network-programming", "asynchronous"]
 
 [features]
-default     = ["tungstenite"]
+default     = ["tungstenite", "vendored-openssl"]
+vendored-openssl = ["str0m?/vendored"]
 tungstenite = ["dep:tokio-tungstenite", "dep:futures-util"]
 sfu         = ["dep:dashmap", "dep:str0m", "dep:bytes", "dep:socket2"]
 # Unstable: in-process `Room` with its own media pipeline. It does not carry

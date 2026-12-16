@@ -67,6 +67,13 @@ seameet is a single crate. Its public API is the crate root: `SeaMeetServer` and
 
 ## Usage
 
+**Build requirements.** With default features, `sfu` compiles OpenSSL from source (through str0m), so the build machine needs a C compiler, `perl` and `make`. Without the `vendored-openssl` feature it links the system OpenSSL instead and needs `pkg-config` and the OpenSSL headers (`libssl-dev` on Debian). `sfu` pulls about 114 crates and `recording-s3` about 213; the quick start below gives a 34 MB debug binary.
+
+```toml
+# System OpenSSL instead of a vendored build
+seameet = { version = "0.1", default-features = false, features = ["tungstenite", "sfu"] }
+```
+
 ### SFU server
 
 For production use, `SeaMeetServer` wraps the SFU into a ready-to-run server with a builder API. It handles WebSocket listener setup, UDP binding, and connection lifecycle automatically.
@@ -504,6 +511,7 @@ The `seameet` crate uses feature flags to keep the dependency tree lean:
 | Flag          | Default | What it enables                                       |
 | ------------- | ------- | ----------------------------------------------------- |
 | `tungstenite` | yes     | WebSocket signaling transport via `tokio-tungstenite` |
+| `vendored-openssl` | yes | With `sfu` or `room`: compiles OpenSSL from source for the DTLS of str0m. Turn default features off to link the system OpenSSL instead |
 | `sfu`         | no      | `SeaMeetServer`, its builder and the signaling engine (without `tungstenite` there is no listener: embed it through `connection_handler()`) |
 | `opus-ffi`    | no      | **Unstable.** Native Opus encoder/decoder through FFI bindings for the `Room` API (implies `room`) |
 | `room`        | no      | **Unstable.** Experimental in-process `Room` API and its media pipeline (`pipeline`, `rtp` modules); hidden from the docs, no semver guarantee |
