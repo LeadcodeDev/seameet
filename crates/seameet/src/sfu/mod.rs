@@ -415,10 +415,7 @@ impl SignalingHooks for SfuServer {
                 // First offer — build Rtc with shared socket address.
                 let local_addr: SocketAddr = (self.host_ip, self.udp_local_addr.port()).into();
 
-                let bwe = self
-                    .config_bwe_kbps()
-                    .map(Bitrate::kbps)
-                    .unwrap_or(Bitrate::kbps(8_000));
+                let bwe = self.config_bwe_kbps().map(Bitrate::kbps);
 
                 let mut rtc = sfu_rtc_config(bwe).build();
 
@@ -939,11 +936,11 @@ impl SfuServer {
 /// `Rtc` configuration for one participant. A single video codec (VP8) is
 /// enabled: forwarded RTP is relabelled with the receiver's payload type,
 /// which is only correct when sender and receiver use the same codec.
-fn sfu_rtc_config(bwe: Bitrate) -> RtcConfig {
+fn sfu_rtc_config(bwe: Option<Bitrate>) -> RtcConfig {
     let mut config = RtcConfig::new()
         .set_rtp_mode(true)
         .enable_raw_packets(true)
-        .enable_bwe(Some(bwe));
+        .enable_bwe(bwe);
     let cc = config.codec_config();
     cc.enable_h264(false);
     cc.enable_vp9(false);
@@ -2752,6 +2749,15 @@ mod tests {
     }
 
     #[test]
+    fn bandwidth_estimation_and_its_pacer_are_off_unless_configured() {
+        assert_eq!(sfu_rtc_config(None).bwe_initial_bitrate(), None);
+        assert_eq!(
+            sfu_rtc_config(Some(Bitrate::kbps(20_000))).bwe_initial_bitrate(),
+            Some(Bitrate::kbps(20_000))
+        );
+    }
+
+    #[test]
     fn test_sfu_answers_with_vp8_only() {
         use str0m::media::{Direction, MediaKind};
         let mut browser = RtcConfig::new().build();
@@ -2760,7 +2766,7 @@ mod tests {
         let (offer, _pending) = changes.apply().unwrap();
         assert!(offer.to_sdp_string().contains("VP9"));
 
-        let mut sfu = sfu_rtc_config(Bitrate::kbps(1_000)).build();
+        let mut sfu = sfu_rtc_config(Some(Bitrate::kbps(1_000))).build();
         let answer = sfu.sdp_api().accept_offer(offer).unwrap().to_sdp_string();
 
         assert!(answer.contains("VP8/90000"));
@@ -2776,7 +2782,7 @@ mod tests {
         changes.add_media(MediaKind::Audio, Direction::SendRecv, None, None);
         let (offer, _pending) = changes.apply().unwrap();
 
-        let mut sfu = sfu_rtc_config(Bitrate::kbps(1_000)).build();
+        let mut sfu = sfu_rtc_config(Some(Bitrate::kbps(1_000))).build();
         let answer = sfu.sdp_api().accept_offer(offer).unwrap().to_sdp_string();
         let ufrag = sfu.direct_api().local_ice_credentials().ufrag;
 

@@ -41,6 +41,10 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Breaking
 
+- Bandwidth estimation is off unless `bwe_kbps` is set, so `bwe_update` is
+  no longer sent by default. With it on at the former default of 8,000
+  kbit/s, str0m paced video at 8.8 Mbit/s per receiver and video fell up to
+  1.7 s behind audio above that rate.
 - `ws_listener::MAX_MESSAGE_SIZE` (64 KiB) is replaced by
   `DEFAULT_MAX_MESSAGE_SIZE` (256 KiB), set with
   `SeaMeetServerBuilder::max_message_size` or

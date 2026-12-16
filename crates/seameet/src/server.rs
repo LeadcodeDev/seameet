@@ -482,6 +482,12 @@ impl SeaMeetServerBuilder {
         self
     }
 
+    /// Enables send-side bandwidth estimation, starting at `kbps`, and the
+    /// `bwe_update` message that reports the estimate to each participant.
+    /// Off by default. While it is on, str0m paces the video sent to each
+    /// receiver at 1.1 times this rate, so video beyond it queues and falls
+    /// behind audio: with 800 kbit/s per sender, `8000` holds up to about 11
+    /// senders per receiver.
     pub fn bwe_kbps(mut self, kbps: u32) -> Self {
         self.bwe_kbps = Some(kbps);
         self
