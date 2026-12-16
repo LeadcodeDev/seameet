@@ -226,6 +226,7 @@ pub(crate) fn recording_manifest(recording_id: RecordingId) -> Manifest {
         tracks_capped: false,
         tracks: Vec::new(),
         events: Vec::new(),
+        lease: None,
     }
 }
 

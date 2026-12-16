@@ -132,9 +132,10 @@ impl<S: RecordingSink> Controller<S> {
             Command::Delete { id, reply } => self.delete(id, reply),
             Command::Recover { reply } => {
                 let sink = Arc::clone(&self.ctx.sink);
+                let instance = self.ctx.instance;
                 let commands = self.ctx.commands.clone();
                 tokio::spawn(async move {
-                    let pass = recovery::pass(&*sink, &commands, SystemTime::now()).await;
+                    let pass = recovery::pass(&*sink, instance, &commands, SystemTime::now()).await;
                     let _ = reply.send(pass.map_err(RecordingError::from));
                 });
             }
@@ -296,10 +297,12 @@ impl<S: RecordingSink> Controller<S> {
             return;
         };
         let sink = Arc::clone(&self.ctx.sink);
+        let instance = self.ctx.instance;
         let commands = self.ctx.commands.clone();
         let target = key.clone();
         tokio::spawn(async move {
-            let job = tokio::spawn(async move { finalize_from_key(&*sink, &target).await });
+            let job =
+                tokio::spawn(async move { finalize_from_key(&*sink, instance, &target).await });
             let result = match job.await {
                 Ok(result) => result.map_err(RecordingError::from),
                 Err(_) => Err(RecordingError::Stopped),

@@ -55,6 +55,10 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Breaking
 
+- Recording: finalisation fails with `FinalizeError::MissingChunk` when a chunk
+  the manifest lists is gone, instead of filling it with silence; the chunks
+  are kept and the manifest stays retryable. `Manifest` has a new `lease`
+  field and `FinalizeError` new variants `Leased` and `MissingChunk`.
 - `SeaMeetServerBuilder::on_authenticate` takes a closure of `AuthRequest`
   (room, token, client address) instead of `(room, token)`, and
   `SignalingHooks::on_authenticate` gains a `&ConnectionContext`.
@@ -128,6 +132,11 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Recording: two server processes sharing one sink no longer finalise the
+  same recording. A recorder or finaliser writes a lease (`Manifest::lease`,
+  renewed every 30 s) that recovery and finalisation respect until it
+  expires. Without conditional writes, two processes that read an expired
+  lease at the same moment can still both take it.
 - A video packet dropped at a receiver's full queue now requests a keyframe
   from its source, at most once per second per receiver and source.
 - A persistent `accept` error (such as `EMFILE`) pauses the listener for

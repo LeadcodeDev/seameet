@@ -24,13 +24,14 @@ use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot, RwLock};
 use tokio::time::sleep;
 use tracing::{error, warn};
+use uuid::Uuid;
 
 pub use finalize::FinalizeError;
 pub use fs::{FsSink, FsWriter};
 pub use key::ObjectKey;
 pub use manifest::{
-    Chunk, Event, EventKind, Gap, Manifest, ManifestStatus, Presence, RecorderInfo, Segment, Track,
-    TrackStatus,
+    Chunk, Event, EventKind, Gap, Lease, Manifest, ManifestStatus, Presence, RecorderInfo, Segment,
+    Track, TrackStatus,
 };
 #[cfg(feature = "recording-s3")]
 pub use s3::{S3Sink, S3SinkConfig, S3Writer};
@@ -240,6 +241,7 @@ pub(crate) fn spawn<S: RecordingSink>(sink: S, deps: RecorderDeps) -> Recordings
     };
     let ctx = Arc::new(Context {
         sink: Arc::new(sink),
+        instance: Uuid::new_v4(),
         state: deps.state,
         apps: deps.apps,
         taps: deps.taps,

@@ -1,8 +1,11 @@
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
+use super::finalize::parse_rfc3339_millis;
 use super::key::ObjectKey;
+use super::recovery::RECOVERY_QUIET;
 use crate::domain::{ParticipantId, RecordingId, Role};
 use crate::RecordingStopReason;
 
@@ -12,6 +15,32 @@ fn is_false(v: &bool) -> bool {
 
 fn is_zero(v: &u64) -> bool {
     *v == 0
+}
+
+pub(crate) const LEASE_TTL: Duration = RECOVERY_QUIET;
+
+/// Claim of one server process on an unfinished recording, until `expires_at`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Lease {
+    /// Instance id of the process holding the lease.
+    pub owner: Uuid,
+    /// RFC 3339 UTC expiry with milliseconds.
+    pub expires_at: String,
+}
+
+impl Lease {
+    pub(crate) fn new(owner: Uuid, now: SystemTime) -> Self {
+        Self {
+            owner,
+            expires_at: rfc3339_millis(now + LEASE_TTL),
+        }
+    }
+
+    pub(crate) fn blocks(&self, instance: Uuid, now: SystemTime) -> bool {
+        self.owner != instance
+            && parse_rfc3339_millis(&self.expires_at).is_some_and(|expires| now < expires)
+    }
 }
 
 /// Recording manifest stored as `{rid}/manifest.json`.
@@ -53,6 +82,9 @@ pub struct Manifest {
     pub tracks: Vec<Track>,
     /// Room events relative to the recording start.
     pub events: Vec<Event>,
+    /// Process currently recording or finalising, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease: Option<Lease>,
 }
 
 /// Identity of the recorder app.
@@ -263,6 +295,7 @@ mod tests {
             tracks_capped: false,
             tracks: Vec::new(),
             events: Vec::new(),
+            lease: None,
         }
     }
 
@@ -286,6 +319,17 @@ mod tests {
             undecryptable: Vec::new(),
             segments: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_manifest_without_lease_still_parses() {
+        let mut value = serde_json::to_value(base(ManifestStatus::Recording)).expect("ser");
+        assert!(!value.as_object().expect("obj").contains_key("lease"));
+        let parsed: Manifest = serde_json::from_value(value.clone()).expect("de");
+        assert_eq!(parsed.lease, None);
+        value["lease"] = json!({"owner": Uuid::from_u128(7).to_string(), "expires_at": "2025-12-01T12:02:00.000Z"});
+        let leased: Manifest = serde_json::from_value(value).expect("de");
+        assert_eq!(leased.lease.expect("lease").owner, Uuid::from_u128(7));
     }
 
     #[test]

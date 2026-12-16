@@ -207,6 +207,7 @@ let manifest = server.finalize_recording(&format!("{id}/manifest.json")).await?;
 
 - **Start and stop.** From Rust with `start_recording` / `stop_recording` (or the `recordings()` handle, usable after `run()`), or from a client with the host-only `start_recording` / `stop_recording` messages. A member gets a 403 and a server without a sink answers 501. A recording stops by itself when the last participant leaves.
 - **Clients.** All participants receive `recording_started` and `recording_stopped { reason: stopped | room_closed | failed }`; late joiners see `room_status.recording`. Hosts get `recording:` errors: 409 already recording, 404 not recording, 424 when a participant's audio cannot be decrypted after 10 s, 507 when storage fails.
+- **Shared storage.** Each unfinished manifest carries a lease (`lease.owner`, `lease.expires_at`) renewed every 30 s, and recovery or finalisation by another process leaves it alone until it expires; without conditional writes in the sink, two processes reading an expired lease at the same instant can both take it.
 - **Events.** `ServerEvent::RecordingStarted`, `RecordingFinished` and `RecordingFailed` carry the recording id, the room and the manifest key.
 - **Storage.** Use `FsSink` (a directory), `S3Sink` (an S3-compatible bucket, feature `recording-s3`), or implement `RecordingSink` for another store: `put`, `get` and `create` are required; listing and deletion default to `SinkError::Unsupported`, which turns off recovery, listing and deletion of recordings for that sink. Keys are relative to the sink root:
 
