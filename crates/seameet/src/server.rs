@@ -836,6 +836,10 @@ impl SeaMeetServerBuilder {
         #[cfg(feature = "recording")]
         let taps = sfu.taps();
         let state = sfu.signaling_state();
+        drop(crate::signaling::engine::spawn_room_status_coalescer(
+            &state,
+            crate::signaling::engine::ROOM_STATUS_WINDOW,
+        ));
         state.write().await.set_max_rooms(self.max_rooms);
         if self.require_e2ee {
             state.write().await.set_e2ee_required(true);

@@ -347,7 +347,15 @@ pub struct SignalingState {
     max_rooms: Option<usize>,
     /// Where host recording requests go. `None` when the server does not record.
     pub(super) recording_requests: Option<mpsc::Sender<RecordingRequest>>,
+    room_status_queue: Option<RoomStatusQueue>,
 }
+
+pub(crate) struct RoomStatusQueue {
+    pending: std::sync::Mutex<std::collections::HashSet<String>>,
+    tx: mpsc::UnboundedSender<String>,
+}
+
+pub(crate) const ROOM_STATUS_WINDOW: std::time::Duration = std::time::Duration::from_millis(50);
 
 impl SignalingState {
     /// Creates empty state.
@@ -359,6 +367,7 @@ impl SignalingState {
             e2ee_required: false,
             max_rooms: None,
             recording_requests: None,
+            room_status_queue: None,
         }
     }
 
@@ -835,6 +844,26 @@ impl SignalingHooks for E2eeNoopHooks {
 /// Broadcasts a `room_status` snapshot to ALL members of the room (including the sender).
 /// Requires a write lock already held on `SignalingState`.
 pub fn broadcast_room_status(state: &SignalingState, room_id: &str) {
+    let Some(queue) = &state.room_status_queue else {
+        send_room_status_now(state, room_id);
+        return;
+    };
+    let newly_pending = queue
+        .pending
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(room_id.to_owned());
+    if newly_pending && queue.tx.send(room_id.to_owned()).is_err() {
+        queue
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(room_id);
+        send_room_status_now(state, room_id);
+    }
+}
+
+fn send_room_status_now(state: &SignalingState, room_id: &str) {
     if let Some(room) = state.room(room_id) {
         let msg = SdpMessage::RoomStatus {
             room_id: room_id.to_owned(),
@@ -847,6 +876,45 @@ pub fn broadcast_room_status(state: &SignalingState, room_id: &str) {
             room.broadcast_all(&json);
         }
     }
+}
+
+/// Installs a coalescer: status changes within `window` of the first one
+/// produce a single snapshot. The task holds only a weak reference to the
+/// state, so it ends when the state is dropped and the channel closes.
+/// Must be called while nothing else holds the state lock.
+pub(crate) fn spawn_room_status_coalescer(
+    state: &Arc<RwLock<SignalingState>>,
+    window: std::time::Duration,
+) -> tokio::task::JoinHandle<()> {
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    state
+        .try_write()
+        .expect("state is not locked while the coalescer is installed")
+        .room_status_queue = Some(RoomStatusQueue {
+        pending: std::sync::Mutex::new(std::collections::HashSet::new()),
+        tx,
+    });
+    let weak = Arc::downgrade(state);
+    tokio::spawn(async move {
+        while let Some(room_id) = rx.recv().await {
+            let weak = weak.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(window).await;
+                let Some(state) = weak.upgrade() else {
+                    return;
+                };
+                let st = state.read().await;
+                if let Some(queue) = &st.room_status_queue {
+                    queue
+                        .pending
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&room_id);
+                }
+                send_room_status_now(&st, &room_id);
+            });
+        }
+    })
 }
 
 /// Drops control characters and keeps at most `max_chars` characters.
@@ -1993,6 +2061,110 @@ pub(crate) mod tests {
             }
         }
         assert!(got_403, "overflow joiner must receive a 403 error");
+    }
+
+    fn drain_statuses(out: &mut mpsc::Receiver<String>) -> Vec<(String, Vec<ParticipantStatus>)> {
+        let mut found = Vec::new();
+        while let Ok(raw) = out.try_recv() {
+            if let Ok(SdpMessage::RoomStatus {
+                room_id,
+                participants,
+                ..
+            }) = serde_json::from_str(&raw)
+            {
+                found.push((room_id, participants));
+            }
+        }
+        found
+    }
+
+    fn join_member(st: &mut SignalingState, room: &str) -> (ParticipantId, mpsc::Receiver<String>) {
+        let pid = ParticipantId::random();
+        let (sink, out) = WsSink::channel(OUTBOUND_QUEUE_CAP);
+        st.join(pid, room, sink, None, Role::Member);
+        (pid, out)
+    }
+
+    const TEST_WINDOW: std::time::Duration = std::time::Duration::from_millis(50);
+
+    #[tokio::test(start_paused = true)]
+    async fn a_burst_of_changes_produces_one_room_status_with_the_final_state() {
+        let state = Arc::new(RwLock::new(SignalingState::new()));
+        let _task = spawn_room_status_coalescer(&state, TEST_WINDOW);
+        let (pid, mut out) = {
+            let mut st = state.write().await;
+            join_member(&mut st, "r")
+        };
+        for i in 0..10 {
+            let mut st = state.write().await;
+            if let Some(room) = st.room_mut("r") {
+                room.set_audio_muted(&pid, i % 2 == 0);
+            }
+            broadcast_room_status(&st, "r");
+        }
+        {
+            let mut st = state.write().await;
+            if let Some(room) = st.room_mut("r") {
+                room.set_audio_muted(&pid, true);
+            }
+            broadcast_room_status(&st, "r");
+        }
+        assert!(drain_statuses(&mut out).is_empty());
+        tokio::time::sleep(TEST_WINDOW * 2).await;
+        let statuses = drain_statuses(&mut out);
+        assert_eq!(statuses.len(), 1);
+        assert!(entry(&statuses[0].1, pid).audio_muted);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rooms_flush_independently() {
+        let state = Arc::new(RwLock::new(SignalingState::new()));
+        let _task = spawn_room_status_coalescer(&state, TEST_WINDOW);
+        let (mut out_a, mut out_b) = {
+            let mut st = state.write().await;
+            let (_, out_a) = join_member(&mut st, "a");
+            let (_, out_b) = join_member(&mut st, "b");
+            for _ in 0..3 {
+                broadcast_room_status(&st, "a");
+                broadcast_room_status(&st, "b");
+            }
+            (out_a, out_b)
+        };
+        tokio::time::sleep(TEST_WINDOW * 2).await;
+        let a = drain_statuses(&mut out_a);
+        let b = drain_statuses(&mut out_b);
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].0, "a");
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].0, "b");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_change_after_the_flush_schedules_a_second_broadcast() {
+        let state = Arc::new(RwLock::new(SignalingState::new()));
+        let _task = spawn_room_status_coalescer(&state, TEST_WINDOW);
+        let (_, mut out) = {
+            let mut st = state.write().await;
+            let member = join_member(&mut st, "r");
+            broadcast_room_status(&st, "r");
+            member
+        };
+        tokio::time::sleep(TEST_WINDOW * 2).await;
+        assert_eq!(drain_statuses(&mut out).len(), 1);
+        broadcast_room_status(&*state.read().await, "r");
+        broadcast_room_status(&*state.read().await, "r");
+        tokio::time::sleep(TEST_WINDOW * 2).await;
+        assert_eq!(drain_statuses(&mut out).len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_a_coalescer_every_call_is_immediate() {
+        let mut st = SignalingState::new();
+        let (_, mut out) = join_member(&mut st, "r");
+        for _ in 0..3 {
+            broadcast_room_status(&st, "r");
+        }
+        assert_eq!(drain_statuses(&mut out).len(), 3);
     }
 
     struct ChannelReader(mpsc::UnboundedReceiver<String>);
