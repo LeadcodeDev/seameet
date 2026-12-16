@@ -437,9 +437,9 @@ Environment variables for the server:
 | `HOST_IP`            | auto-detect            | Local IP advertised as the ICE host candidate. The example detects the outbound interface when unset; the library itself never does |
 | `SEAMEET_JWKS_URL`, `SEAMEET_OIDC_ISSUER`, `SEAMEET_OIDC_AUDIENCE` | unset | JWKS (OIDC) mode: RS256 tokens are checked against the keys at the URL, with this issuer and audience. All three are required together; if only some are set the server exits at startup and names the missing ones. The URL must be `https://`; the keys are fetched without following redirects, up to 256 KiB, every 300 s and again (at most every 30 s) when a token names an unknown `kid` |
 | `SEAMEET_PID_NAMESPACE` | built-in UUID      | JWKS mode: UUID v5 namespace used to derive the participant id from the token `sub`           |
-| `SEAMEET_AUTH_TOKEN` | unset                  | Shared-secret mode: the secret is checked on `POST /rooms/:id/participants` and on the WebSocket `Join`. Ignored when JWKS is configured |
+| `SEAMEET_AUTH_TOKEN` | unset                  | Shared-secret mode: the secret is checked on `POST /rooms/:id/participants` and on the WebSocket `Join`. Ignored when JWKS is configured. This secret and `SEAMEET_HOST_TOKEN` must be at least 32 characters. After 5 failed attempts in a minute, an address is refused for a minute on both routes |
 | `SEAMEET_ALLOW_UNAUTHENTICATED` | `false`     | `true` starts the server in open mode, where anyone can join as a member. Refused together with JWKS or `SEAMEET_AUTH_TOKEN`. **With no JWKS, no `SEAMEET_AUTH_TOKEN` and this unset, the server exits at startup** |
-| `SEAMEET_HOST_TOKEN` | unset                  | Shared-secret and open modes: a participant who presents this secret joins as host. Must differ from `SEAMEET_AUTH_TOKEN`; refused with JWKS. When unset, nobody is host |
+| `SEAMEET_HOST_TOKEN` | unset                  | Shared-secret and open modes: a participant who presents this secret joins as host. Must differ from `SEAMEET_AUTH_TOKEN`; refused with JWKS. When unset, nobody is host. In open mode a wrong host token is refused instead of admitted as member |
 | `SEAMEET_SYSTEM_IDENTITY_KEY` | generated at start | Secret key (64 hexadecimal characters, for example from `openssl rand -hex 32`) that signs the announcements of server apps such as the recorder. The server logs its fingerprint at startup; build the frontend with that value in `VITE_APP_IDENTITY_FINGERPRINT`. When unset the fingerprint changes at every start and cannot be pinned |
 | `SEAMEET_RECORDING_SHUTDOWN_GRACE_SECS` | `30` | Seconds given to recordings to stop and finalise after SIGTERM, apart from the 5 s given to connections. Set it below the orchestrator's termination grace period |
 | `SEAMEET_ALLOWED_ORIGINS` | local dev origins | Comma-separated browser origins allowed by CORS on the HTTP API (ports 3000 and 5173 on localhost by default) |
@@ -460,8 +460,9 @@ The token is sent as `Authorization: Bearer <token>` on `POST /rooms/:id/partici
 **Host secret.** `SEAMEET_HOST_TOKEN` is one secret for the whole server: whoever holds it is host of every room they join, and several holders can be host of the same room. Use a long random value and give it only to people allowed to record. When one host per room matters, use JWKS, where the token names the room. The demo frontend takes its token from the URL fragment, which the browser does not send to the web server:
 
 ```bash
-SEAMEET_ALLOW_UNAUTHENTICATED=true SEAMEET_HOST_TOKEN=change-me cargo run -p meet
-# host:    http://localhost:5173/#token=change-me
+export SEAMEET_HOST_TOKEN=$(openssl rand -hex 32)
+SEAMEET_ALLOW_UNAUTHENTICATED=true cargo run -p meet
+# host:    http://localhost:5173/#token=$SEAMEET_HOST_TOKEN
 # members: http://localhost:5173/
 ```
 

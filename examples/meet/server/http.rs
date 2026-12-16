@@ -1,6 +1,8 @@
+use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Instant;
 
-use axum::extract::{Path, State};
+use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -15,6 +17,7 @@ use uuid::Uuid;
 
 const MAX_ROOM_ID_LEN: usize = 64;
 const MAX_DISPLAY_NAME_LEN: usize = 64;
+pub const TOO_MANY_ATTEMPTS: &str = "too many failed attempts, retry later";
 
 /// Authentication contract for the HTTP layer. Integrators implement this
 /// to plug their own remote auth provider (e.g. JWT validation against a
@@ -55,6 +58,9 @@ pub struct AppState {
     /// answers 503 so that a load balancer stops sending new clients while
     /// connections drain and recordings finalise.
     pub shutdown: Option<ShutdownHandle>,
+    /// Failed authentications per client address, shared with the
+    /// WebSocket `join`.
+    pub failures: Arc<crate::throttle::AuthFailures>,
 }
 
 async fn healthz(State(state): State<AppState>) -> StatusCode {
@@ -121,6 +127,7 @@ pub fn router(state: AppState) -> Router {
 /// there. The HTTP layer no longer issues its own session token.
 async fn create_participant(
     State(state): State<AppState>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
     Path(room_id): Path<String>,
     headers: HeaderMap,
     Json(body): Json<CreateParticipantBody>,
@@ -149,9 +156,24 @@ async fn create_participant(
         .and_then(|s| s.strip_prefix("Bearer ").map(str::trim))
         .filter(|s| !s.is_empty());
 
+    let ip = connect_info.map(|ConnectInfo(addr)| addr.ip());
+    let now = Instant::now();
+    if ip.is_some_and(|ip| !state.failures.allows(ip, now)) {
+        return error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_attempts",
+            TOO_MANY_ATTEMPTS,
+        );
+    }
     let outcome = state
         .auth
         .authorize(bearer, &room_id, display_name.as_deref());
+    if let Some(ip) = ip {
+        match outcome {
+            AuthOutcome::Rejected(_) => state.failures.failed(ip, now),
+            _ => state.failures.succeeded(ip),
+        }
+    }
     let pid = match outcome {
         AuthOutcome::Authenticated { identity, .. } => identity,
         AuthOutcome::Anonymous { .. } => ParticipantId::new(Uuid::new_v4()),
@@ -247,6 +269,7 @@ mod tests {
             auth: Arc::new(Fixed(AuthOutcome::Anonymous { role: Role::Member })),
             allowed_origins: parse_allowed_origins("https://meet.example.com"),
             shutdown: None,
+            failures: Arc::default(),
         });
         let request = axum::http::Request::builder()
             .method(Method::OPTIONS)
@@ -295,12 +318,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repeated_failures_from_one_address_get_429() {
+        use axum::extract::connect_info::MockConnectInfo;
+        use tower::ServiceExt;
+        let app = router(AppState {
+            auth: Arc::new(Fixed(AuthOutcome::Rejected("no".to_owned()))),
+            allowed_origins: Vec::new(),
+            shutdown: None,
+            failures: Arc::default(),
+        })
+        .layer(MockConnectInfo(SocketAddr::from(([192, 0, 2, 9], 4000))));
+        let attempt = |app: Router| async move {
+            let request = axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/rooms/r/participants")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer guess")
+                .body(axum::body::Body::from("{}"))
+                .unwrap();
+            app.oneshot(request).await.unwrap().status()
+        };
+        for _ in 0..crate::throttle::MAX_FAILURES {
+            assert_eq!(attempt(app.clone()).await, StatusCode::UNAUTHORIZED);
+        }
+        assert_eq!(attempt(app).await, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
     async fn healthz_returns_ok() {
         use tower::ServiceExt;
         let app = router(AppState {
             auth: Arc::new(Fixed(AuthOutcome::Rejected("no".to_owned()))),
             allowed_origins: Vec::new(),
             shutdown: None,
+            failures: Arc::default(),
         });
         let request = axum::http::Request::builder()
             .method(Method::GET)
@@ -327,6 +378,7 @@ mod tests {
             auth: Arc::new(Fixed(AuthOutcome::Rejected("no".to_owned()))),
             allowed_origins: Vec::new(),
             shutdown: Some(shutdown.clone()),
+            failures: Arc::default(),
         });
         let status = |app: Router| async move {
             let request = axum::http::Request::builder()

@@ -1,6 +1,7 @@
 mod auth_jwks;
 mod config;
 mod http;
+mod throttle;
 
 use std::collections::HashMap;
 use std::env::{var, VarError};
@@ -21,8 +22,9 @@ use crate::auth_jwks::JwksAuth;
 use crate::config::{auth_config, recording_shutdown_grace, system_identity_secret, AuthConfig};
 use crate::http::{
     authorize_join, parse_allowed_origins, router, AppState, AuthOutcome, AuthProvider,
-    DEFAULT_ALLOWED_ORIGINS,
+    DEFAULT_ALLOWED_ORIGINS, TOO_MANY_ATTEMPTS,
 };
+use crate::throttle::AuthFailures;
 
 const JWKS_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 
@@ -43,9 +45,12 @@ impl AuthProvider for OpenAuth {
         _room_id: &str,
         _display_name: Option<&str>,
     ) -> AuthOutcome {
-        let host = bearer.is_some_and(|token| is_host_token(self.host_token.as_deref(), token));
-        AuthOutcome::Anonymous {
-            role: if host { Role::Host } else { Role::Member },
+        match (bearer.filter(|t| !t.is_empty()), self.host_token.as_deref()) {
+            (Some(token), Some(_)) if is_host_token(self.host_token.as_deref(), token) => {
+                AuthOutcome::Anonymous { role: Role::Host }
+            }
+            (Some(_), Some(_)) => AuthOutcome::Rejected("invalid token".to_owned()),
+            _ => AuthOutcome::Anonymous { role: Role::Member },
         }
     }
 }
@@ -266,8 +271,24 @@ async fn main() -> ExitCode {
     // route. With JWKS, the participant id must be the one derived from the
     // token's `sub`.
     let ws_auth = Arc::clone(&auth);
+    let failures = Arc::new(AuthFailures::default());
+    let ws_failures = Arc::clone(&failures);
     builder = builder.on_authenticate(move |req| {
-        let result = authorize_join(ws_auth.as_ref(), &req.room_id, req.token.as_deref());
+        let ip = req.remote_addr.map(|addr| addr.ip());
+        let now = Instant::now();
+        let result = match ip {
+            Some(ip) if !ws_failures.allows(ip, now) => Err(TOO_MANY_ATTEMPTS.to_owned()),
+            _ => {
+                let result = authorize_join(ws_auth.as_ref(), &req.room_id, req.token.as_deref());
+                if let Some(ip) = ip {
+                    match &result {
+                        Ok(_) => ws_failures.succeeded(ip),
+                        Err(_) => ws_failures.failed(ip, now),
+                    }
+                }
+                result
+            }
+        };
         async move { result }
     });
 
@@ -350,11 +371,13 @@ async fn main() -> ExitCode {
         auth: auth.clone(),
         allowed_origins: parse_allowed_origins(&origins),
         shutdown: Some(server.shutdown_handle()),
+        failures,
     });
     let listener = tokio::net::TcpListener::bind(http_addr)
         .await
         .expect("HTTP bind");
     let http_handle = tokio::spawn(async move {
+        let app = app.into_make_service_with_connect_info::<SocketAddr>();
         if let Err(e) = axum::serve(listener, app).await {
             warn!(error = %e, "HTTP server stopped");
         }
@@ -504,8 +527,12 @@ mod tests {
             host_token: Some("h0st".to_owned()),
         };
         assert_eq!(auth.authorize(Some("h0st"), "r", None), HOST);
-        assert_eq!(auth.authorize(Some("h0sT"), "r", None), MEMBER);
+        assert!(matches!(
+            auth.authorize(Some("h0sT"), "r", None),
+            AuthOutcome::Rejected(_)
+        ));
         assert_eq!(auth.authorize(None, "r", None), MEMBER);
+        assert_eq!(auth.authorize(Some(""), "r", None), MEMBER);
     }
 
     #[test]
