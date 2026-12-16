@@ -112,9 +112,8 @@ async fn main() {
             println!("{event:?}");
             // ServerEvent::PeerConnected { participant, room_id }
             // ServerEvent::RoomCreated { room_id }
-            // ServerEvent::AuthRejected { participant, room_id, reason }
-            // ServerEvent::RateLimited { participant }
             // ...
+            // AuthRejected and RateLimited come on server.rejection_events().
         }
     });
 
@@ -385,10 +384,10 @@ Use this list before exposing seameet to anyone outside your local machine.
 - [ ] **TLS termination upstream.** seameet listens in plain `ws://`. Put nginx, Caddy, or your cloud load balancer in front and serve `wss://`. Forward the original client IP via `X-Forwarded-For` for your auth/rate-limit logic.
 - [ ] **CORS & origin validation.** Restrict the WebSocket Origin header at the reverse proxy.
 - [ ] **Message size.** seameet rejects WebSocket messages over 256 KiB (`max_message_size`) with error 413 and close code 1009, caps chat content at 8 KiB once escaped as JSON and closes connections whose outbound queue overflows; cap request sizes at the proxy as well.
-- [ ] **Audit trail.** Subscribe to `server.events()` and ship the stream to your log aggregator. Track `AuthRejected`, `RateLimited`, `PeerConnected`, `RoomCreated`/`Destroyed` at minimum.
+- [ ] **Audit trail.** Subscribe to `server.events()` and `server.rejection_events()` and ship both streams to your log aggregator. Track `AuthRejected`, `RateLimited` (on `rejection_events()`), `PeerConnected`, `RoomCreated`/`Destroyed` at minimum.
 - [ ] **Logging hygiene.** Set `RUST_LOG` to `info` or higher in production. Tokens may appear in `warn`-level logs when rejected; redact them in your log pipeline if you cannot lower the level.
 - [ ] **Public IP / NAT.** Call `host_ip(...)` and, behind NAT, `public_ip(...)` on the builder, or ICE will fail for remote peers. The library reads no environment variable; the example maps `HOST_IP` and `PUBLIC_IP` to these calls.
-- [ ] **Resource ceilings.** seameet enforces per-room limits (`max_room_members`, `max_chat_history`) and a global one on the number of rooms (`max_rooms`, unset by default); set `max_rooms` to what the host can carry.
+- [ ] **Resource ceilings.** seameet enforces per-room limits (`max_room_members`, `max_chat_history`) and a global one on the number of rooms (`max_rooms`, unset by default); set `max_rooms` to what the host can carry. The listener allows 128 connections per IP address (`max_connections_per_ip`); behind a reverse proxy every connection has the proxy's address, so limit per client at the proxy and pass `None`.
 - [ ] **E2EE on by default** for end-user-facing deployments, as the example does.
 - [ ] **Safety-number UX.** Decide whether your users need to verify safety numbers and surface them prominently if so.
 

@@ -155,6 +155,7 @@ pub(crate) struct ClosureHooks<H: SignalingHooks> {
     rate_limit: Option<RateLimit>,
     event_tx: broadcast::Sender<ServerEvent>,
     message_tx: broadcast::Sender<ServerEvent>,
+    rejection_tx: broadcast::Sender<ServerEvent>,
     max_room_members: Option<usize>,
     max_chat_history: Option<usize>,
     max_room_id_len: Option<usize>,
@@ -194,7 +195,7 @@ impl<H: SignalingHooks> SignalingHooks for ClosureHooks<H> {
         };
 
         if let Err(ref reason) = result {
-            let _ = self.event_tx.send(ServerEvent::AuthRejected {
+            let _ = self.rejection_tx.send(ServerEvent::AuthRejected {
                 participant,
                 room_id: room_id.to_owned(),
                 reason: reason.clone(),
@@ -219,7 +220,7 @@ impl<H: SignalingHooks> SignalingHooks for ClosureHooks<H> {
 
         if !allowed {
             let _ = self
-                .event_tx
+                .rejection_tx
                 .send(ServerEvent::RateLimited { participant: pid });
         }
 
@@ -349,6 +350,7 @@ pub struct SeaMeetServerBuilder {
     rate_check_timeout: std::time::Duration,
     listener: bool,
     max_connections: usize,
+    max_connections_per_ip: Option<usize>,
     max_message_size: usize,
     shutdown_grace: std::time::Duration,
     #[cfg(feature = "recording")]
@@ -389,6 +391,9 @@ impl SeaMeetServerBuilder {
             rate_check_timeout: DEFAULT_RATE_CHECK_TIMEOUT,
             listener: true,
             max_connections: crate::signaling::ws_listener::DEFAULT_MAX_CONNECTIONS,
+            max_connections_per_ip: Some(
+                crate::signaling::ws_listener::DEFAULT_MAX_CONNECTIONS_PER_IP,
+            ),
             max_message_size: crate::signaling::ws_listener::DEFAULT_MAX_MESSAGE_SIZE,
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             #[cfg(feature = "recording")]
@@ -411,6 +416,15 @@ impl SeaMeetServerBuilder {
     /// Default: 10 000.
     pub fn max_connections(mut self, max: usize) -> Self {
         self.max_connections = max;
+        self
+    }
+
+    /// Caps connections open at once from one IP address on the listener;
+    /// `None` removes the cap. Default: 128. Behind a reverse proxy every
+    /// connection has the proxy's address: limit per client at the proxy and
+    /// pass `None`.
+    pub fn max_connections_per_ip(mut self, max: Option<usize>) -> Self {
+        self.max_connections_per_ip = max;
         self
     }
 
@@ -678,6 +692,11 @@ impl SeaMeetServerBuilder {
         if self.max_connections == 0 {
             return invalid("max_connections must be at least 1");
         }
+        if self.max_connections_per_ip == Some(0) {
+            return invalid(
+                "max_connections_per_ip must be at least 1; pass None to remove the cap",
+            );
+        }
         if self.max_message_size == 0 {
             return invalid("max_message_size must be at least 1");
         }
@@ -745,6 +764,7 @@ impl SeaMeetServerBuilder {
                 WsListener::bind(&self.ws_addr)
                     .await?
                     .with_max_connections(self.max_connections)
+                    .with_max_connections_per_ip(self.max_connections_per_ip)
                     .with_max_message_size(self.max_message_size),
             )
         } else {
@@ -763,6 +783,7 @@ impl SeaMeetServerBuilder {
 
         let (event_tx, _) = broadcast::channel::<ServerEvent>(self.event_capacity);
         let (message_tx, _) = broadcast::channel::<ServerEvent>(self.event_capacity);
+        let (rejection_tx, _) = broadcast::channel::<ServerEvent>(self.event_capacity);
 
         let hooks = Arc::new(ClosureHooks {
             inner: sfu,
@@ -771,6 +792,7 @@ impl SeaMeetServerBuilder {
             rate_limit: self.rate_limit,
             event_tx: event_tx.clone(),
             message_tx: message_tx.clone(),
+            rejection_tx: rejection_tx.clone(),
             max_room_members: self.max_room_members,
             max_chat_history: self.max_chat_history,
             max_room_id_len: self.max_room_id_len,
@@ -820,6 +842,7 @@ impl SeaMeetServerBuilder {
             recording_shutdown_grace: self.recording_shutdown_grace,
             event_tx,
             message_tx,
+            rejection_tx,
             udp_port,
             room_control,
             #[cfg(feature = "system-apps")]
@@ -840,6 +863,7 @@ pub struct SeaMeetServer {
     recording_shutdown_grace: std::time::Duration,
     event_tx: broadcast::Sender<ServerEvent>,
     message_tx: broadcast::Sender<ServerEvent>,
+    rejection_tx: broadcast::Sender<ServerEvent>,
     udp_port: u16,
     room_control: RoomControl,
     #[cfg(feature = "system-apps")]
@@ -857,7 +881,8 @@ impl SeaMeetServer {
     ///
     /// A receiver that falls more than `event_capacity` events behind loses
     /// the oldest ones. [`ServerEvent::MessageReceived`] is not sent here:
-    /// see [`Self::message_events`].
+    /// see [`Self::message_events`]; neither are [`ServerEvent::AuthRejected`]
+    /// and [`ServerEvent::RateLimited`]: see [`Self::rejection_events`].
     pub fn events(&self) -> broadcast::Receiver<ServerEvent> {
         self.event_tx.subscribe()
     }
@@ -867,6 +892,14 @@ impl SeaMeetServer {
     /// lifecycle events out of [`Self::events`].
     pub fn message_events(&self) -> broadcast::Receiver<ServerEvent> {
         self.message_tx.subscribe()
+    }
+
+    /// Subscribe to [`ServerEvent::AuthRejected`] and
+    /// [`ServerEvent::RateLimited`]. Their rate is chosen by clients,
+    /// authenticated or not, so they have their own queue and cannot push
+    /// lifecycle and recording events out of [`Self::events`].
+    pub fn rejection_events(&self) -> broadcast::Receiver<ServerEvent> {
+        self.rejection_tx.subscribe()
     }
 
     /// The actual UDP port the SFU is listening on.
@@ -1198,6 +1231,7 @@ pub(crate) mod tests {
             unbound().max_room_id_len(0),
             unbound().max_connections(0),
             unbound().max_message_size(0),
+            unbound().max_connections_per_ip(Some(0)),
             unbound().auth_timeout(Duration::ZERO),
             unbound().rate_check_timeout(Duration::ZERO),
             unbound().rate_limit(Some(RateLimit::new(0, 10))),
@@ -1361,7 +1395,7 @@ pub(crate) mod tests {
             .build()
             .await
             .unwrap();
-        let mut events = server.events();
+        let mut events = server.rejection_events();
 
         assert!(matches!(
             first_join_reply(&server, 7).await,
@@ -1387,7 +1421,7 @@ pub(crate) mod tests {
             .build()
             .await
             .unwrap();
-        let mut events = server.events();
+        let mut events = server.rejection_events();
         let handler = server.connection_handler();
         let (conn, in_tx, mut out_rx) = mock_connection();
         tokio::spawn(async move { handler.handle(conn).await });

@@ -41,6 +41,11 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Breaking
 
+- `ServerEvent::AuthRejected` and `RateLimited` are sent on
+  `SeaMeetServer::rejection_events()` instead of `events()`, so refused
+  joins cannot push lifecycle and recording events out of a slow subscriber.
+- The listener accepts at most 128 connections per IP address by default
+  (`max_connections_per_ip`, `None` removes the cap).
 - Bandwidth estimation is off unless `bwe_kbps` is set, so `bwe_update` is
   no longer sent by default. With it on at the former default of 8,000
   kbit/s, str0m paced video at 8.8 Mbit/s per receiver and video fell up to
@@ -92,6 +97,9 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A persistent `accept` error (such as `EMFILE`) pauses the listener for
+  100 ms instead of spinning, and repeated UDP `recv_from` errors pause the
+  media reader for 50 ms and log once.
 - A message over the size limit gets error 413 and close code 1009 instead
   of a close that looked normal.
 - A connection task that is cancelled or panics removes its member.

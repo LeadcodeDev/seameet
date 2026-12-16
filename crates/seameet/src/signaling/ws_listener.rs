@@ -1,4 +1,6 @@
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::domain::SeaMeetError;
@@ -30,6 +32,12 @@ const ERROR_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Default cap on simultaneously open WebSocket connections.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 10_000;
+
+/// Default cap on simultaneously open WebSocket connections from one IP
+/// address.
+pub const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 128;
+
+const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(100);
 
 /// How long to wait for any frame before treating the connection as dead.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -114,7 +122,68 @@ pub struct WsListener {
     handshakes: JoinSet<Option<IncomingConnection>>,
     handshake_timeout: Duration,
     connections: Arc<Semaphore>,
+    per_address: AddressSlots,
     max_message_size: usize,
+}
+
+#[derive(Clone, Default)]
+struct AddressSlots {
+    open: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    max: Option<usize>,
+}
+
+struct AddressSlot {
+    open: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    ip: IpAddr,
+}
+
+impl AddressSlots {
+    fn new(max: Option<usize>) -> Self {
+        Self {
+            open: Arc::default(),
+            max,
+        }
+    }
+
+    fn try_take(&self, ip: IpAddr) -> Option<AddressSlot> {
+        let mut open = self.open.lock().ok()?;
+        let count = open.entry(ip).or_insert(0);
+        if self.max.is_some_and(|max| *count >= max) {
+            return None;
+        }
+        *count += 1;
+        Some(AddressSlot {
+            open: Arc::clone(&self.open),
+            ip,
+        })
+    }
+
+    #[cfg(test)]
+    fn open_from(&self, ip: IpAddr) -> usize {
+        self.open
+            .lock()
+            .map(|open| open.get(&ip).copied().unwrap_or(0))
+            .unwrap_or(0)
+    }
+}
+
+impl Drop for AddressSlot {
+    fn drop(&mut self) {
+        let Ok(mut open) = self.open.lock() else {
+            return;
+        };
+        if let Some(count) = open.get_mut(&self.ip) {
+            *count -= 1;
+            if *count == 0 {
+                open.remove(&self.ip);
+            }
+        }
+    }
+}
+
+struct ConnectionPermit {
+    _global: OwnedSemaphorePermit,
+    _address: AddressSlot,
 }
 
 impl WsListener {
@@ -126,8 +195,17 @@ impl WsListener {
             handshakes: JoinSet::new(),
             handshake_timeout: HANDSHAKE_TIMEOUT,
             connections: Arc::new(Semaphore::new(DEFAULT_MAX_CONNECTIONS)),
+            per_address: AddressSlots::new(Some(DEFAULT_MAX_CONNECTIONS_PER_IP)),
             max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
         })
+    }
+
+    /// Caps the connections open at once from one IP address; `None` removes
+    /// the cap. Behind a reverse proxy every connection comes from the
+    /// proxy's address: limit per client there and pass `None` here.
+    pub fn with_max_connections_per_ip(mut self, max: Option<usize>) -> Self {
+        self.per_address = AddressSlots::new(max);
+        self
     }
 
     /// Caps the size of a message or frame from a client. A client that
@@ -163,7 +241,7 @@ async fn handshake(
     addr: SocketAddr,
     timeout: Duration,
     max_message_size: usize,
-    permit: OwnedSemaphorePermit,
+    permit: ConnectionPermit,
 ) -> Option<IncomingConnection> {
     let accept =
         tokio_tungstenite::accept_async_with_config(stream, Some(ws_config(max_message_size)));
@@ -267,20 +345,29 @@ impl TransportListener for WsListener {
                 accepted = self.listener.accept() => match accepted {
                     Ok((stream, addr)) => {
                         debug!(%addr, "new TCP connection");
-                        match Arc::clone(&self.connections).try_acquire_owned() {
-                            Ok(permit) => {
-                                self.handshakes.spawn(handshake(
-                                    stream,
-                                    addr,
-                                    self.handshake_timeout,
-                                    self.max_message_size,
-                                    permit,
-                                ));
-                            }
-                            Err(_) => warn!(%addr, "connection limit reached, dropping connection"),
-                        }
+                        let Ok(global) = Arc::clone(&self.connections).try_acquire_owned() else {
+                            warn!(%addr, "connection limit reached, dropping connection");
+                            continue;
+                        };
+                        let Some(address) = self.per_address.try_take(addr.ip()) else {
+                            warn!(%addr, "connection limit for this address reached, dropping connection");
+                            continue;
+                        };
+                        self.handshakes.spawn(handshake(
+                            stream,
+                            addr,
+                            self.handshake_timeout,
+                            self.max_message_size,
+                            ConnectionPermit {
+                                _global: global,
+                                _address: address,
+                            },
+                        ));
                     }
-                    Err(e) => warn!("TCP accept error: {e}"),
+                    Err(e) => {
+                        warn!("TCP accept error: {e}");
+                        tokio::time::sleep(ACCEPT_ERROR_PAUSE).await;
+                    }
                 },
                 Some(done) = self.handshakes.join_next(), if !self.handshakes.is_empty() => {
                     if let Ok(Some(conn)) = done {
@@ -513,6 +600,63 @@ mod tests {
         let result = tokio::time::timeout(Duration::from_millis(500), listener.accept()).await;
         assert!(result.is_err(), "second connection gets no handshake");
         second.abort();
+    }
+
+    #[tokio::test]
+    async fn one_address_cannot_take_every_slot() {
+        let mut listener = WsListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .with_max_connections_per_ip(Some(1));
+        let addr = listener.local_addr().unwrap();
+
+        let first = tokio::spawn(async move {
+            tokio_tungstenite::connect_async(format!("ws://{addr}"))
+                .await
+                .map(|(ws, _)| ws)
+        });
+        let conn = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("first connection is accepted");
+        assert!(conn.is_some());
+        let first_ws = first.await.unwrap().unwrap();
+
+        let second =
+            tokio::spawn(
+                async move { tokio_tungstenite::connect_async(format!("ws://{addr}")).await },
+            );
+        let result = tokio::time::timeout(Duration::from_millis(500), listener.accept()).await;
+        assert!(
+            result.is_err(),
+            "second connection from the address is dropped"
+        );
+        assert!(second.await.unwrap().is_err());
+        assert_eq!(listener.per_address.open_from(addr.ip()), 1);
+
+        drop(first_ws);
+        drop(conn);
+        let freed = async {
+            while listener.per_address.open_from(addr.ip()) != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(2), freed)
+            .await
+            .expect("slot released when the connection ends");
+    }
+
+    #[test]
+    fn address_slots_count_per_ip_and_release_on_drop() {
+        let slots = AddressSlots::new(Some(2));
+        let a = IpAddr::from([10, 0, 0, 1]);
+        let b = IpAddr::from([10, 0, 0, 2]);
+        let first = slots.try_take(a).unwrap();
+        let _second = slots.try_take(a).unwrap();
+        assert!(slots.try_take(a).is_none());
+        assert!(slots.try_take(b).is_some());
+        drop(first);
+        assert!(slots.try_take(a).is_some());
+        assert!(AddressSlots::new(None).try_take(a).is_some());
     }
 
     #[tokio::test]

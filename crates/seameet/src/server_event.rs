@@ -29,11 +29,15 @@ pub enum ServerEvent {
     RoomDestroyed {
         room_id: String,
     },
+    /// A join was refused by the authentication hook. Sent on
+    /// [`super::SeaMeetServer::rejection_events`] only.
     AuthRejected {
         participant: ParticipantId,
         room_id: String,
         reason: String,
     },
+    /// A message was refused by the rate check. Sent on
+    /// [`super::SeaMeetServer::rejection_events`] only.
     RateLimited {
         participant: ParticipantId,
     },

@@ -654,6 +654,7 @@ fn request_slots(ws_tx: &WsSink, room_id: &str, needed_slots: u32) {
 
 // ── UDP reader (single socket, routed per peer) ─────────────────
 
+const RECV_ERROR_PAUSE: Duration = Duration::from_millis(50);
 const SAFETY_PLI_PERIOD: Duration = Duration::from_secs(30);
 const SOURCE_KEYFRAME_RETRY_PERIOD: Duration = Duration::from_millis(250);
 const SOURCE_KEYFRAME_RETRY_WINDOW: Duration = Duration::from_secs(3);
@@ -860,11 +861,21 @@ fn route_datagram(
 pub async fn udp_reader(socket: Arc<UdpSocket>, peers: Peers, routes: RouteTable) {
     let mut buf = vec![0u8; 65535];
     let mut limiter = StunLimiter::default();
+    let mut recv_errors: u32 = 0;
     loop {
         let (n, source) = match socket.recv_from(&mut buf).await {
-            Ok(v) => v,
+            Ok(v) => {
+                recv_errors = 0;
+                v
+            }
             Err(e) => {
-                warn!("UDP recv error: {e}");
+                recv_errors += 1;
+                if recv_errors == 1 {
+                    warn!("UDP recv error: {e}");
+                }
+                if recv_errors > 1 {
+                    tokio::time::sleep(RECV_ERROR_PAUSE).await;
+                }
                 continue;
             }
         };
