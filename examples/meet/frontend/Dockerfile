@@ -1,7 +1,7 @@
 # Build context: examples/meet/frontend
 # docker build -t seameet-frontend examples/meet/frontend
 
-FROM node:24.11.1-alpine3.22 AS build
+FROM node:26.3.0-alpine3.22 AS build
 
 RUN corepack enable && corepack prepare pnpm@10.20.0 --activate
 
