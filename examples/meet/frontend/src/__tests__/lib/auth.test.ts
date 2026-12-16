@@ -7,11 +7,9 @@ describe('auth token', () => {
     window.history.replaceState(null, '', '/')
   })
 
-  it('is a random placeholder when none was given', async () => {
+  it('is empty when none was given, so no token is sent', async () => {
     rememberTokenFromUrl()
-    const first = await getAuthToken()
-    expect(first).toMatch(/^seameet-dev-/)
-    expect(await getAuthToken()).not.toBe(first)
+    expect(await getAuthToken()).toBe('')
   })
 
   it('comes from the URL fragment and outlives navigation', async () => {
