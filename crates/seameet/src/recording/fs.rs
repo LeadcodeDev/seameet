@@ -2,8 +2,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
-use tokio::fs::{self, File};
+use tokio::fs::{self, DirBuilder, File, OpenOptions};
 use tokio::io::AsyncWriteExt;
+use uuid::Uuid;
 
 use super::key::ObjectKey;
 use super::sink::{RecordingSink, SinkError, SinkWriter};
@@ -24,7 +25,7 @@ impl FsSink {
     }
 }
 
-/// Writer that streams into `{dest}.partial` and renames on finish.
+/// Writer that streams into `{dest}.{random}.partial` and renames on finish.
 pub struct FsWriter {
     file: File,
     partial: PathBuf,
@@ -38,10 +39,31 @@ fn backend(e: io::Error) -> SinkError {
 
 const PARTIAL_SUFFIX: &str = ".partial";
 
+const FILE_MODE: u32 = 0o600;
+const DIR_MODE: u32 = 0o700;
+
 fn partial_path(dest: &Path) -> PathBuf {
     let mut name = dest.as_os_str().to_owned();
+    name.push(".");
+    name.push(Uuid::new_v4().simple().to_string());
     name.push(PARTIAL_SUFFIX);
     PathBuf::from(name)
+}
+
+async fn create_dirs(dir: &Path) -> io::Result<()> {
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(DIR_MODE);
+    builder.create(dir).await
+}
+
+async fn create_private_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(FILE_MODE);
+    options.open(path).await
 }
 
 async fn existing_ancestor(dir: &Path) -> Result<Option<PathBuf>, SinkError> {
@@ -64,13 +86,13 @@ async fn open_partial(root: &Path, dest: &Path) -> Result<(File, PathBuf, PathBu
     let stop = match dest.parent() {
         Some(parent) => {
             let existing = existing_ancestor(parent).await?;
-            fs::create_dir_all(parent).await.map_err(backend)?;
+            create_dirs(parent).await.map_err(backend)?;
             sync_stop(root, existing)
         }
         None => root.to_path_buf(),
     };
     let partial = partial_path(dest);
-    let file = File::create(&partial).await.map_err(backend)?;
+    let file = create_private_file(&partial).await.map_err(backend)?;
     Ok((file, partial, stop))
 }
 
@@ -258,8 +280,63 @@ mod tests {
             sink.get(&streamed).await.unwrap(),
             Bytes::from_static(b"ab")
         );
-        assert!(!partial_path(&sink.path(&put)).exists());
-        assert!(!partial_path(&sink.path(&streamed)).exists());
+        for parent in [dir.path().join("r"), dir.path().join("r/tracks")] {
+            let mut names = std::fs::read_dir(parent).unwrap();
+            assert!(!names.any(|e| e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(PARTIAL_SUFFIX)));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn objects_and_directories_are_private_to_the_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("rec");
+        let sink = FsSink::new(&root);
+        let put = ObjectKey::new("r/manifest.json").unwrap();
+        let streamed = ObjectKey::new("r/tracks/a.opus").unwrap();
+        sink.put(&put, Bytes::from_static(b"{}")).await.unwrap();
+        let mut writer = sink.create(&streamed).await.unwrap();
+        writer.write(Bytes::from_static(b"ab")).await.unwrap();
+        writer.finish().await.unwrap();
+        let mode = |p: PathBuf| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(sink.path(&put)), FILE_MODE);
+        assert_eq!(mode(sink.path(&streamed)), FILE_MODE);
+        for d in [root.clone(), root.join("r"), root.join("r/tracks")] {
+            assert_eq!(mode(d.clone()), DIR_MODE, "{}", d.display());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_planted_symlink_at_the_old_partial_name_is_not_followed() {
+        let dir = TempDir::new().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::write(&outside, b"untouched").unwrap();
+        let root = dir.path().join("rec");
+        std::fs::create_dir_all(root.join("r")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("r/manifest.json.partial")).unwrap();
+        let sink = FsSink::new(&root);
+        let key = ObjectKey::new("r/manifest.json").unwrap();
+        sink.put(&key, Bytes::from_static(b"{}")).await.unwrap();
+        assert_eq!(std::fs::read(&outside).unwrap(), b"untouched");
+        assert_eq!(sink.get(&key).await.unwrap(), Bytes::from_static(b"{}"));
+    }
+
+    #[tokio::test]
+    async fn two_writers_on_one_key_get_distinct_partial_files() {
+        let dir = TempDir::new().unwrap();
+        let sink = FsSink::new(dir.path());
+        let key = ObjectKey::new("r/a.opus").unwrap();
+        let first = sink.create(&key).await.unwrap();
+        let second = sink.create(&key).await.unwrap();
+        assert_ne!(first.partial, second.partial);
+        first.abort().await.unwrap();
+        second.abort().await.unwrap();
     }
 
     #[test]

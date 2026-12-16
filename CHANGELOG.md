@@ -114,3 +114,5 @@ adheres to [Semantic Versioning](https://semver.org/).
   and key material longer than 256 bytes is refused.
 - The forwarding path logs a missing slot or stream on state change instead
   of once per packet.
+- `FsSink` creates files with mode 0600 and directories with mode 0700, and
+  writes each object through a new temporary file with a random name.
