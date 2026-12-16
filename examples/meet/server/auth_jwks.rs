@@ -166,6 +166,7 @@ impl JwksAuth {
         let mut validation = Validation::new(Algorithm::RS256);
         validation.set_issuer(&[&self.config.issuer]);
         validation.set_audience(&[&self.config.audience]);
+        validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
         validation.validate_exp = true;
         validation.validate_nbf = true;
 
@@ -466,6 +467,63 @@ mod tests {
         assert!(matches!(
             auth.authorize(Some("not-a-jwt"), "any-room", None),
             AuthOutcome::Rejected(_)
+        ));
+    }
+
+    fn mint_without(claim: &str) -> String {
+        let mut claims = serde_json::json!({
+            "iss": "https://idp.example.com/",
+            "aud": "seameet",
+            "sub": "user-42",
+            "exp": now() + 60,
+            "iat": now(),
+        });
+        if let Some(map) = claims.as_object_mut() {
+            map.remove(claim);
+        }
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some(TEST_KID.to_owned());
+        let key = EncodingKey::from_rsa_pem(TEST_PRIV_PEM).expect("priv pem");
+        encode(&header, &claims, &key).expect("encode")
+    }
+
+    #[tokio::test]
+    async fn rejects_token_without_audience() {
+        let auth = auth_with_pem_key();
+        let token = mint_without("aud");
+        assert!(matches!(
+            auth.authorize(Some(&token), "any-room", None),
+            AuthOutcome::Rejected(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn rejects_token_without_issuer() {
+        let auth = auth_with_pem_key();
+        let token = mint_without("iss");
+        assert!(matches!(
+            auth.authorize(Some(&token), "any-room", None),
+            AuthOutcome::Rejected(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn rejects_token_without_subject() {
+        let auth = auth_with_pem_key();
+        let token = mint_without("sub");
+        assert!(matches!(
+            auth.authorize(Some(&token), "any-room", None),
+            AuthOutcome::Rejected(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn accepts_token_with_every_required_claim() {
+        let auth = auth_with_pem_key();
+        let token = mint_without("none");
+        assert!(matches!(
+            auth.authorize(Some(&token), "any-room", None),
+            AuthOutcome::Authenticated { .. }
         ));
     }
 

@@ -470,7 +470,7 @@ SEAMEET_ALLOW_UNAUTHENTICATED=true SEAMEET_HOST_TOKEN=change-me cargo run -p mee
 
 In shared-secret mode members open the page with `#token=<SEAMEET_AUTH_TOKEN>` in the same way. The token is kept in `sessionStorage` for the tab and removed from the address bar.
 
-**JWT claims.** In JWKS mode the token is an RS256 JWT whose header `kid` names a key of the JWKS document. `exp` is required and must be in the future; `nbf`, when present, must be in the past. `iss` and `aud` are compared with the configured issuer and audience, but a token that omits one of them is not refused for it, so have the identity provider set both. The server reads these claims:
+**JWT claims.** In JWKS mode the token is an RS256 JWT whose header `kid` names a key of the JWKS document. `exp`, `iss`, `aud` and `sub` are required: `exp` must be in the future, `iss` and `aud` must match the configured issuer and audience, and a token missing any of them is refused. `nbf`, when present, must be in the past. The server reads these claims:
 
 | Claim | Required | Meaning |
 | ----- | -------- | ------- |
