@@ -146,7 +146,7 @@ jobs:
         working-directory: examples/meet/frontend
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         with:
           version: 10
       - uses: actions/setup-node@v4
@@ -193,7 +193,7 @@ jobs:
         with:
           shared-key: rust-e2e
           cache-on-failure: true
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         with:
           version: 10
       - uses: actions/setup-node@v4
