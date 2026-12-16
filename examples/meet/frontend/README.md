@@ -78,7 +78,7 @@ The example server records rooms per speaker. A host starts and stops a recordin
 
 | Variable | Meaning | Default |
 |---|---|---|
-| `SEAMEET_RECORDING_DIR` | Filesystem sink root | `recordings` |
+| `SEAMEET_RECORDING_DIR` | Filesystem sink root | `recordings` (`/var/lib/seameet/recordings` in the server image) |
 | `SEAMEET_RECORDING_S3_BUCKET` | S3 bucket (requires `--features s3`) | unset |
 | `SEAMEET_RECORDING_S3_ENDPOINT` | Custom endpoint, for example `http://127.0.0.1:9000` | unset |
 | `SEAMEET_RECORDING_S3_REGION` | Signing region | `us-east-1` |
@@ -98,3 +98,7 @@ SEAMEET_ALLOW_UNAUTHENTICATED=true \
 SEAMEET_HOST_TOKEN=change-me \
 cargo run -p meet --features s3
 ```
+
+## Docker endpoints
+
+Build args `VITE_WS_URL` and `VITE_HTTP_URL` set where the bundle connects (default `wss://<host>:3001` and `https://<host>:3002`); at run time `SEAMEET_CONNECT_SRC` sets the CSP `connect-src` entries. See `deploy/README.md` in the repository root for a setup behind a TLS proxy on port 443.

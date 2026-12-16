@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -61,6 +61,21 @@ pub struct AppState {
     /// Failed authentications per client address, shared with the
     /// WebSocket `join`.
     pub failures: Arc<crate::throttle::AuthFailures>,
+    /// Behind a reverse proxy the peer address is the proxy's: the client
+    /// is the first address of `X-Forwarded-For`.
+    pub behind_proxy: bool,
+}
+
+pub fn client_ip(behind_proxy: bool, headers: &HeaderMap, peer: Option<IpAddr>) -> Option<IpAddr> {
+    if !behind_proxy {
+        return peer;
+    }
+    headers
+        .get("x-forwarded-for")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .and_then(|first| first.trim().parse().ok())
+        .or(peer)
 }
 
 async fn healthz(State(state): State<AppState>) -> StatusCode {
@@ -156,7 +171,8 @@ async fn create_participant(
         .and_then(|s| s.strip_prefix("Bearer ").map(str::trim))
         .filter(|s| !s.is_empty());
 
-    let ip = connect_info.map(|ConnectInfo(addr)| addr.ip());
+    let peer = connect_info.map(|ConnectInfo(addr)| addr.ip());
+    let ip = client_ip(state.behind_proxy, &headers, peer);
     let now = Instant::now();
     if ip.is_some_and(|ip| !state.failures.allows(ip, now)) {
         return error(
@@ -270,6 +286,7 @@ mod tests {
             allowed_origins: parse_allowed_origins("https://meet.example.com"),
             shutdown: None,
             failures: Arc::default(),
+            behind_proxy: false,
         });
         let request = axum::http::Request::builder()
             .method(Method::OPTIONS)
@@ -326,6 +343,7 @@ mod tests {
             allowed_origins: Vec::new(),
             shutdown: None,
             failures: Arc::default(),
+            behind_proxy: false,
         })
         .layer(MockConnectInfo(SocketAddr::from(([192, 0, 2, 9], 4000))));
         let attempt = |app: Router| async move {
@@ -344,6 +362,84 @@ mod tests {
         assert_eq!(attempt(app).await, StatusCode::TOO_MANY_REQUESTS);
     }
 
+    fn forwarded(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", HeaderValue::from_str(value).unwrap());
+        headers
+    }
+
+    #[test]
+    fn client_ip_uses_the_peer_unless_behind_a_proxy() {
+        let peer: IpAddr = "10.0.0.2".parse().unwrap();
+        let headers = forwarded("203.0.113.7");
+        assert_eq!(client_ip(false, &headers, Some(peer)), Some(peer));
+        assert_eq!(
+            client_ip(true, &headers, Some(peer)),
+            Some("203.0.113.7".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn client_ip_takes_the_first_forwarded_address() {
+        let peer: IpAddr = "10.0.0.2".parse().unwrap();
+        assert_eq!(
+            client_ip(true, &forwarded(" 203.0.113.7 , 198.51.100.1"), Some(peer)),
+            Some("203.0.113.7".parse().unwrap())
+        );
+        assert_eq!(
+            client_ip(true, &forwarded("2001:db8::1, 10.0.0.1"), Some(peer)),
+            Some("2001:db8::1".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn client_ip_falls_back_to_the_peer() {
+        let peer: IpAddr = "10.0.0.2".parse().unwrap();
+        assert_eq!(client_ip(true, &HeaderMap::new(), Some(peer)), Some(peer));
+        assert_eq!(
+            client_ip(true, &forwarded("unknown"), Some(peer)),
+            Some(peer)
+        );
+        assert_eq!(client_ip(true, &forwarded(""), Some(peer)), Some(peer));
+        assert_eq!(client_ip(true, &HeaderMap::new(), None), None);
+    }
+
+    #[tokio::test]
+    async fn behind_a_proxy_failures_are_counted_per_forwarded_client() {
+        use axum::extract::connect_info::MockConnectInfo;
+        use tower::ServiceExt;
+        let app = router(AppState {
+            auth: Arc::new(Fixed(AuthOutcome::Rejected("no".to_owned()))),
+            allowed_origins: Vec::new(),
+            shutdown: None,
+            failures: Arc::default(),
+            behind_proxy: true,
+        })
+        .layer(MockConnectInfo(SocketAddr::from(([10, 0, 0, 1], 4000))));
+        let attempt = |app: Router, client: &'static str| async move {
+            let request = axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/rooms/r/participants")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer guess")
+                .header("x-forwarded-for", client)
+                .body(axum::body::Body::from("{}"))
+                .unwrap();
+            app.oneshot(request).await.unwrap().status()
+        };
+        for _ in 0..crate::throttle::MAX_FAILURES {
+            assert_eq!(
+                attempt(app.clone(), "203.0.113.7").await,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        assert_eq!(
+            attempt(app.clone(), "203.0.113.7").await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(attempt(app, "203.0.113.8").await, StatusCode::UNAUTHORIZED);
+    }
+
     #[tokio::test]
     async fn healthz_returns_ok() {
         use tower::ServiceExt;
@@ -352,6 +448,7 @@ mod tests {
             allowed_origins: Vec::new(),
             shutdown: None,
             failures: Arc::default(),
+            behind_proxy: false,
         });
         let request = axum::http::Request::builder()
             .method(Method::GET)
@@ -379,6 +476,7 @@ mod tests {
             allowed_origins: Vec::new(),
             shutdown: Some(shutdown.clone()),
             failures: Arc::default(),
+            behind_proxy: false,
         });
         let status = |app: Router| async move {
             let request = axum::http::Request::builder()

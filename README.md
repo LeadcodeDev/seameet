@@ -434,12 +434,16 @@ docker build -t seameet-frontend examples/meet/frontend
 docker run -p 8080:8080 seameet-frontend
 ```
 
-Both images run as a non-root user. The server image is built with the `s3` feature and checks `GET /healthz` on port 3002, which answers 503 once shutdown has started; recordings go to `/var/lib/meet/recordings` unless `SEAMEET_RECORDING_DIR` is set. The image sets no authentication mode: the container exits at startup unless one is passed, as `SEAMEET_ALLOW_UNAUTHENTICATED=true` does above for a local test.
+Both images run as a non-root user. The server image is built with the `s3` feature and checks `GET /healthz` on port 3002, which answers 503 once shutdown has started; recordings go to `/var/lib/seameet/recordings`, a volume, unless `SEAMEET_RECORDING_DIR` is set. The image sets no authentication mode: the container exits at startup unless one is passed, as `SEAMEET_ALLOW_UNAUTHENTICATED=true` does above for a local test.
+
+For a call on a domain with TLS on port 443 (Caddy, coturn), see [deploy/README.md](deploy/README.md).
 
 Environment variables for the server:
 
 | Variable             | Default                | Description                                                                                  |
 | -------------------- | ---------------------- | -------------------------------------------------------------------------------------------- |
+| `SEAMEET_WS_ADDR`    | `0.0.0.0:3001`         | Address of the WebSocket listener |
+| `SEAMEET_BEHIND_PROXY` | `false`              | `true` when a reverse proxy terminates TLS: removes the per-IP connection cap and keys the HTTP auth throttle on the first address of `X-Forwarded-For` (the proxy must set it, and must be the only way in). WebSocket auth failures are then not throttled per client; limit them at the proxy. Any other value than `true`/`false`/`1`/`0` is a startup error |
 | `UDP_PORT`           | `10000`                | UDP port for RTP media                                                                       |
 | `PUBLIC_IP`          | unset                  | Public IP for ICE candidates (required behind NAT)                                           |
 | `HOST_IP`            | auto-detect            | Local IP advertised as the ICE host candidate. The example detects the outbound interface when unset; the library itself never does |
@@ -502,7 +506,15 @@ Build-time variables for the frontend (read by Vite, passed as `--build-arg` to 
 | Variable           | Default | Description |
 | ------------------ | ------- | ----------- |
 | `VITE_ICE_SERVERS` | empty   | JSON array of `RTCIceServer` entries, e.g. `[{"urls":"turn:turn.example.com:3478","username":"u","credential":"c"}]`. Empty means no STUN or TURN server. The value is shipped in the bundle, so any credential in it is public |
+| `VITE_WS_URL` | `wss://<host>:3001` | Signaling URL, for example `wss://meet.example.com/ws` behind a proxy. Empty keeps the default (`ws://` over plain HTTP) |
+| `VITE_HTTP_URL` | `https://<host>:3002` | HTTP API base URL, for example `https://meet.example.com/api`; `/rooms/...` is appended. Empty keeps the default |
 | `VITE_APP_IDENTITY_FINGERPRINT` | empty | Fingerprint that server apps (recorder, transcriber) must present before a participant can send them E2EE keys, as returned by `system_identity_fingerprint()`. Empty means no check: participants compare the fingerprint themselves |
+
+Run-time variable for the frontend image:
+
+| Variable | Default | Description |
+| -------- | ------- | ----------- |
+| `SEAMEET_CONNECT_SRC` | `wss://$host:3001 ws://$host:3001 https://$host:3002 http://$host:3002` | Sources allowed in the `connect-src` of the Content-Security-Policy, rendered at container start. Behind a proxy, for example `wss://meet.example.com https://meet.example.com`. Only variables named `SEAMEET_*` are substituted (`NGINX_ENVSUBST_FILTER=^SEAMEET_`), so nginx's own `$host` is left alone |
 
 ## Feature flags
 

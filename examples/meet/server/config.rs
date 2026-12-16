@@ -171,6 +171,24 @@ pub fn auth_config(env: impl Fn(&str) -> Option<String>) -> Result<AuthConfig, C
     }
 }
 
+pub const WS_ADDR: &str = "SEAMEET_WS_ADDR";
+pub const BEHIND_PROXY: &str = "SEAMEET_BEHIND_PROXY";
+pub const DEFAULT_WS_ADDR: &str = "0.0.0.0:3001";
+
+pub fn ws_addr(env: impl Fn(&str) -> Option<String>) -> String {
+    env(WS_ADDR)
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| DEFAULT_WS_ADDR.to_owned())
+}
+
+pub fn behind_proxy(env: impl Fn(&str) -> Option<String>) -> Result<bool, ConfigError> {
+    flag(
+        env(BEHIND_PROXY).filter(|v| !v.trim().is_empty()),
+        BEHIND_PROXY,
+    )
+}
+
 fn https_url(url: String) -> Result<String, ConfigError> {
     let url = url.trim();
     match url.get(..8) {
@@ -433,6 +451,32 @@ mod tests {
             Err(ConfigError::InvalidSeconds {
                 name: RECORDING_SHUTDOWN_GRACE_SECS,
                 value: "2m".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn ws_addr_defaults_and_is_overridable() {
+        assert_eq!(ws_addr(env(&[])), "0.0.0.0:3001");
+        assert_eq!(ws_addr(env(&[(WS_ADDR, " ")])), "0.0.0.0:3001");
+        assert_eq!(
+            ws_addr(env(&[(WS_ADDR, "127.0.0.1:4001")])),
+            "127.0.0.1:4001"
+        );
+    }
+
+    #[test]
+    fn behind_proxy_is_an_explicit_flag() {
+        assert_eq!(behind_proxy(env(&[])), Ok(false));
+        assert_eq!(behind_proxy(env(&[(BEHIND_PROXY, "")])), Ok(false));
+        assert_eq!(behind_proxy(env(&[(BEHIND_PROXY, "false")])), Ok(false));
+        assert_eq!(behind_proxy(env(&[(BEHIND_PROXY, "true")])), Ok(true));
+        assert_eq!(behind_proxy(env(&[(BEHIND_PROXY, "1")])), Ok(true));
+        assert_eq!(
+            behind_proxy(env(&[(BEHIND_PROXY, "maybe")])),
+            Err(ConfigError::InvalidFlag {
+                name: BEHIND_PROXY,
+                value: "maybe".to_owned()
             })
         );
     }

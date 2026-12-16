@@ -19,7 +19,10 @@ use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 
 use crate::auth_jwks::JwksAuth;
-use crate::config::{auth_config, recording_shutdown_grace, system_identity_secret, AuthConfig};
+use crate::config::{
+    auth_config, behind_proxy, recording_shutdown_grace, system_identity_secret, ws_addr,
+    AuthConfig,
+};
 use crate::http::{
     authorize_join, parse_allowed_origins, router, AppState, AuthOutcome, AuthProvider,
     DEFAULT_ALLOWED_ORIGINS, TOO_MANY_ATTEMPTS,
@@ -249,9 +252,18 @@ async fn main() -> ExitCode {
         }
     };
 
+    let behind_proxy = match behind_proxy(|name| var(name).ok()) {
+        Ok(enabled) => enabled,
+        Err(error) => {
+            error!(%error, "invalid configuration, not starting");
+            return ExitCode::FAILURE;
+        }
+    };
+    let ws_addr = ws_addr(|name| var(name).ok());
+
     // ── SFU builder ────────────────────────────────────────────────────
     let mut builder = SeaMeetServer::builder()
-        .ws_addr("0.0.0.0:3001")
+        .ws_addr(ws_addr.as_str())
         .udp_port(udp_port)
         .require_e2ee(true);
 
@@ -273,8 +285,17 @@ async fn main() -> ExitCode {
     let ws_auth = Arc::clone(&auth);
     let failures = Arc::new(AuthFailures::default());
     let ws_failures = Arc::clone(&failures);
+    if behind_proxy {
+        builder = builder.max_connections_per_ip(None);
+        warn!(
+            "SEAMEET_BEHIND_PROXY is set: WebSocket authentication failures are not throttled per client, limit connections and attempts at the proxy"
+        );
+    }
     builder = builder.on_authenticate(move |req| {
-        let ip = req.remote_addr.map(|addr| addr.ip());
+        let ip = req
+            .remote_addr
+            .map(|addr| addr.ip())
+            .filter(|_| !behind_proxy);
         let now = Instant::now();
         let result = match ip {
             Some(ip) if !ws_failures.allows(ip, now) => Err(TOO_MANY_ATTEMPTS.to_owned()),
@@ -348,7 +369,7 @@ async fn main() -> ExitCode {
     let server = builder.build().await.expect("server init");
 
     info!("HTTP → http://{http_addr}");
-    info!("WS   → ws://0.0.0.0:3001  (terminate TLS upstream in production)");
+    info!("WS   → ws://{ws_addr}  (terminate TLS upstream in production)");
     info!("UDP  → 0.0.0.0:{}", server.udp_port());
     let fingerprint = server.system_identity_fingerprint();
     if pinned_identity {
@@ -372,6 +393,7 @@ async fn main() -> ExitCode {
         allowed_origins: parse_allowed_origins(&origins),
         shutdown: Some(server.shutdown_handle()),
         failures,
+        behind_proxy,
     });
     let listener = tokio::net::TcpListener::bind(http_addr)
         .await
