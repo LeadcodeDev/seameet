@@ -8,6 +8,13 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `ConnectionContext` on `IncomingConnection`: the client address (filled
+  by the listener) and an optional `Admission` for a connection the host
+  already authenticated, which then skips `on_authenticate`.
+- `examples/axum.rs`: embedding in an axum 0.8 server, with the size limit,
+  ping, idle timeout and close protocol of the built-in listener.
+- `OUTBOUND_QUEUE_CAP` and `DEFAULT_MAX_MESSAGE_SIZE` are exported for
+  adapters.
 - `SeaMeetServerBuilder::max_rooms` and `SignalingState::set_max_rooms`: a
   join that would create a room beyond the cap is refused with error 503.
 - System identities (`SystemApps::attach`, feature `system-apps`): in-process
@@ -41,6 +48,11 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Breaking
 
+- `SeaMeetServerBuilder::on_authenticate` takes a closure of `AuthRequest`
+  (room, token, client address) instead of `(room, token)`, and
+  `SignalingHooks::on_authenticate` gains a `&ConnectionContext`.
+- `sfu` no longer implies `tungstenite`. Without it there is no built-in
+  listener; embed the server with `connection_handler()`.
 - `#[non_exhaustive]` on `Manifest` and its related types, `ParticipantStatus`,
   `Admission`, `S3SinkConfig`, `IncomingConnection` and `WsSignalingConfig`,
   so a later field is not a breaking change. Build them with

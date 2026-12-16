@@ -18,11 +18,11 @@ pub mod traits;
 #[cfg(feature = "sfu")]
 pub mod transport;
 
-#[cfg(all(test, feature = "sfu"))]
+#[cfg(all(test, feature = "sfu", feature = "tungstenite"))]
 mod room_server;
 #[cfg(feature = "tungstenite")]
 pub mod ws;
-#[cfg(feature = "sfu")]
+#[cfg(all(feature = "sfu", feature = "tungstenite"))]
 pub mod ws_listener;
 
 pub use message::SdpMessage;
@@ -31,7 +31,7 @@ pub use traits::SignalingBackend;
 #[cfg(feature = "tungstenite")]
 pub use ws::{WsSignaling, WsSignalingConfig};
 
-#[cfg(all(test, feature = "sfu"))]
+#[cfg(all(test, feature = "sfu", feature = "tungstenite"))]
 mod tests {
     use super::*;
     use crate::domain::ParticipantId;

@@ -17,8 +17,8 @@ use tokio_tungstenite::tungstenite::{self, Message};
 use tracing::{debug, warn};
 
 use crate::signaling::transport::{
-    Close, CloseListener, ConnectionReader, IncomingConnection, TransportListener, WsSink,
-    OUTBOUND_QUEUE_CAP,
+    Close, CloseListener, ConnectionContext, ConnectionReader, IncomingConnection,
+    TransportListener, WsSink, OUTBOUND_QUEUE_CAP,
 };
 
 /// Default largest WebSocket message or frame accepted from a client, in
@@ -275,6 +275,7 @@ async fn handshake(
         }),
         writer,
         writer_handle: Some(writer_task.abort_handle()),
+        context: ConnectionContext::new().with_remote_addr(addr),
     })
 }
 

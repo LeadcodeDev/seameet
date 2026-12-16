@@ -1217,6 +1217,7 @@ mod tests {
                 reader: Box::new(MockReader { rx: in_rx }),
                 writer: out_tx,
                 writer_handle: None,
+                context: crate::signaling::transport::ConnectionContext::new(),
             };
 
             let state = Arc::clone(&self.state);
@@ -2594,6 +2595,7 @@ mod tests {
             claimed: ParticipantId,
             _room_id: &str,
             _token: Option<&str>,
+            _context: &crate::signaling::transport::ConnectionContext,
         ) -> Result<crate::domain::Admission, String> {
             Ok(crate::domain::Admission::identified(claimed))
         }

@@ -93,8 +93,8 @@ async fn main() {
         // Authentication hook: return an Admission (identity, display name,
         // role) or refuse. A join whose participant id differs from
         // Admission::identified(id) is refused.
-        .on_authenticate(|_room_id, token| async move {
-            match token.as_deref() {
+        .on_authenticate(|req| async move {
+            match req.token.as_deref() {
                 Some("secret") => Ok(Admission::anonymous()),
                 _ => Err("invalid token".into()),
             }
@@ -502,12 +502,16 @@ The `seameet` crate uses feature flags to keep the dependency tree lean:
 | Flag          | Default | What it enables                                       |
 | ------------- | ------- | ----------------------------------------------------- |
 | `tungstenite` | yes     | WebSocket signaling transport via `tokio-tungstenite` |
-| `sfu`         | no      | `SeaMeetServer`, its builder and the signaling engine (implies `tungstenite`) |
+| `sfu`         | no      | `SeaMeetServer`, its builder and the signaling engine (without `tungstenite` there is no listener: embed it through `connection_handler()`) |
 | `opus-ffi`    | no      | **Unstable.** Native Opus encoder/decoder through FFI bindings for the `Room` API (implies `room`) |
 | `room`        | no      | **Unstable.** Experimental in-process `Room` API and its media pipeline (`pipeline`, `rtp` modules); hidden from the docs, no semver guarantee |
 | `system-apps` | no      | System identities: apps attached to a room that decrypt E2EE media (implies `sfu`) |
 | `recording`   | no      | Per-participant audio recording through a `RecordingSink`, with the `FsSink` adapter (implies `system-apps`) |
 | `recording-s3` | no     | `S3Sink`: recording storage in an S3-compatible bucket (implies `recording`) |
+
+To embed `SeaMeetServer` in your own HTTP server, use `without_listener()` and
+`connection_handler()`. `crates/seameet/examples/axum.rs` does it on axum 0.8 with
+authentication at the HTTP layer: `cargo run --example axum --features sfu`.
 
 ```toml
 # SFU server

@@ -1,7 +1,11 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use std::net::SocketAddr;
+
 use tokio::sync::{mpsc, watch};
+
+use crate::domain::Admission;
 
 /// Maximum number of outbound messages queued per connection.
 pub const OUTBOUND_QUEUE_CAP: usize = 1024;
@@ -161,6 +165,35 @@ pub trait ConnectionReader: Send + 'static {
     fn recv(&mut self) -> Pin<Box<dyn Future<Output = Option<String>> + Send + '_>>;
 }
 
+/// What the transport knows about a connection before its first message.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct ConnectionContext {
+    /// Peer address of the connection, when the transport knows it.
+    pub remote_addr: Option<SocketAddr>,
+    /// Admission the host already granted, which replaces `on_authenticate`.
+    pub admission: Option<Admission>,
+}
+
+impl ConnectionContext {
+    /// An empty context.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the peer address.
+    pub fn with_remote_addr(mut self, addr: SocketAddr) -> Self {
+        self.remote_addr = Some(addr);
+        self
+    }
+
+    /// Sets the admission granted by the host.
+    pub fn with_admission(mut self, admission: Admission) -> Self {
+        self.admission = Some(admission);
+        self
+    }
+}
+
 /// A newly accepted connection, ready for the signaling engine.
 ///
 /// The `writer` channel is transport-agnostic — the adapter spawns its own
@@ -175,6 +208,8 @@ pub struct IncomingConnection {
     /// closes ensures the channel receiver is dropped promptly, making
     /// `prune_stale` (which checks `sink.is_closed()`) reliable.
     pub writer_handle: Option<tokio::task::AbortHandle>,
+    /// What the transport or the host knows about the connection.
+    pub context: ConnectionContext,
 }
 
 impl IncomingConnection {
@@ -184,6 +219,7 @@ impl IncomingConnection {
             reader,
             writer,
             writer_handle: None,
+            context: ConnectionContext::new(),
         }
     }
 
@@ -192,12 +228,19 @@ impl IncomingConnection {
         self.writer_handle = Some(handle);
         self
     }
+
+    /// Sets the connection context.
+    pub fn with_context(mut self, context: ConnectionContext) -> Self {
+        self.context = context;
+        self
+    }
 }
 
 /// Accepts incoming connections from a specific transport.
 ///
 /// Each call to [`accept`](TransportListener::accept) blocks until a new
 /// connection is ready, returning `None` when the listener shuts down.
+#[cfg(feature = "tungstenite")]
 pub trait TransportListener: Send + 'static {
     /// Waits for the next connection.
     fn accept(&mut self) -> impl Future<Output = Option<IncomingConnection>> + Send;

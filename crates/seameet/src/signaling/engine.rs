@@ -19,7 +19,7 @@ use crate::signaling::message::{ParticipantStatus, SdpMessage};
 use crate::signaling::recording::{RecordingAction, RecordingRequest, RoomRecordingState};
 #[cfg(test)]
 use crate::signaling::transport::OUTBOUND_QUEUE_CAP;
-use crate::signaling::transport::{Close, IncomingConnection};
+use crate::signaling::transport::{Close, ConnectionContext, IncomingConnection};
 use serde::{Deserialize, Serialize};
 
 pub use crate::signaling::transport::WsSink;
@@ -702,6 +702,7 @@ pub trait SignalingHooks: Send + Sync + 'static {
         _claimed: ParticipantId,
         _room_id: &str,
         _token: Option<&str>,
+        _context: &ConnectionContext,
     ) -> impl Future<Output = Result<Admission, String>> + Send {
         async { Ok(Admission::anonymous()) }
     }
@@ -792,14 +793,14 @@ impl SignalingHooks for NoopHooks {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tungstenite"))]
 /// `NoopHooks` variant that enforces an E2EE handshake deadline.
 /// Used by [`RoomServer::require_e2ee`](crate::signaling::room_server::RoomServer::require_e2ee).
 pub struct E2eeNoopHooks {
     pub timeout: std::time::Duration,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tungstenite"))]
 impl SignalingHooks for E2eeNoopHooks {
     async fn on_message(
         &self,
@@ -1459,7 +1460,7 @@ async fn disconnect<H: SignalingHooks>(
 ///
 /// This is the core loop: read → parse → hooks → dispatch → cleanup.
 /// It is transport-agnostic — the caller provides an [`IncomingConnection`]
-/// obtained from any [`TransportListener`](crate::signaling::transport::TransportListener).
+/// obtained from any transport listener.
 pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
     conn: IncomingConnection,
     state: Arc<RwLock<SignalingState>>,
@@ -1471,6 +1472,7 @@ pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
         mut reader,
         writer: tx,
         writer_handle,
+        context,
     } = conn;
 
     let mut participant_id: Option<ParticipantId> = None;
@@ -1579,11 +1581,14 @@ pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
                 }
 
                 // ── Authenticate ───────────────────────────────────────
-                let auth = tokio::select! {
-                    biased;
-                    _ = &mut stop => break Some(Closing::Shutdown),
-                    _ = tx.closed() => break None,
-                    auth = hooks.on_authenticate(*participant, room_id, token.as_deref()) => auth,
+                let auth = match &context.admission {
+                    Some(admission) => Ok(admission.clone()),
+                    None => tokio::select! {
+                        biased;
+                        _ = &mut stop => break Some(Closing::Shutdown),
+                        _ = tx.closed() => break None,
+                        auth = hooks.on_authenticate(*participant, room_id, token.as_deref(), &context) => auth,
+                    },
                 };
                 let auth = match auth {
                     Ok(admission) => match admission.identity {
@@ -2025,6 +2030,7 @@ pub(crate) mod tests {
             _claimed: ParticipantId,
             _room_id: &str,
             _token: Option<&str>,
+            _context: &crate::signaling::transport::ConnectionContext,
         ) -> Result<Admission, String> {
             Ok(self.0.clone())
         }
@@ -2054,6 +2060,7 @@ pub(crate) mod tests {
                 reader: Box::new(ChannelReader(rx)),
                 writer,
                 writer_handle: None,
+                context: crate::signaling::transport::ConnectionContext::new(),
             };
             let task = tokio::spawn(run_connection(
                 conn,
@@ -2142,6 +2149,7 @@ pub(crate) mod tests {
             claimed: ParticipantId,
             _room_id: &str,
             _token: Option<&str>,
+            _context: &crate::signaling::transport::ConnectionContext,
         ) -> Result<Admission, String> {
             Ok(Admission::identified(claimed))
         }
@@ -2778,6 +2786,7 @@ pub(crate) mod tests {
             _claimed: ParticipantId,
             _room_id: &str,
             _token: Option<&str>,
+            _context: &crate::signaling::transport::ConnectionContext,
         ) -> Result<Admission, String> {
             Err("token rejected: InvalidSignature kid=internal-key-7".to_owned())
         }

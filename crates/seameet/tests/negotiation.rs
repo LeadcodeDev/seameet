@@ -1,4 +1,4 @@
-#![cfg(feature = "sfu")]
+#![cfg(all(feature = "sfu", feature = "tungstenite"))]
 
 use std::time::Duration;
 

@@ -202,8 +202,8 @@ impl RecordingSink for FinalPutFails {
 fn roles(builder: SeaMeetServerBuilder) -> SeaMeetServerBuilder {
     builder
         .event_capacity(4096)
-        .on_authenticate(|_room, token| async move {
-            Ok(match token.as_deref() {
+        .on_authenticate(|req| async move {
+            Ok(match req.token.as_deref() {
                 Some("host") => Admission::anonymous().with_role(Role::Host),
                 _ => Admission::anonymous(),
             })

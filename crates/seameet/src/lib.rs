@@ -19,8 +19,8 @@
 //!     .ws_addr("0.0.0.0:3001")
 //!     .udp_port(10000)
 //!     .host_ip("192.0.2.10".parse().expect("ip"))
-//!     .on_authenticate(|_room, token| async move {
-//!         match token.as_deref() {
+//!     .on_authenticate(|req| async move {
+//!         match req.token.as_deref() {
 //!             Some("secret") => Ok(Admission::anonymous()),
 //!             _ => Err("invalid token".to_owned()),
 //!         }
@@ -35,7 +35,7 @@
 //! ## Features
 //!
 //! - `tungstenite` (default): WebSocket signaling transport.
-//! - `sfu`: `SeaMeetServer` and the signaling engine. Implies `tungstenite`.
+//! - `sfu`: `SeaMeetServer` and the signaling engine. Without `tungstenite` it has no WebSocket listener: embed it through `connection_handler()`.
 //! - `system-apps`: in-process apps attached to a room. Implies `sfu`.
 //! - `recording`: per-speaker room recording. Implies `system-apps`.
 //!
@@ -93,8 +93,11 @@ pub use crate::signaling::SdpMessage;
 
 #[cfg(feature = "sfu")]
 pub use crate::signaling::transport::{
-    Close, CloseListener, ConnectionReader, IncomingConnection, WsSink,
+    Close, CloseListener, ConnectionContext, ConnectionReader, IncomingConnection, WsSink,
+    OUTBOUND_QUEUE_CAP,
 };
+#[cfg(all(feature = "sfu", feature = "tungstenite"))]
+pub use crate::signaling::ws_listener::DEFAULT_MAX_MESSAGE_SIZE;
 
 // ── WebSocket client ────────────────────────────────────────────────────
 
@@ -118,7 +121,8 @@ pub use recording::{
 };
 #[cfg(feature = "sfu")]
 pub use server::{
-    ConnectionHandler, RoomControl, RoomInfo, SeaMeetServer, SeaMeetServerBuilder, ShutdownHandle,
+    AuthRequest, ConnectionHandler, RoomControl, RoomInfo, SeaMeetServer, SeaMeetServerBuilder,
+    ShutdownHandle,
 };
 #[cfg(feature = "sfu")]
 pub use server_event::ServerEvent;

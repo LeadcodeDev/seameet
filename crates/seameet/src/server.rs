@@ -9,7 +9,10 @@ use crate::signaling::engine::{
     run_connection, Eviction, RateLimit, SignalingHooks, SignalingState,
 };
 use crate::signaling::message::ParticipantStatus;
-use crate::signaling::transport::{IncomingConnection, TransportListener};
+#[cfg(feature = "tungstenite")]
+use crate::signaling::transport::TransportListener;
+use crate::signaling::transport::{ConnectionContext, IncomingConnection};
+#[cfg(feature = "tungstenite")]
 use crate::signaling::ws_listener::WsListener;
 use crate::signaling::SdpMessage;
 use tokio::sync::{broadcast, watch, RwLock};
@@ -32,11 +35,20 @@ const DEFAULT_RECORDING_SHUTDOWN_GRACE: std::time::Duration = std::time::Duratio
 
 // ── Closure type aliases ─────────────────────────────────────────────
 
+/// What `on_authenticate` receives for a join.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct AuthRequest {
+    /// Room the client asks to join.
+    pub room_id: String,
+    /// Token the client sent with its join.
+    pub token: Option<String>,
+    /// Peer address of the connection, when the transport knows it.
+    pub remote_addr: Option<std::net::SocketAddr>,
+}
+
 type AuthFn = Box<
-    dyn Fn(
-            String,
-            Option<String>,
-        ) -> Pin<Box<dyn Future<Output = Result<Admission, String>> + Send>>
+    dyn Fn(AuthRequest) -> Pin<Box<dyn Future<Output = Result<Admission, String>> + Send>>
         + Send
         + Sync,
 >;
@@ -172,13 +184,21 @@ impl<H: SignalingHooks> SignalingHooks for ClosureHooks<H> {
         participant: ParticipantId,
         room_id: &str,
         token: Option<&str>,
+        context: &ConnectionContext,
     ) -> Result<Admission, String> {
         let hook = async {
             match &self.auth_fn {
-                Some(f) => f(room_id.to_owned(), token.map(str::to_owned)).await,
+                Some(f) => {
+                    f(AuthRequest {
+                        room_id: room_id.to_owned(),
+                        token: token.map(str::to_owned),
+                        remote_addr: context.remote_addr,
+                    })
+                    .await
+                }
                 None => {
                     self.inner
-                        .on_authenticate(participant, room_id, token)
+                        .on_authenticate(participant, room_id, token, context)
                         .await
                 }
             }
@@ -323,6 +343,7 @@ impl<H: SignalingHooks> SignalingHooks for ClosureHooks<H> {
 // ── SeaMeetServerBuilder ─────────────────────────────────────────────
 
 pub struct SeaMeetServerBuilder {
+    #[cfg(feature = "tungstenite")]
     ws_addr: String,
     udp_port: u16,
     udp_bind_ip: Option<IpAddr>,
@@ -348,9 +369,13 @@ pub struct SeaMeetServerBuilder {
     e2ee_join_timeout: Option<std::time::Duration>,
     auth_timeout: std::time::Duration,
     rate_check_timeout: std::time::Duration,
+    #[cfg(feature = "tungstenite")]
     listener: bool,
+    #[cfg(feature = "tungstenite")]
     max_connections: usize,
+    #[cfg(feature = "tungstenite")]
     max_connections_per_ip: Option<usize>,
+    #[cfg(feature = "tungstenite")]
     max_message_size: usize,
     shutdown_grace: std::time::Duration,
     #[cfg(feature = "recording")]
@@ -364,6 +389,7 @@ pub struct SeaMeetServerBuilder {
 impl SeaMeetServerBuilder {
     fn new() -> Self {
         Self {
+            #[cfg(feature = "tungstenite")]
             ws_addr: "0.0.0.0:3001".to_owned(),
             udp_port: 10000,
             udp_bind_ip: None,
@@ -389,11 +415,15 @@ impl SeaMeetServerBuilder {
             e2ee_join_timeout: None,
             auth_timeout: DEFAULT_AUTH_TIMEOUT,
             rate_check_timeout: DEFAULT_RATE_CHECK_TIMEOUT,
+            #[cfg(feature = "tungstenite")]
             listener: true,
+            #[cfg(feature = "tungstenite")]
             max_connections: crate::signaling::ws_listener::DEFAULT_MAX_CONNECTIONS,
+            #[cfg(feature = "tungstenite")]
             max_connections_per_ip: Some(
                 crate::signaling::ws_listener::DEFAULT_MAX_CONNECTIONS_PER_IP,
             ),
+            #[cfg(feature = "tungstenite")]
             max_message_size: crate::signaling::ws_listener::DEFAULT_MAX_MESSAGE_SIZE,
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             #[cfg(feature = "recording")]
@@ -407,6 +437,7 @@ impl SeaMeetServerBuilder {
 
     // ── Transport ────────────────────────────────────────────────────
 
+    #[cfg(feature = "tungstenite")]
     pub fn ws_addr(mut self, addr: impl Into<String>) -> Self {
         self.ws_addr = addr.into();
         self
@@ -414,6 +445,7 @@ impl SeaMeetServerBuilder {
 
     /// Caps simultaneously open WebSocket connections on the listener.
     /// Default: 10 000.
+    #[cfg(feature = "tungstenite")]
     pub fn max_connections(mut self, max: usize) -> Self {
         self.max_connections = max;
         self
@@ -423,6 +455,7 @@ impl SeaMeetServerBuilder {
     /// `None` removes the cap. Default: 128. Behind a reverse proxy every
     /// connection has the proxy's address: limit per client at the proxy and
     /// pass `None`.
+    #[cfg(feature = "tungstenite")]
     pub fn max_connections_per_ip(mut self, max: Option<usize>) -> Self {
         self.max_connections_per_ip = max;
         self
@@ -432,6 +465,7 @@ impl SeaMeetServerBuilder {
     /// bytes. A larger one gets error 413 and the connection is closed with
     /// code 1009. Default: 256 KiB, enough for an offer with every codec in a
     /// room of 40. Must be at least 1.
+    #[cfg(feature = "tungstenite")]
     pub fn max_message_size(mut self, bytes: usize) -> Self {
         self.max_message_size = bytes;
         self
@@ -457,8 +491,12 @@ impl SeaMeetServerBuilder {
     /// Do not bind a TCP listener. The host accepts connections itself and
     /// hands them to [`SeaMeetServer::connection_handler`]. The UDP media
     /// socket is still bound.
+    #[cfg_attr(not(feature = "tungstenite"), allow(unused_mut))]
     pub fn without_listener(mut self) -> Self {
-        self.listener = false;
+        #[cfg(feature = "tungstenite")]
+        {
+            self.listener = false;
+        }
         self
     }
 
@@ -531,7 +569,7 @@ impl SeaMeetServerBuilder {
 
     /// Caps the number of rooms open at once: a join that would create one
     /// more is refused with error 503. Default: no cap beyond
-    /// [`Self::max_connections`]. Must be at least 1.
+    /// `max_connections`. Must be at least 1.
     pub fn max_rooms(mut self, n: usize) -> Self {
         self.max_rooms = Some(n);
         self
@@ -572,10 +610,10 @@ impl SeaMeetServerBuilder {
     /// refuse the join with a 401.
     pub fn on_authenticate<F, Fut>(mut self, f: F) -> Self
     where
-        F: Fn(String, Option<String>) -> Fut + Send + Sync + 'static,
+        F: Fn(AuthRequest) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Admission, String>> + Send + 'static,
     {
-        self.auth_fn = Some(Box::new(move |room, token| Box::pin(f(room, token))));
+        self.auth_fn = Some(Box::new(move |req| Box::pin(f(req))));
         self
     }
 
@@ -689,16 +727,19 @@ impl SeaMeetServerBuilder {
         if self.max_room_id_len == Some(0) {
             return invalid("max_room_id_len must be at least 1");
         }
-        if self.max_connections == 0 {
-            return invalid("max_connections must be at least 1");
-        }
-        if self.max_connections_per_ip == Some(0) {
-            return invalid(
-                "max_connections_per_ip must be at least 1; pass None to remove the cap",
-            );
-        }
-        if self.max_message_size == 0 {
-            return invalid("max_message_size must be at least 1");
+        #[cfg(feature = "tungstenite")]
+        {
+            if self.max_connections == 0 {
+                return invalid("max_connections must be at least 1");
+            }
+            if self.max_connections_per_ip == Some(0) {
+                return invalid(
+                    "max_connections_per_ip must be at least 1; pass None to remove the cap",
+                );
+            }
+            if self.max_message_size == 0 {
+                return invalid("max_message_size must be at least 1");
+            }
         }
         if self.auth_timeout.is_zero() {
             return invalid("auth_timeout must not be zero");
@@ -739,8 +780,12 @@ impl SeaMeetServerBuilder {
             ));
         }
         if self.auth_fn.is_none() {
+            #[cfg(feature = "tungstenite")]
+            let ws_addr = self.ws_addr.as_str();
+            #[cfg(not(feature = "tungstenite"))]
+            let ws_addr = "";
             tracing::warn!(
-                ws_addr = %self.ws_addr,
+                ws_addr = %ws_addr,
                 "SeaMeetServer starting WITHOUT authentication \
                  (allow_unauthenticated_joins). Any client can join any room. \
                  Do not use this in production."
@@ -759,6 +804,7 @@ impl SeaMeetServerBuilder {
             udp_send_buffer_size: self.udp_send_buffer_size,
         };
 
+        #[cfg(feature = "tungstenite")]
         let listener = if self.listener {
             Some(
                 WsListener::bind(&self.ws_addr)
@@ -833,6 +879,7 @@ impl SeaMeetServerBuilder {
         };
 
         Ok(SeaMeetServer {
+            #[cfg(feature = "tungstenite")]
             listener,
             handler,
             connection_fn: self.connection_fn,
@@ -854,6 +901,7 @@ impl SeaMeetServerBuilder {
 }
 
 pub struct SeaMeetServer {
+    #[cfg(feature = "tungstenite")]
     listener: Option<WsListener>,
     handler: ConnectionHandler,
     connection_fn: Option<ConnectionFn>,
@@ -915,7 +963,14 @@ impl SeaMeetServer {
     }
 
     pub fn ws_local_addr(&self) -> Option<std::net::SocketAddr> {
-        self.listener.as_ref().and_then(|l| l.local_addr().ok())
+        #[cfg(feature = "tungstenite")]
+        {
+            self.listener.as_ref().and_then(|l| l.local_addr().ok())
+        }
+        #[cfg(not(feature = "tungstenite"))]
+        {
+            None
+        }
     }
 
     pub fn udp_port(&self) -> u16 {
@@ -1007,6 +1062,7 @@ impl SeaMeetServer {
     /// The server also stops, in the same way, when the task that reads the
     /// UDP media socket ends on its own: no room has media without it. The
     /// call then returns [`SeaMeetError::Media`].
+    #[cfg_attr(not(feature = "tungstenite"), allow(unused_mut))]
     pub async fn run_until<F: Future<Output = ()>>(
         mut self,
         signal: F,
@@ -1020,12 +1076,15 @@ impl SeaMeetServer {
             while let Some(ended) = tasks.try_join_next() {
                 log_panic(ended);
             }
+            #[cfg(feature = "tungstenite")]
             let accepted = async {
                 match self.listener.as_mut() {
                     Some(listener) => listener.accept().await,
                     None => std::future::pending().await,
                 }
             };
+            #[cfg(not(feature = "tungstenite"))]
+            let accepted = std::future::pending::<Option<IncomingConnection>>();
             tokio::select! {
                 _ = &mut signal => break,
                 _ = self.shutdown.wait() => break,
@@ -1049,7 +1108,10 @@ impl SeaMeetServer {
                 },
             }
         }
-        self.listener = None;
+        #[cfg(feature = "tungstenite")]
+        {
+            self.listener = None;
+        }
         self.shutdown.shutdown();
         let grace = self.shutdown_grace;
         let connections = async {
@@ -1132,6 +1194,7 @@ pub(crate) mod tests {
             reader: Box::new(MockReader { rx: in_rx }),
             writer,
             writer_handle: None,
+            context: ConnectionContext::new(),
         };
         (conn, in_tx, out_rx)
     }
@@ -1158,6 +1221,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(feature = "tungstenite")]
     #[tokio::test]
     async fn builder_rate_limit_applies_to_connections() {
         let server = SeaMeetServer::builder()
@@ -1221,6 +1285,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(feature = "tungstenite")]
     #[tokio::test]
     async fn build_rejects_settings_that_cannot_work() {
         let rejected = [
@@ -1250,6 +1315,7 @@ pub(crate) mod tests {
             .is_ok());
     }
 
+    #[cfg(feature = "tungstenite")]
     #[tokio::test]
     async fn test_shutdown_releases_ports() {
         let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1293,6 +1359,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(feature = "tungstenite")]
     #[tokio::test]
     async fn test_run_until_stops_on_signal() {
         let server = SeaMeetServer::builder()
@@ -1336,8 +1403,17 @@ pub(crate) mod tests {
     }
 
     async fn first_join_reply(server: &SeaMeetServer, claimed: u128) -> SdpMessage {
+        join_reply_with(server, claimed, ConnectionContext::new()).await
+    }
+
+    async fn join_reply_with(
+        server: &SeaMeetServer,
+        claimed: u128,
+        context: ConnectionContext,
+    ) -> SdpMessage {
         let handler = server.connection_handler();
         let (conn, in_tx, mut out_rx) = mock_connection();
+        let conn = conn.with_context(context);
         tokio::spawn(async move { handler.handle(conn).await });
         let join = SdpMessage::Join {
             participant: ParticipantId::new(uuid::Uuid::from_u128(claimed)),
@@ -1364,7 +1440,7 @@ pub(crate) mod tests {
             .without_listener()
             .udp_port(0)
             .local_only()
-            .on_authenticate(|_room, _token| async {
+            .on_authenticate(|_req| async {
                 Ok(Admission::identified(ParticipantId::new(
                     uuid::Uuid::from_u128(7),
                 )))
@@ -1385,13 +1461,110 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn test_pre_admitted_connection_skips_the_hook() {
+        let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = Arc::clone(&called);
+        let server = SeaMeetServer::builder()
+            .without_listener()
+            .udp_port(0)
+            .local_only()
+            .on_authenticate(move |_req| {
+                seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                async { Err("refused".to_owned()) }
+            })
+            .build()
+            .await
+            .unwrap();
+        let pid = ParticipantId::new(uuid::Uuid::from_u128(7));
+        let context = ConnectionContext::new().with_admission(Admission::identified(pid));
+
+        assert!(matches!(
+            join_reply_with(&server, 7, context).await,
+            SdpMessage::Ready { .. }
+        ));
+        assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
+        server.shutdown_handle().shutdown();
+    }
+
+    #[tokio::test]
+    async fn test_pre_admitted_connection_must_use_its_identity() {
+        let server = SeaMeetServer::builder()
+            .without_listener()
+            .udp_port(0)
+            .local_only()
+            .on_authenticate(|_req| async { Err("refused".to_owned()) })
+            .build()
+            .await
+            .unwrap();
+        let pid = ParticipantId::new(uuid::Uuid::from_u128(7));
+        let context = ConnectionContext::new().with_admission(Admission::identified(pid));
+
+        assert!(matches!(
+            join_reply_with(&server, 8, context).await,
+            SdpMessage::Error { code: 401, .. }
+        ));
+        server.shutdown_handle().shutdown();
+    }
+
+    #[cfg(feature = "tungstenite")]
+    #[tokio::test]
+    async fn test_hook_sees_the_remote_address_of_the_listener() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let (addr_tx, mut addr_rx) = mpsc::unbounded_channel();
+        let server = SeaMeetServer::builder()
+            .ws_addr("127.0.0.1:0")
+            .udp_port(0)
+            .local_only()
+            .on_authenticate(move |req| {
+                let _ = addr_tx.send(req.remote_addr);
+                async { Ok(Admission::anonymous()) }
+            })
+            .build()
+            .await
+            .unwrap();
+        let addr = server.ws_local_addr().unwrap();
+        let shutdown = server.shutdown_handle();
+        let run = tokio::spawn(server.run());
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .unwrap();
+        let client_port = match ws.get_ref() {
+            tokio_tungstenite::MaybeTlsStream::Plain(tcp) => tcp.local_addr().unwrap().port(),
+            _ => unreachable!(),
+        };
+        let join = SdpMessage::Join {
+            participant: ParticipantId::new(uuid::Uuid::from_u128(1)),
+            room_id: "r".into(),
+            display_name: None,
+            token: None,
+        };
+        ws.send(Message::Text(serde_json::to_string(&join).unwrap()))
+            .await
+            .unwrap();
+        let _ = ws.next().await;
+
+        let remote = tokio::time::timeout(Duration::from_secs(2), addr_rx.recv())
+            .await
+            .expect("hook not called")
+            .unwrap()
+            .expect("no remote address");
+        assert!(remote.ip().is_loopback());
+        assert_eq!(remote.port(), client_port);
+        shutdown.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(2), run).await;
+    }
+
+    #[tokio::test]
     async fn test_auth_hook_is_bounded_and_reported() {
         let server = SeaMeetServer::builder()
             .without_listener()
             .udp_port(0)
             .local_only()
             .auth_timeout(Duration::from_millis(100))
-            .on_authenticate(|_room, _token| std::future::pending())
+            .on_authenticate(|_req| std::future::pending())
             .build()
             .await
             .unwrap();
@@ -1452,7 +1625,7 @@ pub(crate) mod tests {
             .without_listener()
             .udp_port(0)
             .local_only()
-            .on_authenticate(|_room, _token| async {
+            .on_authenticate(|_req| async {
                 Ok(
                     Admission::identified(ParticipantId::new(uuid::Uuid::from_u128(7)))
                         .with_role(Role::Host),
@@ -1550,6 +1723,7 @@ pub(crate) mod tests {
         assert!(disconnected);
     }
 
+    #[cfg(feature = "tungstenite")]
     #[tokio::test]
     async fn test_shutdown_aborts_connections_after_the_grace_period() {
         let server = SeaMeetServer::builder()
@@ -1578,6 +1752,7 @@ pub(crate) mod tests {
             .unwrap();
     }
 
+    #[cfg(feature = "tungstenite")]
     #[tokio::test]
     async fn test_on_connection_delegates_to_handler() {
         use futures_util::{SinkExt, StreamExt};
@@ -1637,6 +1812,7 @@ pub(crate) mod tests {
             .unwrap();
     }
 
+    #[cfg(feature = "tungstenite")]
     #[tokio::test]
     async fn kicked_websocket_client_gets_the_reason_and_a_close_frame() {
         use futures_util::{SinkExt, StreamExt};
@@ -2004,6 +2180,7 @@ pub(crate) mod tests {
         server.shutdown_handle().shutdown();
     }
 
+    #[cfg(feature = "tungstenite")]
     #[tokio::test]
     async fn test_failed_ws_bind_releases_udp_port() {
         let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
