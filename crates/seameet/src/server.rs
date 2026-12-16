@@ -327,6 +327,7 @@ pub struct SeaMeetServerBuilder {
     udp_bind_ip: Option<IpAddr>,
     host_ip: Option<IpAddr>,
     public_ip: Option<IpAddr>,
+    local_only: bool,
     bwe_kbps: Option<u32>,
     allow_private_ice_candidates: bool,
     udp_recv_buffer_size: Option<usize>,
@@ -364,6 +365,7 @@ impl SeaMeetServerBuilder {
             udp_bind_ip: None,
             host_ip: None,
             public_ip: None,
+            local_only: false,
             bwe_kbps: None,
             allow_private_ice_candidates: false,
             udp_recv_buffer_size: None,
@@ -455,6 +457,15 @@ impl SeaMeetServerBuilder {
     /// behind NAT. The library never reads it from the environment.
     pub fn public_ip(mut self, ip: IpAddr) -> Self {
         self.public_ip = Some(ip);
+        self
+    }
+
+    /// Accepts advertising `127.0.0.1` as the only ICE candidate, for local
+    /// development. Without it, [`Self::build`] fails when neither
+    /// [`Self::host_ip`], [`Self::public_ip`] nor a specific
+    /// [`Self::udp_bind_ip`] is set, because remote clients could not connect.
+    pub fn local_only(mut self) -> Self {
+        self.local_only = true;
         self
     }
 
@@ -646,11 +657,25 @@ impl SeaMeetServerBuilder {
         if self.rate_limit.is_some_and(|limit| limit.burst == 0) {
             return invalid("rate_limit burst must be at least 1; pass None to disable the limit");
         }
+        if !self.advertises_an_address() {
+            return invalid(
+                "no reachable ICE address: set host_ip or public_ip, bind udp_bind_ip to a \
+                 specific address, or call local_only() for local development",
+            );
+        }
         Ok(())
     }
 
+    fn advertises_an_address(&self) -> bool {
+        self.local_only
+            || self.host_ip.is_some()
+            || self.public_ip.is_some()
+            || self.udp_bind_ip.is_some_and(|ip| !ip.is_unspecified())
+    }
+
     /// Fails with [`SeaMeetError::Config`] when a setting cannot work, such
-    /// as a zero capacity or limit.
+    /// as a zero capacity or limit, or when no address a remote client can
+    /// reach is configured (see [`Self::local_only`]).
     pub async fn build(self) -> Result<SeaMeetServer, SeaMeetError> {
         self.validate()?;
         if self.auth_fn.is_none() && !self.allow_unauth_joins {
@@ -1070,6 +1095,7 @@ pub(crate) mod tests {
         let server = SeaMeetServer::builder()
             .ws_addr("127.0.0.1:0")
             .udp_port(0)
+            .local_only()
             .allow_unauthenticated_joins()
             .rate_limit(Some(RateLimit::new(2, 1)))
             .build()
@@ -1098,7 +1124,33 @@ pub(crate) mod tests {
         SeaMeetServer::builder()
             .without_listener()
             .udp_port(0)
+            .local_only()
             .allow_unauthenticated_joins()
+    }
+
+    #[tokio::test]
+    async fn build_refuses_a_server_only_reachable_on_loopback() {
+        let base = || {
+            SeaMeetServer::builder()
+                .without_listener()
+                .udp_port(0)
+                .allow_unauthenticated_joins()
+        };
+        let error = base().build().await.err();
+        assert!(
+            matches!(&error, Some(SeaMeetError::Config(m)) if m.contains("local_only")),
+            "{error:?}"
+        );
+        let lan = IpAddr::from([192, 168, 1, 10]);
+        let reachable = [
+            base().local_only(),
+            base().host_ip(lan),
+            base().public_ip(IpAddr::from([203, 0, 113, 7])),
+            base().udp_bind_ip(IpAddr::from([127, 0, 0, 1])),
+        ];
+        for builder in reachable {
+            assert!(builder.build().await.is_ok());
+        }
     }
 
     #[tokio::test]
@@ -1135,6 +1187,7 @@ pub(crate) mod tests {
         let server = SeaMeetServer::builder()
             .ws_addr(ws_addr.to_string())
             .udp_port(0)
+            .local_only()
             .allow_unauthenticated_joins()
             .build()
             .await
@@ -1174,6 +1227,7 @@ pub(crate) mod tests {
         let server = SeaMeetServer::builder()
             .ws_addr("127.0.0.1:0")
             .udp_port(0)
+            .local_only()
             .allow_unauthenticated_joins()
             .build()
             .await
@@ -1192,6 +1246,7 @@ pub(crate) mod tests {
         let server = SeaMeetServer::builder()
             .without_listener()
             .udp_port(0)
+            .local_only()
             .allow_unauthenticated_joins()
             .build()
             .await
@@ -1237,6 +1292,7 @@ pub(crate) mod tests {
         let server = SeaMeetServer::builder()
             .without_listener()
             .udp_port(0)
+            .local_only()
             .on_authenticate(|_room, _token| async {
                 Ok(Admission::identified(ParticipantId::new(
                     uuid::Uuid::from_u128(7),
@@ -1262,6 +1318,7 @@ pub(crate) mod tests {
         let server = SeaMeetServer::builder()
             .without_listener()
             .udp_port(0)
+            .local_only()
             .auth_timeout(Duration::from_millis(100))
             .on_authenticate(|_room, _token| std::future::pending())
             .build()
@@ -1286,6 +1343,7 @@ pub(crate) mod tests {
         let server = SeaMeetServer::builder()
             .without_listener()
             .udp_port(0)
+            .local_only()
             .allow_unauthenticated_joins()
             .rate_check_timeout(Duration::from_millis(50))
             .on_rate_check(|_pid| std::future::pending())
@@ -1322,6 +1380,7 @@ pub(crate) mod tests {
         let server = SeaMeetServer::builder()
             .without_listener()
             .udp_port(0)
+            .local_only()
             .on_authenticate(|_room, _token| async {
                 Ok(
                     Admission::identified(ParticipantId::new(uuid::Uuid::from_u128(7)))
@@ -1344,6 +1403,7 @@ pub(crate) mod tests {
         let server = SeaMeetServer::builder()
             .without_listener()
             .udp_port(0)
+            .local_only()
             .allow_unauthenticated_joins()
             .build()
             .await
@@ -1366,6 +1426,7 @@ pub(crate) mod tests {
         let server = SeaMeetServer::builder()
             .without_listener()
             .udp_port(0)
+            .local_only()
             .allow_unauthenticated_joins()
             .build()
             .await
@@ -1383,6 +1444,7 @@ pub(crate) mod tests {
         let server = SeaMeetServer::builder()
             .without_listener()
             .udp_port(0)
+            .local_only()
             .allow_unauthenticated_joins()
             .build()
             .await
@@ -1422,6 +1484,7 @@ pub(crate) mod tests {
         let server = SeaMeetServer::builder()
             .ws_addr("127.0.0.1:0")
             .udp_port(0)
+            .local_only()
             .allow_unauthenticated_joins()
             .shutdown_grace(Duration::from_millis(100))
             .on_connection(|_conn, _handler| std::future::pending())
@@ -1457,6 +1520,7 @@ pub(crate) mod tests {
         let server = SeaMeetServer::builder()
             .ws_addr(ws_addr.to_string())
             .udp_port(0)
+            .local_only()
             .allow_unauthenticated_joins()
             .on_connection(move |conn, handler| {
                 seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1510,6 +1574,7 @@ pub(crate) mod tests {
         let server = SeaMeetServer::builder()
             .ws_addr("127.0.0.1:0")
             .udp_port(0)
+            .local_only()
             .allow_unauthenticated_joins()
             .build()
             .await
@@ -1831,6 +1896,7 @@ pub(crate) mod tests {
         let server = SeaMeetServer::builder()
             .without_listener()
             .udp_port(0)
+            .local_only()
             .allow_unauthenticated_joins()
             .build()
             .await

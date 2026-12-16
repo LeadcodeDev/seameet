@@ -18,6 +18,7 @@
 //! let server = SeaMeetServer::builder()
 //!     .ws_addr("0.0.0.0:3001")
 //!     .udp_port(10000)
+//!     .host_ip("192.0.2.10".parse().expect("ip"))
 //!     .on_authenticate(|_room, token| async move {
 //!         match token.as_deref() {
 //!             Some("secret") => Ok(Admission::anonymous()),

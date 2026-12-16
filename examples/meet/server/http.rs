@@ -317,6 +317,7 @@ mod tests {
         let server = seameet::SeaMeetServer::builder()
             .without_listener()
             .udp_port(0)
+            .local_only()
             .allow_unauthenticated_joins()
             .build()
             .await

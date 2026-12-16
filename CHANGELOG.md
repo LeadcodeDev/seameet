@@ -39,6 +39,10 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Breaking
 
+- `SeaMeetServerBuilder::build` fails with `SeaMeetError::Config` when no
+  address a remote client can reach is set (`host_ip`, `public_ip` or a
+  specific `udp_bind_ip`). `local_only()` accepts the `127.0.0.1` candidate
+  for local development.
 - `SeaMeetServer::run` and `run_until` return `Result<(), SeaMeetError>`:
   `Err(SeaMeetError::Media)` when the UDP reader task ended and the server
   stopped itself.

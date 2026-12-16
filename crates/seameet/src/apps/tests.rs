@@ -133,6 +133,7 @@ pub(crate) async fn server(
         SeaMeetServer::builder()
             .without_listener()
             .udp_port(0)
+            .local_only()
             .allow_unauthenticated_joins(),
     )
     .build()

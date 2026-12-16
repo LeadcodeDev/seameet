@@ -73,6 +73,8 @@ For production use, `SeaMeetServer` wraps the SFU into a ready-to-run server wit
 
 The builder exposes hooks for authentication, rate limiting, and custom connection handling. Server events (peer connect/disconnect, room create/destroy, auth rejection) are emitted on a broadcast channel.
 
+> **A reachable address is required.** `build()` returns `SeaMeetError::Config` unless `host_ip`, `public_ip` or a specific `udp_bind_ip` is set, because the default ICE candidate is `127.0.0.1`. Call `local_only()` to accept that for local development.
+
 > **Authentication is required.** `build()` returns an error unless you call `on_authenticate(...)` or explicitly opt out for local development with `allow_unauthenticated_joins()` (which logs a loud warning at startup). See the [Security model](#security-model) section for the full picture.
 
 ```rust
@@ -84,6 +86,7 @@ async fn main() {
         // Transport
         .ws_addr("0.0.0.0:3001")       // WebSocket signaling endpoint
         .udp_port(10000)                // RTP media port
+        .host_ip("192.0.2.10".parse().unwrap()) // address clients reach; or public_ip behind NAT
         // Limits
         .max_room_members(20)
         .max_chat_history(200)
