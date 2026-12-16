@@ -3,6 +3,7 @@ import type { SignalingMessage } from '@/types'
 import type { UseSignalingReturn } from '@/hooks/useSignaling'
 import type { VideoSettings } from '@/hooks/useMediaDevices'
 import { parseIceServers } from '@/lib/iceServers'
+import { preferSfuVideoCodecs } from '@/lib/sfuCodecs'
 
 // Pre-allocate transceiver slots to avoid renegotiation when peers join.
 // str0m's accept_offer in RTP mode does not support renegotiation reliably,
@@ -498,22 +499,10 @@ export function useWebRTC({
     }
     console.log(`[WebRTC] pre-allocated ${totalSlots} transceiver pairs`)
 
-    // The SFU only accepts VP8: it relabels forwarded RTP with each
-    // receiver's payload type, so every participant must use the same codec.
-    try {
-      const videoCodecs = RTCRtpReceiver.getCapabilities?.('video')?.codecs ?? []
-      if (videoCodecs.length > 0) {
-        const vp8 = videoCodecs.filter(c => c.mimeType === 'video/VP8')
-        const rest = videoCodecs.filter(c => c.mimeType !== 'video/VP8')
-        const preferredCodecs = [...vp8, ...rest]
-        if (localVideoTransceiverRef.current) {
-          try { localVideoTransceiverRef.current.setCodecPreferences(preferredCodecs) } catch { /* browser may not support */ }
-        }
-        for (const slot of pool) {
-          try { slot.videoTransceiver.setCodecPreferences(preferredCodecs) } catch { /* ignore */ }
-        }
-      }
-    } catch { /* RTCRtpReceiver.getCapabilities not available */ }
+    preferSfuVideoCodecs([
+      localVideoTransceiverRef.current,
+      ...pool.map(slot => slot.videoTransceiver),
+    ])
 
     // Create offer FIRST so transceivers get mids assigned.
     renegotiatingRef.current = true
@@ -635,10 +624,12 @@ export function useWebRTC({
       const pc = pcRef.current
       if (!pc) return
       const slots = data.needed_slots
+      const added: RTCRtpTransceiver[] = []
       for (let i = 0; i < slots; i++) {
         pc.addTransceiver('audio', { direction: 'sendrecv' })
-        pc.addTransceiver('video', { direction: 'sendrecv' })
+        added.push(pc.addTransceiver('video', { direction: 'sendrecv' }))
       }
+      preferSfuVideoCodecs(added)
       await renegotiate()
       reconcile(lastParticipantsRef.current)
       return

@@ -349,6 +349,7 @@ pub struct SeaMeetServerBuilder {
     rate_check_timeout: std::time::Duration,
     listener: bool,
     max_connections: usize,
+    max_message_size: usize,
     shutdown_grace: std::time::Duration,
     #[cfg(feature = "recording")]
     recording_shutdown_grace: std::time::Duration,
@@ -388,6 +389,7 @@ impl SeaMeetServerBuilder {
             rate_check_timeout: DEFAULT_RATE_CHECK_TIMEOUT,
             listener: true,
             max_connections: crate::signaling::ws_listener::DEFAULT_MAX_CONNECTIONS,
+            max_message_size: crate::signaling::ws_listener::DEFAULT_MAX_MESSAGE_SIZE,
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             #[cfg(feature = "recording")]
             recording_shutdown_grace: DEFAULT_RECORDING_SHUTDOWN_GRACE,
@@ -409,6 +411,15 @@ impl SeaMeetServerBuilder {
     /// Default: 10 000.
     pub fn max_connections(mut self, max: usize) -> Self {
         self.max_connections = max;
+        self
+    }
+
+    /// Largest WebSocket message a client may send on the listener, in
+    /// bytes. A larger one gets error 413 and the connection is closed with
+    /// code 1009. Default: 256 KiB, enough for an offer with every codec in a
+    /// room of 40. Must be at least 1.
+    pub fn max_message_size(mut self, bytes: usize) -> Self {
+        self.max_message_size = bytes;
         self
     }
 
@@ -661,6 +672,9 @@ impl SeaMeetServerBuilder {
         if self.max_connections == 0 {
             return invalid("max_connections must be at least 1");
         }
+        if self.max_message_size == 0 {
+            return invalid("max_message_size must be at least 1");
+        }
         if self.auth_timeout.is_zero() {
             return invalid("auth_timeout must not be zero");
         }
@@ -724,7 +738,8 @@ impl SeaMeetServerBuilder {
             Some(
                 WsListener::bind(&self.ws_addr)
                     .await?
-                    .with_max_connections(self.max_connections),
+                    .with_max_connections(self.max_connections)
+                    .with_max_message_size(self.max_message_size),
             )
         } else {
             None
@@ -1176,6 +1191,7 @@ pub(crate) mod tests {
             unbound().max_rooms(0),
             unbound().max_room_id_len(0),
             unbound().max_connections(0),
+            unbound().max_message_size(0),
             unbound().auth_timeout(Duration::ZERO),
             unbound().rate_check_timeout(Duration::ZERO),
             unbound().rate_limit(Some(RateLimit::new(0, 10))),

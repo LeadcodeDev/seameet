@@ -41,6 +41,11 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Breaking
 
+- `ws_listener::MAX_MESSAGE_SIZE` (64 KiB) is replaced by
+  `DEFAULT_MAX_MESSAGE_SIZE` (256 KiB), set with
+  `SeaMeetServerBuilder::max_message_size` or
+  `WsListener::with_max_message_size`. An offer for a room of 11 or more
+  exceeded the old limit.
 - `SeaMeetServerBuilder::build` fails with `SeaMeetError::Config` when no
   address a remote client can reach is set (`host_ip`, `public_ip` or a
   specific `udp_bind_ip`). `local_only()` accepts the `127.0.0.1` candidate
@@ -83,6 +88,8 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A message over the size limit gets error 413 and close code 1009 instead
+  of a close that looked normal.
 - A connection task that is cancelled or panics removes its member.
 - A slow `on_rate_check` or `on_authenticate` hook no longer hides a
   shutdown or a kick from the connection.

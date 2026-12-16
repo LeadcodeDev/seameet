@@ -11,7 +11,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{self, Message};
 use tracing::{debug, warn};
 
 use crate::signaling::transport::{
@@ -19,8 +19,14 @@ use crate::signaling::transport::{
     OUTBOUND_QUEUE_CAP,
 };
 
-/// Largest WebSocket message or frame accepted from a client, in bytes.
-pub const MAX_MESSAGE_SIZE: usize = 64 * 1024;
+/// Default largest WebSocket message or frame accepted from a client, in
+/// bytes. An offer with every codec costs about 6 KB per participant, so this
+/// covers a room of 40.
+pub const DEFAULT_MAX_MESSAGE_SIZE: usize = 256 * 1024;
+
+const MESSAGE_TOO_BIG: &str = "message too big";
+const CLOSE_MESSAGE_TOO_BIG: u16 = 1009;
+const ERROR_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Default cap on simultaneously open WebSocket connections.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 10_000;
@@ -39,6 +45,31 @@ const PING_INTERVAL: Duration = Duration::from_secs(10);
 struct WsReader<S> {
     stream: futures_util::stream::SplitStream<tokio_tungstenite::WebSocketStream<S>>,
     idle_timeout: Duration,
+    sink: Option<WsSink>,
+    max_message_size: usize,
+}
+
+impl<S> WsReader<S> {
+    async fn refuse_oversized(&mut self) {
+        let Some(sink) = self.sink.take() else {
+            return;
+        };
+        warn!(
+            limit = self.max_message_size,
+            "message over the size limit, closing"
+        );
+        let error = serde_json::to_string(&crate::signaling::SdpMessage::Error {
+            code: 413,
+            message: format!(
+                "{MESSAGE_TOO_BIG}: limit is {} bytes",
+                self.max_message_size
+            ),
+        })
+        .ok();
+        if sink.close(Close::new(CLOSE_MESSAGE_TOO_BIG, MESSAGE_TOO_BIG, error)) {
+            let _ = tokio::time::timeout(ERROR_FLUSH_TIMEOUT, sink.closed()).await;
+        }
+    }
 }
 
 impl<S> ConnectionReader for WsReader<S>
@@ -59,6 +90,10 @@ where
                     }
                     Ok(Some(Ok(Message::Close(_)))) | Ok(None) => return None,
                     Ok(Some(Ok(_))) => continue,
+                    Ok(Some(Err(tungstenite::Error::Capacity(_)))) => {
+                        self.refuse_oversized().await;
+                        return None;
+                    }
                     Ok(Some(Err(_))) => return None,
                 }
             }
@@ -79,6 +114,7 @@ pub struct WsListener {
     handshakes: JoinSet<Option<IncomingConnection>>,
     handshake_timeout: Duration,
     connections: Arc<Semaphore>,
+    max_message_size: usize,
 }
 
 impl WsListener {
@@ -90,7 +126,16 @@ impl WsListener {
             handshakes: JoinSet::new(),
             handshake_timeout: HANDSHAKE_TIMEOUT,
             connections: Arc::new(Semaphore::new(DEFAULT_MAX_CONNECTIONS)),
+            max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
         })
+    }
+
+    /// Caps the size of a message or frame from a client. A client that
+    /// sends more gets an error 413 and the connection is closed with code
+    /// 1009. Default: [`DEFAULT_MAX_MESSAGE_SIZE`].
+    pub fn with_max_message_size(mut self, bytes: usize) -> Self {
+        self.max_message_size = bytes;
+        self
     }
 
     /// Caps the number of simultaneously open connections.
@@ -105,10 +150,10 @@ impl WsListener {
     }
 }
 
-fn ws_config() -> WebSocketConfig {
+fn ws_config(max_message_size: usize) -> WebSocketConfig {
     WebSocketConfig {
-        max_message_size: Some(MAX_MESSAGE_SIZE),
-        max_frame_size: Some(MAX_MESSAGE_SIZE),
+        max_message_size: Some(max_message_size),
+        max_frame_size: Some(max_message_size),
         ..WebSocketConfig::default()
     }
 }
@@ -117,9 +162,11 @@ async fn handshake(
     stream: TcpStream,
     addr: SocketAddr,
     timeout: Duration,
+    max_message_size: usize,
     permit: OwnedSemaphorePermit,
 ) -> Option<IncomingConnection> {
-    let accept = tokio_tungstenite::accept_async_with_config(stream, Some(ws_config()));
+    let accept =
+        tokio_tungstenite::accept_async_with_config(stream, Some(ws_config(max_message_size)));
     let ws = match tokio::time::timeout(timeout, accept).await {
         Ok(Ok(ws)) => ws,
         Ok(Err(e)) => {
@@ -140,12 +187,15 @@ async fn handshake(
         write_loop(ws_sink, rx, closing).await;
     });
 
+    let writer = tx.with_overflow_abort(writer_task.abort_handle());
     Some(IncomingConnection {
         reader: Box::new(WsReader {
             stream: ws_stream,
             idle_timeout: IDLE_TIMEOUT,
+            sink: Some(writer.clone()),
+            max_message_size,
         }),
-        writer: tx.with_overflow_abort(writer_task.abort_handle()),
+        writer,
         writer_handle: Some(writer_task.abort_handle()),
     })
 }
@@ -223,6 +273,7 @@ impl TransportListener for WsListener {
                                     stream,
                                     addr,
                                     self.handshake_timeout,
+                                    self.max_message_size,
                                     permit,
                                 ));
                             }
@@ -260,6 +311,8 @@ mod tests {
         let mut reader = WsReader {
             stream: server_stream,
             idle_timeout: Duration::from_millis(150),
+            sink: None,
+            max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
         };
 
         // A text frame is delivered.
@@ -277,28 +330,73 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oversized_text_frame_closes_reader() {
-        let (server_io, client_io) = tokio::io::duplex(256 * 1024);
-        let server_ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
-            server_io,
-            Role::Server,
-            Some(ws_config()),
-        )
-        .await;
-        let mut client_ws =
-            tokio_tungstenite::WebSocketStream::from_raw_socket(client_io, Role::Client, None)
-                .await;
-        let (_server_sink, server_stream) = server_ws.split();
-        let mut reader = WsReader {
-            stream: server_stream,
-            idle_timeout: Duration::from_secs(5),
-        };
-
-        client_ws
-            .send(Message::Text("x".repeat(MAX_MESSAGE_SIZE + 1)))
+    async fn oversized_message_gets_an_error_then_a_close_frame() {
+        let mut listener = WsListener::bind("127.0.0.1:0")
             .await
+            .unwrap()
+            .with_max_message_size(1024);
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::spawn(async move {
+            let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+                .await
+                .unwrap();
+            ws.send(Message::Text("x".repeat(1000))).await.unwrap();
+            ws.send(Message::Text("x".repeat(1025))).await.unwrap();
+            let mut seen = Vec::new();
+            while let Some(Ok(msg)) = ws.next().await {
+                let last = msg.is_close();
+                seen.push(msg);
+                if last {
+                    break;
+                }
+            }
+            seen
+        });
+        let mut conn = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
             .unwrap();
-        assert_eq!(reader.recv().await, None);
+        assert_eq!(conn.reader.recv().await.map(|t| t.len()), Some(1000));
+        assert_eq!(conn.reader.recv().await, None);
+        drop(conn);
+
+        let seen = tokio::time::timeout(Duration::from_secs(2), client)
+            .await
+            .unwrap()
+            .unwrap();
+        let Some((Message::Close(Some(frame)), before)) = seen.split_last() else {
+            panic!("no close frame: {seen:?}");
+        };
+        assert_eq!(u16::from(frame.code), CLOSE_MESSAGE_TOO_BIG);
+        let [Message::Text(error)] = before else {
+            panic!("expected one error before the close: {before:?}");
+        };
+        let error: crate::signaling::SdpMessage = serde_json::from_str(error).unwrap();
+        assert!(matches!(
+            error,
+            crate::signaling::SdpMessage::Error { code: 413, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn default_limit_accepts_an_offer_for_a_full_room() {
+        let mut listener = WsListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let offer = "x".repeat(25 * 6_000);
+        let sent = offer.len();
+        let client = tokio::spawn(async move {
+            let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+                .await
+                .unwrap();
+            ws.send(Message::Text(offer)).await.unwrap();
+            ws
+        });
+        let mut conn = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(conn.reader.recv().await.map(|t| t.len()), Some(sent));
+        let _ws = client.await.unwrap();
     }
 
     #[tokio::test]
@@ -314,6 +412,8 @@ mod tests {
         let mut reader = WsReader {
             stream: server_stream,
             idle_timeout: Duration::from_millis(200),
+            sink: None,
+            max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
         };
 
         let pinger = tokio::spawn(async move {
