@@ -29,6 +29,8 @@ pub enum AuthConfig {
 pub enum ConfigError {
     #[error("incomplete JWKS configuration: {} must be set", .0.join(", "))]
     IncompleteJwks(Vec<&'static str>),
+    #[error("SEAMEET_JWKS_URL must be an https:// URL")]
+    InsecureJwksUrl,
     #[error(
         "no authentication configured: set SEAMEET_AUTH_TOKEN, or SEAMEET_JWKS_URL with \
          SEAMEET_OIDC_ISSUER and SEAMEET_OIDC_AUDIENCE, or SEAMEET_ALLOW_UNAUTHENTICATED=true \
@@ -122,7 +124,7 @@ pub fn auth_config(env: impl Fn(&str) -> Option<String>) -> Result<AuthConfig, C
             [(_, Some(jwks_url)), (_, Some(issuer)), (_, Some(audience))] => Some(JwksConfig {
                 issuer,
                 audience,
-                jwks_url,
+                jwks_url: https_url(jwks_url)?,
                 pid_namespace: get("SEAMEET_PID_NAMESPACE")
                     .and_then(|s| Uuid::from_str(s.trim()).ok())
                     .unwrap_or(DEFAULT_PID_NAMESPACE),
@@ -153,6 +155,16 @@ pub fn auth_config(env: impl Fn(&str) -> Option<String>) -> Result<AuthConfig, C
         (None, Some(token), false) => Ok(AuthConfig::SharedSecret { token, host_token }),
         (None, None, true) => Ok(AuthConfig::Open { host_token }),
         (None, None, false) => Err(ConfigError::NoAuthentication),
+    }
+}
+
+fn https_url(url: String) -> Result<String, ConfigError> {
+    let url = url.trim();
+    match url.get(..8) {
+        Some(scheme) if scheme.eq_ignore_ascii_case("https://") && url.len() > 8 => {
+            Ok(url.to_owned())
+        }
+        _ => Err(ConfigError::InsecureJwksUrl),
     }
 }
 
@@ -235,6 +247,23 @@ mod tests {
         assert_eq!(config.issuer, "https://idp.example.com");
         assert_eq!(config.audience, "seameet");
         assert_eq!(config.pid_namespace, DEFAULT_PID_NAMESPACE);
+    }
+
+    #[test]
+    fn jwks_url_without_https_is_refused() {
+        for url in [
+            "http://idp.example.com/jwks.json",
+            "idp.example.com/jwks.json",
+            "https://",
+        ] {
+            let mut vars = JWKS.to_vec();
+            vars[0] = (JWKS_URL, url);
+            assert_eq!(
+                auth_config(env(&vars)),
+                Err(ConfigError::InsecureJwksUrl),
+                "{url}"
+            );
+        }
     }
 
     #[test]

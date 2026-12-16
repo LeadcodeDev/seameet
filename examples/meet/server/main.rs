@@ -208,7 +208,13 @@ async fn main() -> ExitCode {
     };
     let auth: Arc<dyn AuthProvider> = match auth_config {
         AuthConfig::Jwks(config) => {
-            let jwks_auth = JwksAuth::new(config);
+            let jwks_auth = match JwksAuth::new(config) {
+                Ok(auth) => auth,
+                Err(error) => {
+                    error!(%error, "cannot build the JWKS http client, not starting");
+                    return ExitCode::FAILURE;
+                }
+            };
             info!(
                 issuer = %jwks_auth.config().issuer,
                 audience = %jwks_auth.config().audience,
