@@ -219,9 +219,9 @@ export default function RoomPage() {
   // Gate the REST POST on authToken being ready: we want the
   // Authorization header set on the very first request.
   const { session, status, error, retry } = useRoomSession(
-    authToken ? code : undefined,
-    authToken ? displayName ?? undefined : undefined,
-    { authToken: authToken ?? undefined },
+    authToken !== null ? code : undefined,
+    authToken !== null ? displayName ?? undefined : undefined,
+    { authToken: authToken || undefined },
   )
 
   if (!code) {
@@ -236,7 +236,7 @@ export default function RoomPage() {
     return <SessionExpired onRelogin={() => navigate(lobbyPath(code))} />
   }
 
-  if (!authToken || status !== 'ready' || !session) {
+  if (authToken === null || status !== 'ready' || !session) {
     return (
       <SessionGate
         status={status === 'ready' ? 'creating' : status}
