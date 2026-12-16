@@ -13,7 +13,7 @@ RUN cargo build --release --locked -p meet --features s3
 
 # ---
 
-FROM debian:bookworm-20251117-slim
+FROM debian:bookworm-20261123-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
