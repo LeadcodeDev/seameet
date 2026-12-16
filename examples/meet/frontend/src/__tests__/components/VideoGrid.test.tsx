@@ -31,6 +31,7 @@ interface MockCallValues {
   recentSpeakers: string[]
   participantId: string
   verificationStatus: (peerId: string) => 'unverified' | 'verified' | 'changed'
+  setVisibleVideo: (ids: ReadonlySet<string>) => void
 }
 
 let mockCallValues: MockCallValues
@@ -66,6 +67,7 @@ function setCallValues(overrides: Partial<MockCallValues> = {}) {
     recentSpeakers: [],
     participantId: 'local-id',
     verificationStatus: () => 'unverified',
+    setVisibleVideo: () => {},
     ...overrides,
   }
 }
@@ -221,5 +223,18 @@ describe('VideoGrid — uniform grid', () => {
     // But avatar-placeholders inside VideoTile exist for the non-budget peers
     const avatarPlaceholders = container.querySelectorAll('[data-testid="avatar-placeholder"]')
     expect(avatarPlaceholders.length).toBeGreaterThan(0)
+  })
+})
+
+describe('VideoGrid video subscription', () => {
+  it('reports the visible set to the call context', () => {
+    const setVisibleVideo = vi.fn()
+    setCallValues({
+      remotePeers: new Map([['a', makePeer('a', 'A')], ['b', makePeer('b', 'B')]]),
+      setVisibleVideo,
+    })
+    render(<VideoGrid />)
+    expect(setVisibleVideo).toHaveBeenCalledTimes(1)
+    expect(Array.from(setVisibleVideo.mock.calls[0][0]).sort()).toEqual(['a', 'b'])
   })
 })

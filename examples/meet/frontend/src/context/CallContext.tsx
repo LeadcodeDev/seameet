@@ -6,9 +6,10 @@ import { useWebRTC, isMediaSessionEnded, type RemotePeer } from '@/hooks/useWebR
 import { useE2EE, type E2EEPeerState, type IdentityChange } from '@/hooks/useE2EE'
 import type { ChatMessage } from '@/components/ChatPanel'
 import type { SignalingMessage } from '@/types'
-import { reduceConnectedApps, type ConnectedApps } from '@/lib/connectedApps'
+import { classifyIds, reduceConnectedApps, type ConnectedApps, type IdClasses } from '@/lib/connectedApps'
 import { reduceRecording, isRecordingNotice, type RecordingState } from '@/lib/recording'
 import { pushRecentSpeaker } from '@/lib/roomMode'
+import { pausedVideoIds, VideoSubscriptionTracker } from '@/lib/videoSubscription'
 import { useVerification, type VerificationStatus } from '@/hooks/useVerification'
 import { appKeyStatus, parseExpectedFingerprint, type AppKeyStatus } from '@/lib/appTrust'
 
@@ -88,6 +89,7 @@ interface CallContextValue {
   /** Clear a peer's verification flag (manual revoke / dismiss warning). */
   clearPeerVerification: (peerId: string) => void
   mediaError: string | null
+  setVisibleVideo: (ids: ReadonlySet<string>) => void
 }
 
 const CallContext = createContext<CallContextValue | null>(null)
@@ -122,6 +124,12 @@ export function CallProvider({ participantId, displayName, roomId, authToken, in
   // Ref-based message routing: useSignaling → useWebRTC
   const webrtcHandlerRef = useRef<(msg: SignalingMessage) => void>(() => {})
   const [connectedApps, setConnectedApps] = useState<ConnectedApps>(new Map())
+  const idClassesRef = useRef<IdClasses>(new Map())
+  const updateConnectedApps = (msg: SignalingMessage) => {
+    const classes = classifyIds(idClassesRef.current, msg)
+    idClassesRef.current = classes
+    setConnectedApps(prev => reduceConnectedApps(prev, msg, classes))
+  }
   const [recording, setRecording] = useState<RecordingState | null>(null)
   const [recordingNotice, setRecordingNotice] = useState<string | null>(null)
 
@@ -129,7 +137,7 @@ export function CallProvider({ participantId, displayName, roomId, authToken, in
     onMessage: (msg) => {
       if (msg.type === 'ready') awaitingReadyRef.current = false
       if (msg.type === 'app_attached' || msg.type === 'app_detached') {
-        setConnectedApps(prev => reduceConnectedApps(prev, msg))
+        updateConnectedApps(msg)
         return
       }
       if (msg.type === 'recording_started' || msg.type === 'recording_stopped') {
@@ -137,7 +145,7 @@ export function CallProvider({ participantId, displayName, roomId, authToken, in
         return
       }
       if (msg.type === 'room_status') {
-        setConnectedApps(prev => reduceConnectedApps(prev, msg))
+        updateConnectedApps(msg)
         setRecording(prev => reduceRecording(prev, msg, Date.now()))
       }
       // Route E2EE signaling messages to the E2EE hook
@@ -267,7 +275,7 @@ export function CallProvider({ participantId, displayName, roomId, authToken, in
       joinedRef.current = true
       awaitingReadyRef.current = true
       console.log(`[CallContext] joining room ${roomId} as ${participantId.slice(0, 8)}`)
-      signaling.join(participantId, roomId, displayName, authToken)
+      signaling.join(participantId, roomId, displayName, authToken || undefined)
       // Signal current mute state (correct on first join and on reconnection)
       signaling.send({ type: videoEnabledRef.current ? 'unmute_video' : 'mute_video', from: participantId, room_id: roomId })
       signaling.send({ type: audioEnabledRef.current ? 'unmute_audio' : 'mute_audio', from: participantId, room_id: roomId })
@@ -386,6 +394,20 @@ export function CallProvider({ participantId, displayName, roomId, authToken, in
     }
     prevAppIdsRef.current = currentIds
   }, [connectedApps, e2ee])
+
+  const [visibleVideo, setVisibleVideo] = useState<ReadonlySet<string> | null>(null)
+  const subscriptionRef = useRef(new VideoSubscriptionTracker())
+  useEffect(() => {
+    if (!joined || signaling.state !== 'open') {
+      subscriptionRef.current.reset()
+      return
+    }
+    if (visibleVideo === null) return
+    const paused = subscriptionRef.current.next(pausedVideoIds(Array.from(webrtc.remotePeers.keys()), visibleVideo))
+    if (paused !== null) {
+      signaling.send({ type: 'video_subscription', from: participantId, room_id: roomId, paused })
+    }
+  }, [joined, signaling, visibleVideo, webrtc.remotePeers, participantId, roomId])
 
   const handleSendChatMessage = useCallback((content: string) => {
     if (signaling.state !== 'open') {
@@ -512,6 +534,7 @@ export function CallProvider({ participantId, displayName, roomId, authToken, in
     markPeerVerified: verification.markVerified,
     clearPeerVerification: verification.clear,
     mediaError: media.error,
+    setVisibleVideo,
   }
 
   return (

@@ -1,6 +1,8 @@
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Instant;
 
-use axum::extract::{Path, State};
+use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -15,6 +17,7 @@ use uuid::Uuid;
 
 const MAX_ROOM_ID_LEN: usize = 64;
 const MAX_DISPLAY_NAME_LEN: usize = 64;
+pub const TOO_MANY_ATTEMPTS: &str = "too many failed attempts, retry later";
 
 /// Authentication contract for the HTTP layer. Integrators implement this
 /// to plug their own remote auth provider (e.g. JWT validation against a
@@ -55,6 +58,24 @@ pub struct AppState {
     /// answers 503 so that a load balancer stops sending new clients while
     /// connections drain and recordings finalise.
     pub shutdown: Option<ShutdownHandle>,
+    /// Failed authentications per client address, shared with the
+    /// WebSocket `join`.
+    pub failures: Arc<crate::throttle::AuthFailures>,
+    /// Behind a reverse proxy the peer address is the proxy's: the client
+    /// is the first address of `X-Forwarded-For`.
+    pub behind_proxy: bool,
+}
+
+pub fn client_ip(behind_proxy: bool, headers: &HeaderMap, peer: Option<IpAddr>) -> Option<IpAddr> {
+    if !behind_proxy {
+        return peer;
+    }
+    headers
+        .get("x-forwarded-for")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .and_then(|first| first.trim().parse().ok())
+        .or(peer)
 }
 
 async fn healthz(State(state): State<AppState>) -> StatusCode {
@@ -121,6 +142,7 @@ pub fn router(state: AppState) -> Router {
 /// there. The HTTP layer no longer issues its own session token.
 async fn create_participant(
     State(state): State<AppState>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
     Path(room_id): Path<String>,
     headers: HeaderMap,
     Json(body): Json<CreateParticipantBody>,
@@ -149,9 +171,25 @@ async fn create_participant(
         .and_then(|s| s.strip_prefix("Bearer ").map(str::trim))
         .filter(|s| !s.is_empty());
 
+    let peer = connect_info.map(|ConnectInfo(addr)| addr.ip());
+    let ip = client_ip(state.behind_proxy, &headers, peer);
+    let now = Instant::now();
+    if ip.is_some_and(|ip| !state.failures.allows(ip, now)) {
+        return error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_attempts",
+            TOO_MANY_ATTEMPTS,
+        );
+    }
     let outcome = state
         .auth
         .authorize(bearer, &room_id, display_name.as_deref());
+    if let Some(ip) = ip {
+        match outcome {
+            AuthOutcome::Rejected(_) => state.failures.failed(ip, now),
+            _ => state.failures.succeeded(ip),
+        }
+    }
     let pid = match outcome {
         AuthOutcome::Authenticated { identity, .. } => identity,
         AuthOutcome::Anonymous { .. } => ParticipantId::new(Uuid::new_v4()),
@@ -247,6 +285,8 @@ mod tests {
             auth: Arc::new(Fixed(AuthOutcome::Anonymous { role: Role::Member })),
             allowed_origins: parse_allowed_origins("https://meet.example.com"),
             shutdown: None,
+            failures: Arc::default(),
+            behind_proxy: false,
         });
         let request = axum::http::Request::builder()
             .method(Method::OPTIONS)
@@ -295,12 +335,120 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repeated_failures_from_one_address_get_429() {
+        use axum::extract::connect_info::MockConnectInfo;
+        use tower::ServiceExt;
+        let app = router(AppState {
+            auth: Arc::new(Fixed(AuthOutcome::Rejected("no".to_owned()))),
+            allowed_origins: Vec::new(),
+            shutdown: None,
+            failures: Arc::default(),
+            behind_proxy: false,
+        })
+        .layer(MockConnectInfo(SocketAddr::from(([192, 0, 2, 9], 4000))));
+        let attempt = |app: Router| async move {
+            let request = axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/rooms/r/participants")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer guess")
+                .body(axum::body::Body::from("{}"))
+                .unwrap();
+            app.oneshot(request).await.unwrap().status()
+        };
+        for _ in 0..crate::throttle::MAX_FAILURES {
+            assert_eq!(attempt(app.clone()).await, StatusCode::UNAUTHORIZED);
+        }
+        assert_eq!(attempt(app).await, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    fn forwarded(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", HeaderValue::from_str(value).unwrap());
+        headers
+    }
+
+    #[test]
+    fn client_ip_uses_the_peer_unless_behind_a_proxy() {
+        let peer: IpAddr = "10.0.0.2".parse().unwrap();
+        let headers = forwarded("203.0.113.7");
+        assert_eq!(client_ip(false, &headers, Some(peer)), Some(peer));
+        assert_eq!(
+            client_ip(true, &headers, Some(peer)),
+            Some("203.0.113.7".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn client_ip_takes_the_first_forwarded_address() {
+        let peer: IpAddr = "10.0.0.2".parse().unwrap();
+        assert_eq!(
+            client_ip(true, &forwarded(" 203.0.113.7 , 198.51.100.1"), Some(peer)),
+            Some("203.0.113.7".parse().unwrap())
+        );
+        assert_eq!(
+            client_ip(true, &forwarded("2001:db8::1, 10.0.0.1"), Some(peer)),
+            Some("2001:db8::1".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn client_ip_falls_back_to_the_peer() {
+        let peer: IpAddr = "10.0.0.2".parse().unwrap();
+        assert_eq!(client_ip(true, &HeaderMap::new(), Some(peer)), Some(peer));
+        assert_eq!(
+            client_ip(true, &forwarded("unknown"), Some(peer)),
+            Some(peer)
+        );
+        assert_eq!(client_ip(true, &forwarded(""), Some(peer)), Some(peer));
+        assert_eq!(client_ip(true, &HeaderMap::new(), None), None);
+    }
+
+    #[tokio::test]
+    async fn behind_a_proxy_failures_are_counted_per_forwarded_client() {
+        use axum::extract::connect_info::MockConnectInfo;
+        use tower::ServiceExt;
+        let app = router(AppState {
+            auth: Arc::new(Fixed(AuthOutcome::Rejected("no".to_owned()))),
+            allowed_origins: Vec::new(),
+            shutdown: None,
+            failures: Arc::default(),
+            behind_proxy: true,
+        })
+        .layer(MockConnectInfo(SocketAddr::from(([10, 0, 0, 1], 4000))));
+        let attempt = |app: Router, client: &'static str| async move {
+            let request = axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/rooms/r/participants")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer guess")
+                .header("x-forwarded-for", client)
+                .body(axum::body::Body::from("{}"))
+                .unwrap();
+            app.oneshot(request).await.unwrap().status()
+        };
+        for _ in 0..crate::throttle::MAX_FAILURES {
+            assert_eq!(
+                attempt(app.clone(), "203.0.113.7").await,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        assert_eq!(
+            attempt(app.clone(), "203.0.113.7").await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(attempt(app, "203.0.113.8").await, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
     async fn healthz_returns_ok() {
         use tower::ServiceExt;
         let app = router(AppState {
             auth: Arc::new(Fixed(AuthOutcome::Rejected("no".to_owned()))),
             allowed_origins: Vec::new(),
             shutdown: None,
+            failures: Arc::default(),
+            behind_proxy: false,
         });
         let request = axum::http::Request::builder()
             .method(Method::GET)
@@ -317,6 +465,7 @@ mod tests {
         let server = seameet::SeaMeetServer::builder()
             .without_listener()
             .udp_port(0)
+            .local_only()
             .allow_unauthenticated_joins()
             .build()
             .await
@@ -326,6 +475,8 @@ mod tests {
             auth: Arc::new(Fixed(AuthOutcome::Rejected("no".to_owned()))),
             allowed_origins: Vec::new(),
             shutdown: Some(shutdown.clone()),
+            failures: Arc::default(),
+            behind_proxy: false,
         });
         let status = |app: Router| async move {
             let request = axum::http::Request::builder()

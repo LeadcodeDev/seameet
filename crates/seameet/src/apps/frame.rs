@@ -19,7 +19,8 @@ const E2EE_HEADER_LEN: usize = 5;
 const TAG_LEN: usize = 16;
 const NONCE_LEN: usize = 12;
 const MAX_KEYS_PER_SENDER: usize = 4;
-const MAX_FORWARD_SKIP: u64 = 30_000;
+const MAX_INITIAL_SKIP: u64 = 30_000;
+const MAX_SYNCED_SKIP: u64 = 256;
 const MAX_SKIPPED_KEYS: usize = 256;
 const REPLAY_WINDOW: u32 = 128;
 
@@ -56,18 +57,25 @@ pub struct FrameDecryptor {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum FrameError {
+    /// No sender key is known for the participant.
     #[error("no sender key for this participant")]
     NoKey,
+    /// The frame names a key id with no known key.
     #[error("unknown key id {0}")]
     UnknownKeyId(u8),
+    /// The frame is too short or otherwise not a valid E2EE frame.
     #[error("malformed frame")]
     Malformed,
+    /// The frame counter was already accepted.
     #[error("replayed frame")]
     Replayed,
+    /// The frame counter is older than the replay window.
     #[error("frame counter is behind the chain")]
     TooOld,
+    /// The frame counter is too far ahead of the last accepted one.
     #[error("frame counter is too far ahead")]
     TooFarAhead,
+    /// The authentication tag does not verify.
     #[error("frame does not authenticate")]
     Authentication,
 }
@@ -214,6 +222,7 @@ struct Chain {
     chain_key: Secret,
     base_salt: Zeroizing<[u8; NONCE_LEN]>,
     next_ctr: u64,
+    caught_up: bool,
     skipped: BTreeMap<u64, Secret>,
     replay: ReplayWindow,
 }
@@ -233,6 +242,7 @@ impl Chain {
             chain_key: derive(ikm, format!("seameet-chain-{key_id}").as_bytes())?,
             base_salt: derive(ikm, format!("seameet-salt-{key_id}").as_bytes())?,
             next_ctr: 1,
+            caught_up: false,
             skipped: BTreeMap::new(),
             replay: ReplayWindow::default(),
         })
@@ -271,6 +281,7 @@ impl Chain {
             }
         }
         self.replay.record(parsed.ctr);
+        self.caught_up = true;
         let mut out = Vec::with_capacity(parsed.header.len() + plain.len());
         out.extend_from_slice(parsed.header);
         out.extend_from_slice(&plain);
@@ -281,7 +292,7 @@ impl Chain {
         if target < self.next_ctr {
             return Err(FrameError::TooOld);
         }
-        if target - self.next_ctr > MAX_FORWARD_SKIP {
+        if target - self.next_ctr > self.max_skip() {
             return Err(FrameError::TooFarAhead);
         }
         let keep_from = target.saturating_sub(MAX_SKIPPED_KEYS as u64);
@@ -298,6 +309,14 @@ impl Chain {
             chain_key: next_chain_key(&chain_key)?,
             skipped,
         })
+    }
+
+    fn max_skip(&self) -> u64 {
+        if self.caught_up {
+            MAX_SYNCED_SKIP
+        } else {
+            MAX_INITIAL_SKIP
+        }
     }
 
     fn nonce(&self, ctr: u32) -> [u8; NONCE_LEN] {
@@ -495,14 +514,10 @@ mod tests {
         let fixture = frames();
         let mut count = 0;
         for (index, client) in fixture.clients.iter().enumerate() {
-            let (tx, mut dec) = decryptor();
             let from = id(index);
-            let mut installed = Vec::new();
             for frame in &client.frames {
-                if !installed.contains(&frame.key_id) {
-                    install(&tx, index, frame.key_id);
-                    installed.push(frame.key_id);
-                }
+                let (tx, mut dec) = decryptor();
+                install(&tx, index, frame.key_id);
                 let out = dec
                     .decrypt(from, &hex(&frame.encrypted_hex))
                     .unwrap_or_else(|e| {
@@ -537,12 +552,16 @@ mod tests {
     }
 
     #[test]
-    fn audio_gap_after_catch_up_still_decrypts() {
+    fn gap_within_the_window_after_catch_up_decrypts_and_a_larger_one_is_refused() {
         let (tx, mut dec) = decryptor();
         install(&tx, A, 0);
         assert_eq!(decrypt_a(&mut dec, 0, 1), Ok(plaintext(A, 0, 1)));
         assert_eq!(decrypt_a(&mut dec, 0, 3), Ok(plaintext(A, 0, 3)));
-        assert_eq!(decrypt_a(&mut dec, 0, 300), Ok(plaintext(A, 0, 300)));
+        assert_eq!(decrypt_a(&mut dec, 0, 300), Err(FrameError::TooFarAhead));
+
+        let (tx, mut fresh) = decryptor();
+        install(&tx, A, 0);
+        assert_eq!(decrypt_a(&mut fresh, 0, 300), Ok(plaintext(A, 0, 300)));
     }
 
     #[test]
@@ -594,6 +613,38 @@ mod tests {
 
         assert_eq!(dec.decrypt(id(A), &genuine), Ok(plaintext(A, 0, 1)));
         assert_eq!(decrypt_a(&mut dec, 0, 3), Ok(plaintext(A, 0, 3)));
+    }
+
+    #[test]
+    fn a_synced_chain_refuses_a_jump_larger_than_the_skipped_key_window() {
+        let key = sender_key(A, 0);
+        let mut chain = Chain::new(0, &key).unwrap();
+        let start = chain.next_ctr;
+        assert!(chain.advance_to(start + MAX_INITIAL_SKIP).is_ok());
+        chain.caught_up = true;
+        assert!(chain.advance_to(start + MAX_SYNCED_SKIP).is_ok());
+        assert_eq!(
+            chain.advance_to(start + MAX_SYNCED_SKIP + 1).err(),
+            Some(FrameError::TooFarAhead)
+        );
+    }
+
+    #[test]
+    fn the_first_decrypted_frame_marks_the_chain_in_sync() {
+        let (tx, mut dec) = decryptor();
+        install(&tx, A, 0);
+        let genuine = encrypted(A, 0, 1);
+        assert_eq!(
+            dec.decrypt(id(A), &with_ctr(&genuine, 2_000)),
+            Err(FrameError::Authentication)
+        );
+        assert!(!dec.senders[&id(A)][0].caught_up);
+        assert_eq!(dec.decrypt(id(A), &genuine), Ok(plaintext(A, 0, 1)));
+        assert!(dec.senders[&id(A)][0].caught_up);
+        assert_eq!(
+            dec.decrypt(id(A), &with_ctr(&genuine, 2_000)),
+            Err(FrameError::TooFarAhead)
+        );
     }
 
     #[test]

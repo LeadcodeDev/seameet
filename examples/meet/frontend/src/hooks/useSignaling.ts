@@ -2,6 +2,8 @@ import { useRef, useCallback, useState, useEffect } from 'react'
 import type { SignalingMessage } from '@/types'
 import { defaultWsUrl } from '@/lib/endpoints'
 
+export const PROTOCOL_VERSION = 1
+
 const REPLAYABLE_SLOT: Partial<Record<SignalingMessage['type'], string>> = {
   mute_audio: 'audio',
   unmute_audio: 'audio',
@@ -122,6 +124,7 @@ export function useSignaling({ url, onMessage }: UseSignalingOptions): UseSignal
       room_id: roomId,
       display_name: displayName,
       token,
+      protocol: PROTOCOL_VERSION,
     })
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       const queued = outboundQueueRef.current

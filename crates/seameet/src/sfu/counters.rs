@@ -11,6 +11,7 @@ pub(crate) struct Counters {
     send_errors: AtomicU64,
     unrouted: AtomicU64,
     route_refusals: AtomicU64,
+    datagrams_dropped: AtomicU64,
 }
 
 impl Counters {
@@ -49,6 +50,11 @@ impl Counters {
         self.route_refusals.fetch_add(1, Ordering::Relaxed);
     }
 
+    #[inline]
+    pub(crate) fn datagram_dropped(&self) {
+        self.datagrams_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(crate) fn snapshot(&self, rooms: usize, participants: usize) -> ServerStats {
         ServerStats {
             rooms,
@@ -60,6 +66,7 @@ impl Counters {
             send_errors: self.send_errors.load(Ordering::Relaxed),
             packets_unrouted: self.unrouted.load(Ordering::Relaxed),
             route_refusals: self.route_refusals.load(Ordering::Relaxed),
+            datagrams_dropped: self.datagrams_dropped.load(Ordering::Relaxed),
         }
     }
 }

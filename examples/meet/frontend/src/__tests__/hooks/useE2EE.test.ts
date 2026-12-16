@@ -746,6 +746,23 @@ describe('useE2EE', () => {
       expect(change?.fingerprint).not.toBe(fingerprint)
     })
 
+    it('an app_detached carrying a participant id keeps its pinned identity', async () => {
+      const t = await setup()
+      await act(async () => { await t.result.current.onPeerJoined('peer-1') })
+      await t.receive(await publicKeyFrom('peer-1'))
+      const fingerprint = t.result.current.identityFingerprints.get('peer-1')
+      expect(fingerprint).toBeDefined()
+
+      await act(async () => { await t.result.current.onAppAttached('peer-1') })
+      await act(async () => { t.result.current.onAppDetached('peer-1') })
+      await t.receive(await publicKeyFrom('peer-1', await t.otherIdentity()))
+
+      expect(t.result.current.appAccess.has('peer-1')).toBe(false)
+      expect(t.result.current.identityFingerprints.get('peer-1')).toBe(fingerprint)
+      expect(t.result.current.identityChanges.has('peer-1')).toBe(true)
+      expect(t.keysTo('peer-1')).toHaveLength(1)
+    })
+
     it('keeps answering the pinned identity while another one is held', async () => {
       const t = await setup()
       await act(async () => { await t.result.current.onPeerJoined('peer-1') })

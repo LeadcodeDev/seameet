@@ -179,12 +179,14 @@ impl SfuServer {
 
         let all_peers: Peers = Arc::new(RwLock::new(HashMap::new()));
         let routes: RouteTable = Arc::default();
+        let counters: Arc<Counters> = Arc::default();
 
         // Spawn UDP reader.
         let reader = tokio::spawn(udp_reader(
             Arc::clone(&shared_socket),
             Arc::clone(&all_peers),
             Arc::clone(&routes),
+            Arc::clone(&counters),
         ));
         let reader_abort = reader.abort_handle();
         let reader_stopped = watch::Sender::new(false);
@@ -207,7 +209,7 @@ impl SfuServer {
             media_tasks: std::sync::Mutex::new(tokio::task::JoinSet::new()),
             taps: TapRegistry::default(),
             signaling: Arc::new(RwLock::new(SignalingState::new())),
-            counters: Arc::default(),
+            counters,
         }))
     }
 
@@ -415,10 +417,7 @@ impl SignalingHooks for SfuServer {
                 // First offer — build Rtc with shared socket address.
                 let local_addr: SocketAddr = (self.host_ip, self.udp_local_addr.port()).into();
 
-                let bwe = self
-                    .config_bwe_kbps()
-                    .map(Bitrate::kbps)
-                    .unwrap_or(Bitrate::kbps(8_000));
+                let bwe = self.config_bwe_kbps().map(Bitrate::kbps);
 
                 let mut rtc = sfu_rtc_config(bwe).build();
 
@@ -594,7 +593,21 @@ impl SignalingHooks for SfuServer {
                 if let Some(room_peers) = self.room_peers_for(&pid).await {
                     let p = room_peers.read().await;
                     if let Some(peer) = p.get(target) {
-                        let _ = peer.cmd_tx.send(PeerCmd::RequestKeyframe);
+                        let _ = peer.cmd_tx.send(PeerCmd::RequestKeyframe {
+                            from: KeyframeRequester::Client(pid),
+                        });
+                    }
+                }
+                true
+            }
+
+            SdpMessage::VideoSubscription { paused, .. } => {
+                if let Some(room_peers) = self.room_peers_for(&pid).await {
+                    let p = room_peers.read().await;
+                    if let Some(peer) = p.get(&pid) {
+                        let _ = peer
+                            .cmd_tx
+                            .send(PeerCmd::SetPausedSources(paused.iter().copied().collect()));
                     }
                 }
                 true
@@ -939,11 +952,8 @@ impl SfuServer {
 /// `Rtc` configuration for one participant. A single video codec (VP8) is
 /// enabled: forwarded RTP is relabelled with the receiver's payload type,
 /// which is only correct when sender and receiver use the same codec.
-fn sfu_rtc_config(bwe: Bitrate) -> RtcConfig {
-    let mut config = RtcConfig::new()
-        .set_rtp_mode(true)
-        .enable_raw_packets(true)
-        .enable_bwe(Some(bwe));
+fn sfu_rtc_config(bwe: Option<Bitrate>) -> RtcConfig {
+    let mut config = RtcConfig::new().set_rtp_mode(true).enable_bwe(bwe);
     let cc = config.codec_config();
     cc.enable_h264(false);
     cc.enable_vp9(false);
@@ -1218,6 +1228,7 @@ mod tests {
                 reader: Box::new(MockReader { rx: in_rx }),
                 writer: out_tx,
                 writer_handle: None,
+                context: crate::signaling::transport::ConnectionContext::new(),
             };
 
             let state = Arc::clone(&self.state);
@@ -1270,6 +1281,7 @@ mod tests {
             room_id: room_id.into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         peer.recv().await; // Ready
         ctx.register_sfu_peer(peer, id, room_id).await;
@@ -1301,6 +1313,7 @@ mod tests {
             room_id: "room1".into(),
             display_name: Some("Alice".into()),
             token: None,
+            protocol: None,
         });
         let ready = a.recv().await;
         assert!(matches!(
@@ -1316,6 +1329,7 @@ mod tests {
             room_id: "room1".into(),
             display_name: Some("Bob".into()),
             token: None,
+            protocol: None,
         });
         let ready_b = b.recv().await;
         match &ready_b {
@@ -1360,6 +1374,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         a.recv().await; // Ready
         b.send(&SdpMessage::Join {
@@ -1367,6 +1382,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         b.recv().await; // Ready
                         // Drain A's RoomStatus from both joins
@@ -1378,6 +1394,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         let ready_c = c.recv().await;
         match &ready_c {
@@ -1420,6 +1437,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         a.recv().await;
         b.send(&SdpMessage::Join {
@@ -1427,6 +1445,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         b.recv().await;
         a.recv().await;
@@ -1755,6 +1774,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         a.recv().await;
         b.send(&SdpMessage::Join {
@@ -1762,6 +1782,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         b.recv().await;
         a.recv().await;
@@ -1790,6 +1811,7 @@ mod tests {
             room_id: "r1".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         a.recv().await;
         a.send(&SdpMessage::Join {
@@ -1797,6 +1819,7 @@ mod tests {
             room_id: "r2".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
 
         let code = loop {
@@ -1823,6 +1846,7 @@ mod tests {
             room_id: room_id.into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         peer.recv().await;
     }
@@ -1871,6 +1895,7 @@ mod tests {
                 room_id: "r".into(),
                 display_name: Some(name.into()),
                 token: None,
+                protocol: None,
             });
             peer.recv().await;
         }
@@ -2039,6 +2064,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         assert!(matches!(
             new.recv_skip_status().await,
@@ -2062,6 +2088,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         assert!(matches!(
             new.recv_skip_status().await,
@@ -2595,6 +2622,7 @@ mod tests {
             claimed: ParticipantId,
             _room_id: &str,
             _token: Option<&str>,
+            _context: &crate::signaling::transport::ConnectionContext,
         ) -> Result<crate::domain::Admission, String> {
             Ok(crate::domain::Admission::identified(claimed))
         }
@@ -2752,6 +2780,15 @@ mod tests {
     }
 
     #[test]
+    fn bandwidth_estimation_and_its_pacer_are_off_unless_configured() {
+        assert_eq!(sfu_rtc_config(None).bwe_initial_bitrate(), None);
+        assert_eq!(
+            sfu_rtc_config(Some(Bitrate::kbps(20_000))).bwe_initial_bitrate(),
+            Some(Bitrate::kbps(20_000))
+        );
+    }
+
+    #[test]
     fn test_sfu_answers_with_vp8_only() {
         use str0m::media::{Direction, MediaKind};
         let mut browser = RtcConfig::new().build();
@@ -2760,7 +2797,7 @@ mod tests {
         let (offer, _pending) = changes.apply().unwrap();
         assert!(offer.to_sdp_string().contains("VP9"));
 
-        let mut sfu = sfu_rtc_config(Bitrate::kbps(1_000)).build();
+        let mut sfu = sfu_rtc_config(Some(Bitrate::kbps(1_000))).build();
         let answer = sfu.sdp_api().accept_offer(offer).unwrap().to_sdp_string();
 
         assert!(answer.contains("VP8/90000"));
@@ -2776,7 +2813,7 @@ mod tests {
         changes.add_media(MediaKind::Audio, Direction::SendRecv, None, None);
         let (offer, _pending) = changes.apply().unwrap();
 
-        let mut sfu = sfu_rtc_config(Bitrate::kbps(1_000)).build();
+        let mut sfu = sfu_rtc_config(Some(Bitrate::kbps(1_000))).build();
         let answer = sfu.sdp_api().accept_offer(offer).unwrap().to_sdp_string();
         let ufrag = sfu.direct_api().local_ice_credentials().ufrag;
 
@@ -2793,6 +2830,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         a.recv().await;
 
@@ -2819,6 +2857,7 @@ mod tests {
                 room_id: "big".into(),
                 display_name: Some(format!("P{i}")),
                 token: None,
+                protocol: None,
             });
             let ready = p.recv().await;
             match &ready {
@@ -2854,6 +2893,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         a.recv().await;
 
@@ -2862,6 +2902,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         b.recv().await;
         a.recv().await;
@@ -2876,6 +2917,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         let ready = c.recv().await;
         match &ready {
@@ -2909,6 +2951,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         a.recv().await;
 
@@ -2919,6 +2962,7 @@ mod tests {
                 room_id: "r".into(),
                 display_name: None,
                 token: None,
+                protocol: None,
             });
             p.recv().await;
             p.disconnect();
@@ -3268,6 +3312,7 @@ mod tests {
             room_id: "r".into(),
             display_name: Some("Alice".into()),
             token: None,
+            protocol: None,
         });
         a.recv().await;
 
@@ -3276,6 +3321,7 @@ mod tests {
             room_id: "r".into(),
             display_name: Some("Bob".into()),
             token: None,
+            protocol: None,
         });
         let ready = b.recv().await;
         match &ready {
@@ -3381,6 +3427,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         a.recv().await;
         b.send(&SdpMessage::Join {
@@ -3388,6 +3435,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         b.recv().await;
         a.recv().await;
@@ -3396,6 +3444,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         c.recv().await;
         a.recv().await;
@@ -3450,6 +3499,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         a.recv().await;
         b.send(&SdpMessage::Join {
@@ -3457,6 +3507,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         b.recv().await;
         a.recv().await;
@@ -3465,6 +3516,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         c.recv().await;
         a.recv().await;
@@ -3589,6 +3641,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         a.recv().await;
         b1.send(&SdpMessage::Join {
@@ -3596,6 +3649,7 @@ mod tests {
             room_id: "r".into(),
             display_name: None,
             token: None,
+            protocol: None,
         });
         b1.recv().await;
         a.recv().await;
@@ -3610,6 +3664,7 @@ mod tests {
             room_id: "r".into(),
             display_name: Some("Bob v2".into()),
             token: None,
+            protocol: None,
         });
         let ready = b2.recv().await;
         match &ready {
@@ -3885,6 +3940,7 @@ mod tests {
             room_id: "room1".into(),
             display_name: Some("bb".into()),
             token: None,
+            protocol: None,
         });
         let ready = b_new.recv().await;
         match ready {
@@ -3929,6 +3985,7 @@ mod tests {
             room_id: "room1".into(),
             display_name: Some("bb".into()),
             token: None,
+            protocol: None,
         });
         b_new.recv_skip_status().await;
 
@@ -3988,6 +4045,7 @@ mod tests {
             room_id: "room1".into(),
             display_name: Some("cc".into()),
             token: None,
+            protocol: None,
         });
         let ready = c.recv().await;
         match ready {
@@ -4038,6 +4096,39 @@ mod tests {
         }
         let st = ctx.state.read().await;
         assert!(st.room("room1").unwrap().chat_history().is_empty());
+    }
+
+    #[tokio::test]
+    async fn chat_size_is_measured_after_json_escaping() {
+        let ctx = TestCtx::new().await;
+        let (mut a, _ha) = ctx.connect_peer();
+        join_and_register(&ctx, &mut a, pid(1), "room1").await;
+        a.drain().await;
+        let chat = |content: String| SdpMessage::ChatMessage {
+            from: pid(1),
+            room_id: "room1".into(),
+            display_name: None,
+            content,
+            timestamp: 0,
+            encrypted: false,
+            key_id: None,
+        };
+        let limit = crate::signaling::engine::MAX_CHAT_CONTENT_BYTES;
+
+        a.send(&chat("\u{1}".repeat(limit)));
+        match a.recv_skip_status().await {
+            SdpMessage::Error { code, .. } => assert_eq!(code, 413),
+            other => panic!("expected Error, got {:?}", other),
+        }
+        a.send(&chat("x".repeat(limit)));
+        match a.recv_skip_status().await {
+            SdpMessage::ChatMessage { content, .. } => assert_eq!(content.len(), limit),
+            other => panic!("expected ChatMessage, got {:?}", other),
+        }
+        let st = ctx.state.read().await;
+        let history = st.room("room1").unwrap().chat_history();
+        assert_eq!(history.len(), 1);
+        assert!(history[0].len() < limit + 512);
     }
 
     #[cfg(feature = "recording")]

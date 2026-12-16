@@ -1,0 +1,67 @@
+# Build and run from this directory: docker compose up -d --build
+# Required: SEAMEET_DOMAIN, PUBLIC_IP, SEAMEET_AUTH_TOKEN, TURN_PASSWORD.
+
+services:
+  server:
+    build:
+      context: ..
+      dockerfile: examples/meet/server/Dockerfile
+    restart: unless-stopped
+    environment:
+      SEAMEET_AUTH_TOKEN: ${SEAMEET_AUTH_TOKEN:?set a secret of at least 32 characters}
+      SEAMEET_HOST_TOKEN: ${SEAMEET_HOST_TOKEN:-}
+      SEAMEET_BEHIND_PROXY: "true"
+      SEAMEET_ALLOWED_ORIGINS: https://${SEAMEET_DOMAIN:?}
+      PUBLIC_IP: ${PUBLIC_IP:?}
+      HOST_IP: ${HOST_IP:-}
+      UDP_PORT: "10000"
+    ports:
+      - "10000:10000/udp"
+    volumes:
+      - recordings:/var/lib/seameet/recordings
+
+  frontend:
+    build:
+      context: ../examples/meet/frontend
+      args:
+        VITE_WS_URL: wss://${SEAMEET_DOMAIN:?}/ws
+        VITE_HTTP_URL: https://${SEAMEET_DOMAIN:?}/api
+        VITE_APP_IDENTITY_FINGERPRINT: ${VITE_APP_IDENTITY_FINGERPRINT:-}
+        # The credential ends up in the public bundle: use one made for this.
+        VITE_ICE_SERVERS: '[{"urls":"turn:${SEAMEET_DOMAIN}:3478","username":"seameet","credential":"${TURN_PASSWORD:?}"}]'
+    restart: unless-stopped
+    environment:
+      SEAMEET_CONNECT_SRC: wss://${SEAMEET_DOMAIN} https://${SEAMEET_DOMAIN}
+
+  caddy:
+    image: caddy:2.10.2-alpine
+    restart: unless-stopped
+    depends_on: [server, frontend]
+    environment:
+      SEAMEET_DOMAIN: ${SEAMEET_DOMAIN:?}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+  coturn:
+    image: coturn/coturn:4.7.0-alpine
+    restart: unless-stopped
+    # Host networking: the relay range is too wide to publish through Docker.
+    network_mode: host
+    volumes:
+      - ./turnserver.conf:/etc/coturn/turnserver.conf:ro
+    command:
+      - -c
+      - /etc/coturn/turnserver.conf
+      - --realm=${SEAMEET_DOMAIN:?}
+      - --external-ip=${PUBLIC_IP:?}
+      - --user=seameet:${TURN_PASSWORD:?set the TURN password}
+
+volumes:
+  recordings:
+  caddy_data:
+  caddy_config:

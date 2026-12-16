@@ -27,23 +27,37 @@ pub trait RecordingSink: Send + Sync + 'static {
         key: &ObjectKey,
     ) -> impl Future<Output = Result<Self::Writer, SinkError>> + Send;
 
-    fn list_prefixes(&self) -> impl Future<Output = Result<Vec<ObjectKey>, SinkError>> + Send;
+    /// Lists the top-level prefixes, one per recording. Default:
+    /// [`SinkError::Unsupported`], so recovery finds nothing to finish.
+    fn list_prefixes(&self) -> impl Future<Output = Result<Vec<ObjectKey>, SinkError>> + Send {
+        async { Err(SinkError::Unsupported) }
+    }
 
     /// Lists every object under `{prefix}/`, in no particular order; a
     /// missing prefix is an empty list.
+    ///
+    /// Default: [`SinkError::Unsupported`].
     fn list(
         &self,
-        prefix: &ObjectKey,
-    ) -> impl Future<Output = Result<Vec<ObjectKey>, SinkError>> + Send;
+        _prefix: &ObjectKey,
+    ) -> impl Future<Output = Result<Vec<ObjectKey>, SinkError>> + Send {
+        async { Err(SinkError::Unsupported) }
+    }
 
-    /// Removes the object at `key`; a missing object is `Ok`.
-    fn delete(&self, key: &ObjectKey) -> impl Future<Output = Result<(), SinkError>> + Send;
+    /// Removes the object at `key`; a missing object is `Ok`. Default:
+    /// [`SinkError::Unsupported`].
+    fn delete(&self, _key: &ObjectKey) -> impl Future<Output = Result<(), SinkError>> + Send {
+        async { Err(SinkError::Unsupported) }
+    }
 
     /// Removes every object under `{prefix}/`; a missing prefix is `Ok`.
+    /// Default: [`SinkError::Unsupported`].
     fn delete_prefix(
         &self,
-        prefix: &ObjectKey,
-    ) -> impl Future<Output = Result<(), SinkError>> + Send;
+        _prefix: &ObjectKey,
+    ) -> impl Future<Output = Result<(), SinkError>> + Send {
+        async { Err(SinkError::Unsupported) }
+    }
 }
 
 /// Streamed object under construction.
@@ -71,12 +85,16 @@ pub enum SinkError {
     /// Error from the storage backend.
     #[error("storage backend: {0}")]
     Backend(#[source] Box<dyn std::error::Error + Send + Sync>),
+    /// The sink does not implement this operation.
+    #[error("operation not supported by this sink")]
+    Unsupported,
 }
 
 pub(crate) fn redact(error: &SinkError) -> &'static str {
     match error {
         SinkError::InvalidKey(_) => "invalid key",
         SinkError::NotFound(_) => "not found",
+        SinkError::Unsupported => "not supported",
         SinkError::Backend(source) => match source.downcast_ref::<std::io::Error>() {
             Some(io) if io.kind() == std::io::ErrorKind::TimedOut => "timed out",
             _ => "storage backend error",
@@ -144,6 +162,63 @@ mod tests {
 
     fn key() -> ObjectKey {
         ObjectKey::new("r/manifest.json").unwrap()
+    }
+
+    struct MinimalSink;
+
+    struct NoWriter;
+
+    impl SinkWriter for NoWriter {
+        async fn write(&mut self, _chunk: Bytes) -> Result<(), SinkError> {
+            Ok(())
+        }
+
+        async fn finish(self) -> Result<(), SinkError> {
+            Ok(())
+        }
+
+        async fn abort(self) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    impl RecordingSink for MinimalSink {
+        type Writer = NoWriter;
+
+        async fn put(&self, _key: &ObjectKey, _body: Bytes) -> Result<(), SinkError> {
+            Ok(())
+        }
+
+        async fn get(&self, key: &ObjectKey) -> Result<Bytes, SinkError> {
+            Err(SinkError::NotFound(key.clone()))
+        }
+
+        async fn create(&self, _key: &ObjectKey) -> Result<NoWriter, SinkError> {
+            Ok(NoWriter)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sink_with_only_the_required_methods_reports_the_others_unsupported() {
+        let sink = MinimalSink;
+        let prefix = ObjectKey::new("r").unwrap();
+        assert!(matches!(
+            sink.list_prefixes().await,
+            Err(SinkError::Unsupported)
+        ));
+        assert!(matches!(
+            sink.list(&prefix).await,
+            Err(SinkError::Unsupported)
+        ));
+        assert!(matches!(
+            sink.delete(&key()).await,
+            Err(SinkError::Unsupported)
+        ));
+        assert!(matches!(
+            sink.delete_prefix(&prefix).await,
+            Err(SinkError::Unsupported)
+        ));
+        assert_eq!(redact(&SinkError::Unsupported), "not supported");
     }
 
     #[tokio::test(start_paused = true)]

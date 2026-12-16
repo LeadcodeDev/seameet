@@ -8,6 +8,25 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `vendored-openssl` feature (default): str0m's OpenSSL is compiled from
+  source as before; without it the system OpenSSL is linked. The README
+  lists the build requirements of each.
+- `video_subscription` signaling message: a receiver lists the sources whose
+  camera video it does not want; the SFU stops forwarding it, keeps the slot,
+  and asks the source for a keyframe when the source is resumed.
+- `ServerStats::datagrams_dropped`: datagrams dropped because a
+  participant's media task already had 1,024 waiting.
+- `SeaMeetServer::stats_handle()` returns a `StatsHandle` that reads the
+  counters while the server runs.
+- `ConnectionContext` on `IncomingConnection`: the client address (filled
+  by the listener) and an optional `Admission` for a connection the host
+  already authenticated, which then skips `on_authenticate`.
+- `examples/axum.rs`: embedding in an axum 0.8 server, with the size limit,
+  ping, idle timeout and close protocol of the built-in listener.
+- `OUTBOUND_QUEUE_CAP` and `DEFAULT_MAX_MESSAGE_SIZE` are exported for
+  adapters.
+- `SeaMeetServerBuilder::max_rooms` and `SignalingState::set_max_rooms`: a
+  join that would create a room beyond the cap is refused with error 503.
 - System identities (`SystemApps::attach`, feature `system-apps`): in-process
   room apps that receive E2EE sender keys and decrypt media frames;
   `room_status.apps`, `app_attached`, `app_detached`.
@@ -39,6 +58,43 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Breaking
 
+- `SdpMessage::Join` gains `protocol: Option<u32>` and `SdpMessage::Ready`
+  gains `protocol: u32` (`PROTOCOL_VERSION`, 1). A `join` that names another
+  version is refused with error 426; one without the field is taken as 1.
+- Recording: finalisation fails with `FinalizeError::MissingChunk` when a chunk
+  the manifest lists is gone, instead of filling it with silence; the chunks
+  are kept and the manifest stays retryable. `Manifest` has a new `lease`
+  field and `FinalizeError` new variants `Leased` and `MissingChunk`.
+- `SeaMeetServerBuilder::on_authenticate` takes a closure of `AuthRequest`
+  (room, token, client address) instead of `(room, token)`, and
+  `SignalingHooks::on_authenticate` gains a `&ConnectionContext`.
+- `sfu` no longer implies `tungstenite`. Without it there is no built-in
+  listener; embed the server with `connection_handler()`.
+- `#[non_exhaustive]` on `Manifest` and its related types, `ParticipantStatus`,
+  `Admission`, `S3SinkConfig`, `IncomingConnection` and `WsSignalingConfig`,
+  so a later field is not a breaking change. Build them with
+  `S3SinkConfig::new`, `IncomingConnection::new`, `Admission::anonymous` or
+  `identified`, and `WsSignalingConfig::default`, then set fields.
+- `RecordingSink::list_prefixes`, `list`, `delete` and `delete_prefix` have
+  default implementations returning the new `SinkError::Unsupported`.
+- `ServerEvent::AuthRejected` and `RateLimited` are sent on
+  `SeaMeetServer::rejection_events()` instead of `events()`, so refused
+  joins cannot push lifecycle and recording events out of a slow subscriber.
+- The listener accepts at most 128 connections per IP address by default
+  (`max_connections_per_ip`, `None` removes the cap).
+- Bandwidth estimation is off unless `bwe_kbps` is set, so `bwe_update` is
+  no longer sent by default. With it on at the former default of 8,000
+  kbit/s, str0m paced video at 8.8 Mbit/s per receiver and video fell up to
+  1.7 s behind audio above that rate.
+- `ws_listener::MAX_MESSAGE_SIZE` (64 KiB) is replaced by
+  `DEFAULT_MAX_MESSAGE_SIZE` (256 KiB), set with
+  `SeaMeetServerBuilder::max_message_size` or
+  `WsListener::with_max_message_size`. An offer for a room of 11 or more
+  exceeded the old limit.
+- `SeaMeetServerBuilder::build` fails with `SeaMeetError::Config` when no
+  address a remote client can reach is set (`host_ip`, `public_ip` or a
+  specific `udp_bind_ip`). `local_only()` accepts the `127.0.0.1` candidate
+  for local development.
 - `SeaMeetServer::run` and `run_until` return `Result<(), SeaMeetError>`:
   `Err(SeaMeetError::Media)` when the UDP reader task ended and the server
   stopped itself.
@@ -59,6 +115,11 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- `room_status` is coalesced per room over 50 ms: a burst of changes sends
+  one snapshot with the final state. A joiner now gets its chat history
+  before its first `room_status`.
+- Raw packet events are no longer enabled on each participant's `Rtc`; they
+  only fed a log line.
 - seameet is published as a single crate. The former `seameet-core`,
   `-signaling`, `-rtp`, `-codec`, `-pipeline` and `-sfu` crates are modules,
   and the optional parts are the `tungstenite`, `sfu`, `room` and
@@ -77,6 +138,18 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Recording: two server processes sharing one sink no longer finalise the
+  same recording. A recorder or finaliser writes a lease (`Manifest::lease`,
+  renewed every 30 s) that recovery and finalisation respect until it
+  expires. Without conditional writes, two processes that read an expired
+  lease at the same moment can still both take it.
+- A video packet dropped at a receiver's full queue now requests a keyframe
+  from its source, at most once per second per receiver and source.
+- A persistent `accept` error (such as `EMFILE`) pauses the listener for
+  100 ms instead of spinning, and repeated UDP `recv_from` errors pause the
+  media reader for 50 ms and log once.
+- A message over the size limit gets error 413 and close code 1009 instead
+  of a close that looked normal.
 - A connection task that is cancelled or panics removes its member.
 - A slow `on_rate_check` or `on_authenticate` hook no longer hides a
   shutdown or a kick from the connection.
@@ -114,3 +187,15 @@ adheres to [Semantic Versioning](https://semver.org/).
   and key material longer than 256 bytes is refused.
 - The forwarding path logs a missing slot or stream on state change instead
   of once per packet.
+- The 8 KiB chat limit applies to the content once escaped as JSON, so a
+  message of control characters can no longer grow sixfold when stored and
+  broadcast.
+- A join asks each video source for one keyframe and stops asking once it
+  arrived, instead of a five-step burst to every source; a renegotiation
+  only asks for new mids; a client's `request_keyframe` counts once per 2 s
+  per requester.
+- The recorder's frame decryptor allows a counter jump of 30,000 only before
+  its first decrypted frame and 256 after, like the web client, so one
+  participant cannot saturate the recording thread.
+- `FsSink` creates files with mode 0600 and directories with mode 0700, and
+  writes each object through a new temporary file with a random name.

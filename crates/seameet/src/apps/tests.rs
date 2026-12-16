@@ -47,6 +47,7 @@ impl Peer {
             room_id: ROOM.into(),
             display_name: None,
             token: token.map(str::to_owned),
+            protocol: None,
         });
         peer.until(|m| matches!(m, SdpMessage::Ready { .. }).then_some(()))
             .await;
@@ -133,6 +134,7 @@ pub(crate) async fn server(
         SeaMeetServer::builder()
             .without_listener()
             .udp_port(0)
+            .local_only()
             .allow_unauthenticated_joins(),
     )
     .build()
@@ -400,6 +402,7 @@ async fn missed_announcement_is_resent_after_the_peer_ratchets() {
         room_id: ROOM.into(),
         display_name: None,
         token: None,
+        protocol: None,
     };
     deliver(&state, &sink, client.id, &join).await;
     deliver(&state, &sink, client.id, &client.announce(ROOM)).await;

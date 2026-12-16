@@ -365,6 +365,7 @@ mod tests {
                 room_id: "other".into(),
                 display_name: None,
                 token: None,
+                protocol: None,
             },
         );
         client.ready().await;
@@ -650,6 +651,7 @@ mod tests {
             room_id: ROOM.into(),
             display_name: None,
             token: None,
+            protocol: None,
         };
         let raw = serde_json::to_string(&join).expect("ser");
         dispatch(&join, &raw, a_id, Role::Member, &a_tx, &state, 0, 25).await;
@@ -683,6 +685,7 @@ mod tests {
             room_id: ROOM.into(),
             display_name: None,
             token: None,
+            protocol: None,
         };
         let raw = serde_json::to_string(&join).expect("ser");
         dispatch(&join, &raw, pid, Role::Member, &tx, state, 0, 25).await;

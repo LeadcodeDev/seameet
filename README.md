@@ -67,11 +67,20 @@ seameet is a single crate. Its public API is the crate root: `SeaMeetServer` and
 
 ## Usage
 
+**Build requirements.** With default features, `sfu` compiles OpenSSL from source (through str0m), so the build machine needs a C compiler, `perl` and `make`. Without the `vendored-openssl` feature it links the system OpenSSL instead and needs `pkg-config` and the OpenSSL headers (`libssl-dev` on Debian). `sfu` pulls about 114 crates and `recording-s3` about 213; the quick start below gives a 34 MB debug binary.
+
+```toml
+# System OpenSSL instead of a vendored build
+seameet = { version = "0.1", default-features = false, features = ["tungstenite", "sfu"] }
+```
+
 ### SFU server
 
 For production use, `SeaMeetServer` wraps the SFU into a ready-to-run server with a builder API. It handles WebSocket listener setup, UDP binding, and connection lifecycle automatically.
 
 The builder exposes hooks for authentication, rate limiting, and custom connection handling. Server events (peer connect/disconnect, room create/destroy, auth rejection) are emitted on a broadcast channel.
+
+> **A reachable address is required.** `build()` returns `SeaMeetError::Config` unless `host_ip`, `public_ip` or a specific `udp_bind_ip` is set, because the default ICE candidate is `127.0.0.1`. Call `local_only()` to accept that for local development.
 
 > **Authentication is required.** `build()` returns an error unless you call `on_authenticate(...)` or explicitly opt out for local development with `allow_unauthenticated_joins()` (which logs a loud warning at startup). See the [Security model](#security-model) section for the full picture.
 
@@ -84,14 +93,15 @@ async fn main() {
         // Transport
         .ws_addr("0.0.0.0:3001")       // WebSocket signaling endpoint
         .udp_port(10000)                // RTP media port
+        .host_ip("192.0.2.10".parse().unwrap()) // address clients reach; or public_ip behind NAT
         // Limits
         .max_room_members(20)
         .max_chat_history(200)
         // Authentication hook: return an Admission (identity, display name,
         // role) or refuse. A join whose participant id differs from
         // Admission::identified(id) is refused.
-        .on_authenticate(|_room_id, token| async move {
-            match token.as_deref() {
+        .on_authenticate(|req| async move {
+            match req.token.as_deref() {
                 Some("secret") => Ok(Admission::anonymous()),
                 _ => Err("invalid token".into()),
             }
@@ -109,9 +119,8 @@ async fn main() {
             println!("{event:?}");
             // ServerEvent::PeerConnected { participant, room_id }
             // ServerEvent::RoomCreated { room_id }
-            // ServerEvent::AuthRejected { participant, room_id, reason }
-            // ServerEvent::RateLimited { participant }
             // ...
+            // AuthRejected and RateLimited come on server.rejection_events().
         }
     });
 
@@ -205,8 +214,9 @@ let manifest = server.finalize_recording(&format!("{id}/manifest.json")).await?;
 
 - **Start and stop.** From Rust with `start_recording` / `stop_recording` (or the `recordings()` handle, usable after `run()`), or from a client with the host-only `start_recording` / `stop_recording` messages. A member gets a 403 and a server without a sink answers 501. A recording stops by itself when the last participant leaves.
 - **Clients.** All participants receive `recording_started` and `recording_stopped { reason: stopped | room_closed | failed }`; late joiners see `room_status.recording`. Hosts get `recording:` errors: 409 already recording, 404 not recording, 424 when a participant's audio cannot be decrypted after 10 s, 507 when storage fails.
+- **Shared storage.** Each unfinished manifest carries a lease (`lease.owner`, `lease.expires_at`) renewed every 30 s, and recovery or finalisation by another process leaves it alone until it expires; without conditional writes in the sink, two processes reading an expired lease at the same instant can both take it.
 - **Events.** `ServerEvent::RecordingStarted`, `RecordingFinished` and `RecordingFailed` carry the recording id, the room and the manifest key.
-- **Storage.** Use `FsSink` (a directory), `S3Sink` (an S3-compatible bucket, feature `recording-s3`), or implement `RecordingSink` for another store. Keys are relative to the sink root:
+- **Storage.** Use `FsSink` (a directory), `S3Sink` (an S3-compatible bucket, feature `recording-s3`), or implement `RecordingSink` for another store: `put`, `get` and `create` are required; listing and deletion default to `SinkError::Unsupported`, which turns off recovery, listing and deletion of recordings for that sink. Keys are relative to the sink root:
 
   | Key | Content |
   | --- | --- |
@@ -217,15 +227,10 @@ let manifest = server.finalize_recording(&format!("{id}/manifest.json")).await?;
   ```rust,ignore
   use seameet::recording::{S3Sink, S3SinkConfig};
 
-  let sink = S3Sink::new(S3SinkConfig {
-      bucket: "seameet".into(),
-      region: "us-east-1".into(),
-      endpoint: Some("http://127.0.0.1:9000".into()),
-      access_key_id: "seameet".into(),
-      secret_access_key: "seameet-secret".into(),
-      allow_http: true,
-      prefix: None,
-  })?;
+  let mut config = S3SinkConfig::new("seameet", "us-east-1", "seameet", "seameet-secret");
+  config.endpoint = Some("http://127.0.0.1:9000".into());
+  config.allow_http = true;
+  let sink = S3Sink::new(config)?;
   let server = SeaMeetServer::builder().recording_sink(sink) /* ... */;
   ```
 
@@ -381,11 +386,11 @@ Use this list before exposing seameet to anyone outside your local machine.
 - [ ] **Rate limiting.** Implement `on_rate_check`. The example uses an in-memory fixed-window counter (200 messages per second per participant) that does not survive restarts and does not coordinate across instances — wire it to Redis or your existing limiter in production.
 - [ ] **TLS termination upstream.** seameet listens in plain `ws://`. Put nginx, Caddy, or your cloud load balancer in front and serve `wss://`. Forward the original client IP via `X-Forwarded-For` for your auth/rate-limit logic.
 - [ ] **CORS & origin validation.** Restrict the WebSocket Origin header at the reverse proxy.
-- [ ] **Message size.** seameet rejects WebSocket messages over 64 KiB, caps chat content at 8 KiB and closes connections whose outbound queue overflows; cap request sizes at the proxy as well.
-- [ ] **Audit trail.** Subscribe to `server.events()` and ship the stream to your log aggregator. Track `AuthRejected`, `RateLimited`, `PeerConnected`, `RoomCreated`/`Destroyed` at minimum.
+- [ ] **Message size.** seameet rejects WebSocket messages over 256 KiB (`max_message_size`) with error 413 and close code 1009, caps chat content at 8 KiB once escaped as JSON and closes connections whose outbound queue overflows; cap request sizes at the proxy as well.
+- [ ] **Audit trail.** Subscribe to `server.events()` and `server.rejection_events()` and ship both streams to your log aggregator. Track `AuthRejected`, `RateLimited` (on `rejection_events()`), `PeerConnected`, `RoomCreated`/`Destroyed` at minimum.
 - [ ] **Logging hygiene.** Set `RUST_LOG` to `info` or higher in production. Tokens may appear in `warn`-level logs when rejected; redact them in your log pipeline if you cannot lower the level.
 - [ ] **Public IP / NAT.** Call `host_ip(...)` and, behind NAT, `public_ip(...)` on the builder, or ICE will fail for remote peers. The library reads no environment variable; the example maps `HOST_IP` and `PUBLIC_IP` to these calls.
-- [ ] **Resource ceilings.** seameet enforces per-room limits (`max_room_members`, `max_chat_history`); plan a global ceiling on the number of rooms at the application layer.
+- [ ] **Resource ceilings.** seameet enforces per-room limits (`max_room_members`, `max_chat_history`) and a global one on the number of rooms (`max_rooms`, unset by default); set `max_rooms` to what the host can carry. The listener allows 128 connections per IP address (`max_connections_per_ip`); behind a reverse proxy every connection has the proxy's address, so limit per client at the proxy and pass `None`.
 - [ ] **E2EE on by default** for end-user-facing deployments, as the example does.
 - [ ] **Safety-number UX.** Decide whether your users need to verify safety numbers and surface them prominently if so.
 
@@ -429,20 +434,24 @@ docker build -t seameet-frontend examples/meet/frontend
 docker run -p 8080:8080 seameet-frontend
 ```
 
-Both images run as a non-root user. The server image is built with the `s3` feature and checks `GET /healthz` on port 3002, which answers 503 once shutdown has started; recordings go to `/var/lib/meet/recordings` unless `SEAMEET_RECORDING_DIR` is set. The image sets no authentication mode: the container exits at startup unless one is passed, as `SEAMEET_ALLOW_UNAUTHENTICATED=true` does above for a local test.
+Both images run as a non-root user. The server image is built with the `s3` feature and checks `GET /healthz` on port 3002, which answers 503 once shutdown has started; recordings go to `/var/lib/seameet/recordings`, a volume, unless `SEAMEET_RECORDING_DIR` is set. The image sets no authentication mode: the container exits at startup unless one is passed, as `SEAMEET_ALLOW_UNAUTHENTICATED=true` does above for a local test.
+
+For a call on a domain with TLS on port 443 (Caddy, coturn), see [deploy/README.md](deploy/README.md).
 
 Environment variables for the server:
 
 | Variable             | Default                | Description                                                                                  |
 | -------------------- | ---------------------- | -------------------------------------------------------------------------------------------- |
+| `SEAMEET_WS_ADDR`    | `0.0.0.0:3001`         | Address of the WebSocket listener |
+| `SEAMEET_BEHIND_PROXY` | `false`              | `true` when a reverse proxy terminates TLS: removes the per-IP connection cap and keys the HTTP auth throttle on the first address of `X-Forwarded-For` (the proxy must set it, and must be the only way in). WebSocket auth failures are then not throttled per client; limit them at the proxy. Any other value than `true`/`false`/`1`/`0` is a startup error |
 | `UDP_PORT`           | `10000`                | UDP port for RTP media                                                                       |
 | `PUBLIC_IP`          | unset                  | Public IP for ICE candidates (required behind NAT)                                           |
 | `HOST_IP`            | auto-detect            | Local IP advertised as the ICE host candidate. The example detects the outbound interface when unset; the library itself never does |
-| `SEAMEET_JWKS_URL`, `SEAMEET_OIDC_ISSUER`, `SEAMEET_OIDC_AUDIENCE` | unset | JWKS (OIDC) mode: RS256 tokens are checked against the keys at the URL, with this issuer and audience. All three are required together; if only some are set the server exits at startup and names the missing ones |
+| `SEAMEET_JWKS_URL`, `SEAMEET_OIDC_ISSUER`, `SEAMEET_OIDC_AUDIENCE` | unset | JWKS (OIDC) mode: RS256 tokens are checked against the keys at the URL, with this issuer and audience. All three are required together; if only some are set the server exits at startup and names the missing ones. The URL must be `https://`; the keys are fetched without following redirects, up to 256 KiB, every 300 s and again (at most every 30 s) when a token names an unknown `kid` |
 | `SEAMEET_PID_NAMESPACE` | built-in UUID      | JWKS mode: UUID v5 namespace used to derive the participant id from the token `sub`           |
-| `SEAMEET_AUTH_TOKEN` | unset                  | Shared-secret mode: the secret is checked on `POST /rooms/:id/participants` and on the WebSocket `Join`. Ignored when JWKS is configured |
+| `SEAMEET_AUTH_TOKEN` | unset                  | Shared-secret mode: the secret is checked on `POST /rooms/:id/participants` and on the WebSocket `Join`. Ignored when JWKS is configured. This secret and `SEAMEET_HOST_TOKEN` must be at least 32 characters. After 5 failed attempts in a minute, an address is refused for a minute on both routes |
 | `SEAMEET_ALLOW_UNAUTHENTICATED` | `false`     | `true` starts the server in open mode, where anyone can join as a member. Refused together with JWKS or `SEAMEET_AUTH_TOKEN`. **With no JWKS, no `SEAMEET_AUTH_TOKEN` and this unset, the server exits at startup** |
-| `SEAMEET_HOST_TOKEN` | unset                  | Shared-secret and open modes: a participant who presents this secret joins as host. Must differ from `SEAMEET_AUTH_TOKEN`; refused with JWKS. When unset, nobody is host |
+| `SEAMEET_HOST_TOKEN` | unset                  | Shared-secret and open modes: a participant who presents this secret joins as host. Must differ from `SEAMEET_AUTH_TOKEN`; refused with JWKS. When unset, nobody is host. In open mode a wrong host token is refused instead of admitted as member |
 | `SEAMEET_SYSTEM_IDENTITY_KEY` | generated at start | Secret key (64 hexadecimal characters, for example from `openssl rand -hex 32`) that signs the announcements of server apps such as the recorder. The server logs its fingerprint at startup; build the frontend with that value in `VITE_APP_IDENTITY_FINGERPRINT`. When unset the fingerprint changes at every start and cannot be pinned |
 | `SEAMEET_RECORDING_SHUTDOWN_GRACE_SECS` | `30` | Seconds given to recordings to stop and finalise after SIGTERM, apart from the 5 s given to connections. Set it below the orchestrator's termination grace period |
 | `SEAMEET_ALLOWED_ORIGINS` | local dev origins | Comma-separated browser origins allowed by CORS on the HTTP API (ports 3000 and 5173 on localhost by default) |
@@ -463,14 +472,15 @@ The token is sent as `Authorization: Bearer <token>` on `POST /rooms/:id/partici
 **Host secret.** `SEAMEET_HOST_TOKEN` is one secret for the whole server: whoever holds it is host of every room they join, and several holders can be host of the same room. Use a long random value and give it only to people allowed to record. When one host per room matters, use JWKS, where the token names the room. The demo frontend takes its token from the URL fragment, which the browser does not send to the web server:
 
 ```bash
-SEAMEET_ALLOW_UNAUTHENTICATED=true SEAMEET_HOST_TOKEN=change-me cargo run -p meet
-# host:    http://localhost:5173/#token=change-me
+export SEAMEET_HOST_TOKEN=$(openssl rand -hex 32)
+SEAMEET_ALLOW_UNAUTHENTICATED=true cargo run -p meet
+# host:    http://localhost:5173/#token=$SEAMEET_HOST_TOKEN
 # members: http://localhost:5173/
 ```
 
 In shared-secret mode members open the page with `#token=<SEAMEET_AUTH_TOKEN>` in the same way. The token is kept in `sessionStorage` for the tab and removed from the address bar.
 
-**JWT claims.** In JWKS mode the token is an RS256 JWT whose header `kid` names a key of the JWKS document. `exp` is required and must be in the future; `nbf`, when present, must be in the past. `iss` and `aud` are compared with the configured issuer and audience, but a token that omits one of them is not refused for it, so have the identity provider set both. The server reads these claims:
+**JWT claims.** In JWKS mode the token is an RS256 JWT whose header `kid` names a key of the JWKS document. `exp`, `iss`, `aud` and `sub` are required: `exp` must be in the future, `iss` and `aud` must match the configured issuer and audience, and a token missing any of them is refused. `nbf`, when present, must be in the past. The server reads these claims:
 
 | Claim | Required | Meaning |
 | ----- | -------- | ------- |
@@ -496,7 +506,15 @@ Build-time variables for the frontend (read by Vite, passed as `--build-arg` to 
 | Variable           | Default | Description |
 | ------------------ | ------- | ----------- |
 | `VITE_ICE_SERVERS` | empty   | JSON array of `RTCIceServer` entries, e.g. `[{"urls":"turn:turn.example.com:3478","username":"u","credential":"c"}]`. Empty means no STUN or TURN server. The value is shipped in the bundle, so any credential in it is public |
+| `VITE_WS_URL` | `wss://<host>:3001` | Signaling URL, for example `wss://meet.example.com/ws` behind a proxy. Empty keeps the default (`ws://` over plain HTTP) |
+| `VITE_HTTP_URL` | `https://<host>:3002` | HTTP API base URL, for example `https://meet.example.com/api`; `/rooms/...` is appended. Empty keeps the default |
 | `VITE_APP_IDENTITY_FINGERPRINT` | empty | Fingerprint that server apps (recorder, transcriber) must present before a participant can send them E2EE keys, as returned by `system_identity_fingerprint()`. Empty means no check: participants compare the fingerprint themselves |
+
+Run-time variable for the frontend image:
+
+| Variable | Default | Description |
+| -------- | ------- | ----------- |
+| `SEAMEET_CONNECT_SRC` | `wss://$host:3001 ws://$host:3001 https://$host:3002 http://$host:3002` | Sources allowed in the `connect-src` of the Content-Security-Policy, rendered at container start. Behind a proxy, for example `wss://meet.example.com https://meet.example.com`. Only variables named `SEAMEET_*` are substituted (`NGINX_ENVSUBST_FILTER=^SEAMEET_`), so nginx's own `$host` is left alone |
 
 ## Feature flags
 
@@ -505,12 +523,17 @@ The `seameet` crate uses feature flags to keep the dependency tree lean:
 | Flag          | Default | What it enables                                       |
 | ------------- | ------- | ----------------------------------------------------- |
 | `tungstenite` | yes     | WebSocket signaling transport via `tokio-tungstenite` |
-| `sfu`         | no      | `SeaMeetServer`, its builder and the signaling engine (implies `tungstenite`) |
+| `vendored-openssl` | yes | With `sfu` or `room`: compiles OpenSSL from source for the DTLS of str0m. Turn default features off to link the system OpenSSL instead |
+| `sfu`         | no      | `SeaMeetServer`, its builder and the signaling engine (without `tungstenite` there is no listener: embed it through `connection_handler()`) |
 | `opus-ffi`    | no      | **Unstable.** Native Opus encoder/decoder through FFI bindings for the `Room` API (implies `room`) |
 | `room`        | no      | **Unstable.** Experimental in-process `Room` API and its media pipeline (`pipeline`, `rtp` modules); hidden from the docs, no semver guarantee |
 | `system-apps` | no      | System identities: apps attached to a room that decrypt E2EE media (implies `sfu`) |
 | `recording`   | no      | Per-participant audio recording through a `RecordingSink`, with the `FsSink` adapter (implies `system-apps`) |
 | `recording-s3` | no     | `S3Sink`: recording storage in an S3-compatible bucket (implies `recording`) |
+
+To embed `SeaMeetServer` in your own HTTP server, use `without_listener()` and
+`connection_handler()`. `crates/seameet/examples/axum.rs` does it on axum 0.8 with
+authentication at the HTTP layer: `cargo run --example axum --features sfu`.
 
 ```toml
 # SFU server

@@ -1,6 +1,7 @@
 mod auth_jwks;
 mod config;
 mod http;
+mod throttle;
 
 use std::collections::HashMap;
 use std::env::{var, VarError};
@@ -18,11 +19,15 @@ use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 
 use crate::auth_jwks::JwksAuth;
-use crate::config::{auth_config, recording_shutdown_grace, system_identity_secret, AuthConfig};
+use crate::config::{
+    auth_config, behind_proxy, recording_shutdown_grace, system_identity_secret, ws_addr,
+    AuthConfig,
+};
 use crate::http::{
     authorize_join, parse_allowed_origins, router, AppState, AuthOutcome, AuthProvider,
-    DEFAULT_ALLOWED_ORIGINS,
+    DEFAULT_ALLOWED_ORIGINS, TOO_MANY_ATTEMPTS,
 };
+use crate::throttle::AuthFailures;
 
 const JWKS_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 
@@ -43,9 +48,12 @@ impl AuthProvider for OpenAuth {
         _room_id: &str,
         _display_name: Option<&str>,
     ) -> AuthOutcome {
-        let host = bearer.is_some_and(|token| is_host_token(self.host_token.as_deref(), token));
-        AuthOutcome::Anonymous {
-            role: if host { Role::Host } else { Role::Member },
+        match (bearer.filter(|t| !t.is_empty()), self.host_token.as_deref()) {
+            (Some(token), Some(_)) if is_host_token(self.host_token.as_deref(), token) => {
+                AuthOutcome::Anonymous { role: Role::Host }
+            }
+            (Some(_), Some(_)) => AuthOutcome::Rejected("invalid token".to_owned()),
+            _ => AuthOutcome::Anonymous { role: Role::Member },
         }
     }
 }
@@ -133,15 +141,16 @@ fn s3_config(env: impl Fn(&str) -> Option<String>) -> Option<S3SinkConfig> {
     let allow_http = endpoint
         .as_deref()
         .is_some_and(|e| e.starts_with("http://"));
-    Some(S3SinkConfig {
+    let mut config = S3SinkConfig::new(
         bucket,
-        region: get("REGION").unwrap_or_else(|| "us-east-1".to_owned()),
-        endpoint,
+        get("REGION").unwrap_or_else(|| "us-east-1".to_owned()),
         access_key_id,
         secret_access_key,
-        allow_http,
-        prefix: get("PREFIX"),
-    })
+    );
+    config.endpoint = endpoint;
+    config.allow_http = allow_http;
+    config.prefix = get("PREFIX");
+    Some(config)
 }
 
 /// The address of the interface that routes to the internet, found by
@@ -208,7 +217,13 @@ async fn main() -> ExitCode {
     };
     let auth: Arc<dyn AuthProvider> = match auth_config {
         AuthConfig::Jwks(config) => {
-            let jwks_auth = JwksAuth::new(config);
+            let jwks_auth = match JwksAuth::new(config) {
+                Ok(auth) => auth,
+                Err(error) => {
+                    error!(%error, "cannot build the JWKS http client, not starting");
+                    return ExitCode::FAILURE;
+                }
+            };
             info!(
                 issuer = %jwks_auth.config().issuer,
                 audience = %jwks_auth.config().audience,
@@ -237,9 +252,18 @@ async fn main() -> ExitCode {
         }
     };
 
+    let behind_proxy = match behind_proxy(|name| var(name).ok()) {
+        Ok(enabled) => enabled,
+        Err(error) => {
+            error!(%error, "invalid configuration, not starting");
+            return ExitCode::FAILURE;
+        }
+    };
+    let ws_addr = ws_addr(|name| var(name).ok());
+
     // ── SFU builder ────────────────────────────────────────────────────
     let mut builder = SeaMeetServer::builder()
-        .ws_addr("0.0.0.0:3001")
+        .ws_addr(ws_addr.as_str())
         .udp_port(udp_port)
         .require_e2ee(true);
 
@@ -259,8 +283,33 @@ async fn main() -> ExitCode {
     // route. With JWKS, the participant id must be the one derived from the
     // token's `sub`.
     let ws_auth = Arc::clone(&auth);
-    builder = builder.on_authenticate(move |room_id, token| {
-        let result = authorize_join(ws_auth.as_ref(), &room_id, token.as_deref());
+    let failures = Arc::new(AuthFailures::default());
+    let ws_failures = Arc::clone(&failures);
+    if behind_proxy {
+        builder = builder.max_connections_per_ip(None);
+        warn!(
+            "SEAMEET_BEHIND_PROXY is set: WebSocket authentication failures are not throttled per client, limit connections and attempts at the proxy"
+        );
+    }
+    builder = builder.on_authenticate(move |req| {
+        let ip = req
+            .remote_addr
+            .map(|addr| addr.ip())
+            .filter(|_| !behind_proxy);
+        let now = Instant::now();
+        let result = match ip {
+            Some(ip) if !ws_failures.allows(ip, now) => Err(TOO_MANY_ATTEMPTS.to_owned()),
+            _ => {
+                let result = authorize_join(ws_auth.as_ref(), &req.room_id, req.token.as_deref());
+                if let Some(ip) = ip {
+                    match &result {
+                        Ok(_) => ws_failures.succeeded(ip),
+                        Err(_) => ws_failures.failed(ip, now),
+                    }
+                }
+                result
+            }
+        };
         async move { result }
     });
 
@@ -320,7 +369,7 @@ async fn main() -> ExitCode {
     let server = builder.build().await.expect("server init");
 
     info!("HTTP → http://{http_addr}");
-    info!("WS   → ws://0.0.0.0:3001  (terminate TLS upstream in production)");
+    info!("WS   → ws://{ws_addr}  (terminate TLS upstream in production)");
     info!("UDP  → 0.0.0.0:{}", server.udp_port());
     let fingerprint = server.system_identity_fingerprint();
     if pinned_identity {
@@ -343,11 +392,14 @@ async fn main() -> ExitCode {
         auth: auth.clone(),
         allowed_origins: parse_allowed_origins(&origins),
         shutdown: Some(server.shutdown_handle()),
+        failures,
+        behind_proxy,
     });
     let listener = tokio::net::TcpListener::bind(http_addr)
         .await
         .expect("HTTP bind");
     let http_handle = tokio::spawn(async move {
+        let app = app.into_make_service_with_connect_info::<SocketAddr>();
         if let Err(e) = axum::serve(listener, app).await {
             warn!(error = %e, "HTTP server stopped");
         }
@@ -497,8 +549,12 @@ mod tests {
             host_token: Some("h0st".to_owned()),
         };
         assert_eq!(auth.authorize(Some("h0st"), "r", None), HOST);
-        assert_eq!(auth.authorize(Some("h0sT"), "r", None), MEMBER);
+        assert!(matches!(
+            auth.authorize(Some("h0sT"), "r", None),
+            AuthOutcome::Rejected(_)
+        ));
         assert_eq!(auth.authorize(None, "r", None), MEMBER);
+        assert_eq!(auth.authorize(Some(""), "r", None), MEMBER);
     }
 
     #[test]

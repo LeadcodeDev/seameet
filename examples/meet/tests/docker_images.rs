@@ -140,3 +140,33 @@ fn server_image_sets_no_open_mode() {
         "the image must not start unauthenticated by default"
     );
 }
+
+#[test]
+fn server_image_keeps_recordings_on_a_volume_the_user_owns() {
+    let dockerfile = read(&meet_dir().join("server/Dockerfile"));
+    let last = final_stage(&dockerfile);
+    let dir = "/var/lib/seameet/recordings";
+    assert!(last.contains(&format!("SEAMEET_RECORDING_DIR={dir}")));
+    assert_eq!(instructions(last, "VOLUME"), vec![dir]);
+    assert!(last.contains(&format!("mkdir -p {dir}")));
+    assert!(last.contains("chown -R 10001:10001 /var/lib/seameet"));
+}
+
+#[test]
+fn frontend_image_takes_endpoints_and_connect_src_from_the_deployment() {
+    let dockerfile = read(&meet_dir().join("frontend/Dockerfile"));
+    let args = instructions(&dockerfile, "ARG");
+    for arg in ["VITE_WS_URL=", "VITE_HTTP_URL="] {
+        assert!(args.contains(&arg), "{arg}");
+    }
+    let build_at = dockerfile.find("pnpm run build").expect("build");
+    let unset_at = dockerfile.find("unset VITE_WS_URL").expect("unset");
+    assert!(unset_at < build_at);
+    let last = final_stage(&dockerfile);
+    assert!(last.contains("NGINX_ENVSUBST_FILTER=^SEAMEET_"));
+    assert!(last.contains("SEAMEET_CONNECT_SRC="));
+
+    let headers = read(&meet_dir().join("frontend/security-headers.conf"));
+    assert!(headers.contains("${SEAMEET_CONNECT_SRC}"));
+    assert!(!headers.contains(":3001"));
+}

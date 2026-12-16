@@ -17,15 +17,16 @@ fn var(name: &str) -> String {
 }
 
 fn config() -> S3SinkConfig {
-    S3SinkConfig {
-        bucket: var("SEAMEET_TEST_S3_BUCKET"),
-        region: "us-east-1".to_owned(),
-        endpoint: Some(var("SEAMEET_TEST_S3_ENDPOINT")),
-        access_key_id: var("SEAMEET_TEST_S3_ACCESS_KEY_ID"),
-        secret_access_key: var("SEAMEET_TEST_S3_SECRET_ACCESS_KEY"),
-        allow_http: true,
-        prefix: Some(format!("it-{}", Uuid::new_v4())),
-    }
+    let mut config = S3SinkConfig::new(
+        var("SEAMEET_TEST_S3_BUCKET"),
+        "us-east-1",
+        var("SEAMEET_TEST_S3_ACCESS_KEY_ID"),
+        var("SEAMEET_TEST_S3_SECRET_ACCESS_KEY"),
+    );
+    config.endpoint = Some(var("SEAMEET_TEST_S3_ENDPOINT"));
+    config.allow_http = true;
+    config.prefix = Some(format!("it-{}", Uuid::new_v4()));
+    config
 }
 
 #[tokio::test]

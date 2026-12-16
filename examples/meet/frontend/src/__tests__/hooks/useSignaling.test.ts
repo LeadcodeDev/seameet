@@ -34,6 +34,7 @@ describe('useSignaling', () => {
       participant: 'p1',
       room_id: 'room-1',
       display_name: 'Alice',
+      protocol: 1,
     })
   })
 

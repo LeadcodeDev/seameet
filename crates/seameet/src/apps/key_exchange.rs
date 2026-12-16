@@ -15,16 +15,22 @@ const TAG_LEN: usize = 16;
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum KeyError {
+    /// The input is not valid base64.
     #[error("invalid base64")]
     Base64,
+    /// The key bytes are not a valid key.
     #[error("malformed key")]
     MalformedKey,
+    /// The announcement lacks an identity key or a signature.
     #[error("announcement has no identity key or signature")]
     MissingIdentity,
+    /// The announcement signature does not verify against its identity key.
     #[error("announcement signature does not verify")]
     BadSignature,
+    /// The wrapped sender key cannot be unwrapped.
     #[error("sender key does not unwrap")]
     Unwrap,
+    /// The unwrapped sender key has the carried length instead of 32 bytes.
     #[error("sender key is {0} bytes, expected 32")]
     BadSenderKeyLength(usize),
 }

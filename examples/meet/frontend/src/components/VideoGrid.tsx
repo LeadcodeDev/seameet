@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react'
+import React, { useEffect, useMemo } from 'react'
 import { useCall } from '@/context/CallContext'
 import { VideoTile } from '@/components/VideoTile'
 import { VIDEO_GRID_BUDGET, pickVisibleVideoSet } from '@/lib/roomMode'
@@ -20,6 +20,7 @@ export function VideoGrid() {
     verificationStatus,
     localRole,
     localDisplayName,
+    setVisibleVideo,
   } = useCall()
 
   const peers = useMemo(() => Array.from(remotePeers.values()), [remotePeers])
@@ -40,6 +41,10 @@ export function VideoGrid() {
           }),
     [allVideo, peers, participantId, activeSpeakerId, recentSpeakers],
   )
+
+  useEffect(() => {
+    setVisibleVideo(visibleVideoIds)
+  }, [setVisibleVideo, visibleVideoIds])
 
   return (
     <div

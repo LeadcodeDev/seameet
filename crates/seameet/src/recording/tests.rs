@@ -10,10 +10,12 @@ use tempfile::TempDir;
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::{oneshot, Notify, RwLock, Semaphore};
 use tokio::time::{interval, sleep, timeout, Instant};
+use uuid::Uuid;
 
 use super::key::{chunk_key, manifest_key, track_key};
+use super::manifest::LEASE_TTL;
 use super::manifest::{
-    rfc3339_millis, Chunk, Manifest, ManifestStatus, Presence, RecorderInfo, Segment, Track,
+    rfc3339_millis, Chunk, Lease, Manifest, ManifestStatus, Presence, RecorderInfo, Segment, Track,
     TrackStatus,
 };
 use super::opus::{read_audio_packets, stream_serial, OggOpusWriter, SILENCE_FRAME};
@@ -202,8 +204,8 @@ impl RecordingSink for FinalPutFails {
 fn roles(builder: SeaMeetServerBuilder) -> SeaMeetServerBuilder {
     builder
         .event_capacity(4096)
-        .on_authenticate(|_room, token| async move {
-            Ok(match token.as_deref() {
+        .on_authenticate(|req| async move {
+            Ok(match req.token.as_deref() {
                 Some("host") => Admission::anonymous().with_role(Role::Host),
                 _ => Admission::anonymous(),
             })
@@ -1146,6 +1148,7 @@ async fn interrupted_at(
             }],
         }],
         events: Vec::new(),
+        lease: None,
     };
     sink.put(
         &manifest_key(rid),
@@ -1342,7 +1345,9 @@ async fn recovery_never_touches_a_recording_that_is_live_here() {
     let commands = server.recordings().commands.expect("recorder");
 
     let later = SystemTime::now() + Duration::from_secs(3_600);
-    let pass = recovery::pass(&handle, &commands, later).await.unwrap();
+    let pass = recovery::pass(&handle, Uuid::new_v4(), &commands, later)
+        .await
+        .unwrap();
     assert!(pass.finalised.is_empty());
     assert!(pass.recent.is_empty());
     assert_eq!(stored(&handle, id).status, ManifestStatus::Recording);
@@ -1417,4 +1422,49 @@ async fn server_start_finalises_interrupted_recordings() {
     stopped.unwrap();
     found.expect("interrupted recording not finalised at start");
     assert!(stored(&handle, rid).interrupted);
+}
+
+async fn lease_manifest(sink: &MemorySink, rid: RecordingId, lease: Lease) -> Manifest {
+    let mut manifest = stored(sink, rid);
+    manifest.lease = Some(lease);
+    sink.put(
+        &manifest_key(rid),
+        Bytes::from(serde_json::to_vec(&manifest).unwrap()),
+    )
+    .await
+    .unwrap();
+    manifest
+}
+
+#[tokio::test]
+async fn recover_leaves_a_recording_leased_by_another_live_process_untouched() {
+    let sink = MemorySink::default();
+    let who = ParticipantId::random();
+    let audio: Vec<Vec<u8>> = (0..50u8).map(|n| vec![0x78, n]).collect();
+    let rid = interrupted(&sink, who, &audio).await;
+    let lease = Lease::new(Uuid::new_v4(), SystemTime::now());
+    let leased = lease_manifest(&sink, rid, lease).await;
+    let recordings = recorder(sink.clone());
+
+    assert!(recordings.recover().await.unwrap().is_empty());
+    assert_eq!(stored(&sink, rid), leased);
+    assert!(sink.object(chunk_key(rid, who, 0, 0).as_str()).is_some());
+}
+
+#[tokio::test]
+async fn recover_takes_over_a_recording_whose_foreign_lease_expired() {
+    let sink = MemorySink::default();
+    let who = ParticipantId::random();
+    let audio: Vec<Vec<u8>> = (0..50u8).map(|n| vec![0x78, n]).collect();
+    let rid = interrupted(&sink, who, &audio).await;
+    let past = SystemTime::now() - Duration::from_secs(60);
+    let lease = Lease::new(Uuid::new_v4(), past - LEASE_TTL);
+    lease_manifest(&sink, rid, lease).await;
+    let recordings = recorder(sink.clone());
+
+    let recovered = recordings.recover().await.unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].status, ManifestStatus::Complete);
+    assert_eq!(recovered[0].lease, None);
+    assert_eq!(stored(&sink, rid).lease, None);
 }

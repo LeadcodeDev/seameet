@@ -5,15 +5,23 @@ use serde::{Deserialize, Serialize};
 
 /// Status of a single participant within a room, used in `RoomStatus` snapshots.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[non_exhaustive]
 pub struct ParticipantStatus {
+    /// The participant id.
     pub id: ParticipantId,
+    /// The name shown to other participants, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    /// Whether the microphone is muted.
     pub audio_muted: bool,
+    /// Whether the camera is off.
     pub video_muted: bool,
+    /// Whether a screen share is active.
     pub screen_sharing: bool,
+    /// Whether the participant announced an E2EE key.
     #[serde(default)]
     pub e2ee: bool,
+    /// The participant's role in the room.
     #[serde(default)]
     pub role: Role,
 }
@@ -21,15 +29,20 @@ pub struct ParticipantStatus {
 /// A connected app (a system identity) listed in `RoomStatus` snapshots.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AppStatus {
+    /// The app's participant id.
     pub id: ParticipantId,
+    /// The app's name.
     pub name: String,
+    /// What the app does in the room.
     pub purpose: String,
 }
 
 /// An active room recording, listed in `RoomStatus` snapshots.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RoomRecording {
+    /// The recording id.
     pub recording_id: RecordingId,
+    /// Milliseconds since the recording started.
     pub elapsed_ms: u64,
 }
 
@@ -67,6 +80,10 @@ pub enum SdpMessage {
         /// if the server provides a custom implementation.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         token: Option<String>,
+        /// Signaling protocol version the client speaks. A client that
+        /// omits it is taken to speak version 1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        protocol: Option<u32>,
     },
     /// Notification that a participant has left a room.
     Leave {
@@ -124,6 +141,10 @@ pub enum SdpMessage {
         /// Display names of the existing peers, keyed by participant ID.
         #[serde(default, skip_serializing_if = "HashMap::is_empty")]
         display_names: HashMap<String, String>,
+        /// Signaling protocol version the server speaks; 0 from a server
+        /// older than the field.
+        #[serde(default)]
+        protocol: u32,
     },
     /// Emitted by the client when a screen share starts.
     ScreenShareStarted {
@@ -202,6 +223,16 @@ pub enum SdpMessage {
         target: ParticipantId,
         /// The room this request belongs to.
         room_id: String,
+    },
+    /// Client → server: the sources whose camera video this participant does
+    /// not want to receive. Replaces the previous list.
+    VideoSubscription {
+        /// The participant making the request.
+        from: ParticipantId,
+        /// The room this request belongs to.
+        room_id: String,
+        /// Sources whose camera video is paused for `from`.
+        paused: Vec<ParticipantId>,
     },
     /// Server-driven snapshot of all participants' media state in a room.
     RoomStatus {
@@ -364,6 +395,7 @@ pub enum SdpMessage {
         /// Estimated maximum bitrate, in bits per second.
         max_bitrate_bps: u64,
     },
+    /// Server to client: an error with a numeric code and a message.
     Error {
         /// Error code.
         code: u16,
@@ -391,6 +423,7 @@ impl SdpMessage {
             | Self::VideoConfigChanged { room_id, .. }
             | Self::RequestRenegotiation { room_id, .. }
             | Self::RequestKeyframe { room_id, .. }
+            | Self::VideoSubscription { room_id, .. }
             | Self::RoomStatus { room_id, .. }
             | Self::AppAttached { room_id, .. }
             | Self::AppDetached { room_id, .. }
@@ -428,6 +461,7 @@ impl SdpMessage {
             Self::VideoConfigChanged { .. } => "video_config_changed",
             Self::RequestRenegotiation { .. } => "request_renegotiation",
             Self::RequestKeyframe { .. } => "request_keyframe",
+            Self::VideoSubscription { .. } => "video_subscription",
             Self::RoomStatus { .. } => "room_status",
             Self::AppAttached { .. } => "app_attached",
             Self::AppDetached { .. } => "app_detached",
@@ -464,6 +498,7 @@ impl SdpMessage {
             | Self::UnmuteVideo { from, .. }
             | Self::VideoConfigChanged { from, .. }
             | Self::RequestKeyframe { from, .. }
+            | Self::VideoSubscription { from, .. }
             | Self::StartRecording { from, .. }
             | Self::StopRecording { from, .. }
             | Self::E2eePublicKey { from, .. }
@@ -551,6 +586,7 @@ mod tests {
                 room_id: "room-42".into(),
                 display_name: None,
                 token: None,
+                protocol: None,
             },
             SdpMessage::Leave {
                 participant: id_a(),
@@ -561,6 +597,7 @@ mod tests {
                 initiator: true,
                 peers: vec![],
                 display_names: HashMap::new(),
+                protocol: 0,
             },
             SdpMessage::RequestRenegotiation {
                 room_id: "r1".into(),
@@ -586,6 +623,7 @@ mod tests {
             room_id: "test".into(),
             display_name: None,
             token: None,
+            protocol: None,
         };
         let json = serde_json::to_string(&msg).expect("serialize");
         assert!(json.contains("\"type\":\"join\""));
@@ -599,6 +637,7 @@ mod tests {
                 room_id: "r1".into(),
                 display_name: None,
                 token: None,
+                protocol: None,
             }
             .room_id(),
             Some("r1")
@@ -627,6 +666,7 @@ mod tests {
                 initiator: false,
                 peers: vec![],
                 display_names: HashMap::new(),
+                protocol: 0,
             }
             .room_id(),
             Some("r4")
@@ -950,6 +990,24 @@ mod tests {
         assert_eq!(back, msg);
         assert_eq!(msg.room_id(), Some("r1"));
         assert_eq!(msg.kind(), "request_keyframe");
+    }
+
+    #[test]
+    fn test_video_subscription_serde() {
+        let msg = SdpMessage::VideoSubscription {
+            from: id_a(),
+            room_id: "r1".into(),
+            paused: vec![id_b()],
+        };
+        let json = serde_json::to_string(&msg).expect("ser");
+        assert!(json.contains("\"type\":\"video_subscription\""));
+        assert!(json.contains("\"paused\":["));
+        let back: SdpMessage = serde_json::from_str(&json).expect("de");
+        assert_eq!(back, msg);
+        assert_eq!(msg.room_id(), Some("r1"));
+        assert_eq!(msg.kind(), "video_subscription");
+        assert_eq!(msg.sender(), Some(id_a()));
+        assert_eq!(msg.target(), None);
     }
 
     #[test]

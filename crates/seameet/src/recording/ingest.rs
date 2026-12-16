@@ -10,8 +10,8 @@ use uuid::Uuid;
 
 use super::key::{chunk_key, ObjectKey};
 use super::manifest::{
-    rfc3339_millis, Chunk, Event, EventKind, Gap, Manifest, ManifestStatus, Presence, RecorderInfo,
-    Segment, Track, TrackStatus,
+    rfc3339_millis, Chunk, Event, EventKind, Gap, Lease, Manifest, ManifestStatus, Presence,
+    RecorderInfo, Segment, Track, TrackStatus,
 };
 use super::opus::{
     packet_samples, stream_serial, OggOpusWriter, FRAME_SAMPLES, SAMPLES_PER_MS, SILENCE_FRAME,
@@ -72,6 +72,7 @@ const WARN_EVERY: Duration = Duration::from_secs(10);
 
 pub(crate) struct RecordingMeta {
     pub id: RecordingId,
+    pub instance: Uuid,
     pub room_id: String,
     pub started: Instant,
     pub started_utc: SystemTime,
@@ -877,6 +878,7 @@ impl<D: Decrypt> Ingest<D> {
             self.meta.started_utc + Duration::from_millis(self.last_ms),
         ));
         manifest.duration_ms = self.last_ms;
+        manifest.lease = None;
         manifest
     }
 
@@ -925,6 +927,7 @@ impl<D: Decrypt> Ingest<D> {
                 .map(|track| track.to_track(self.meta.e2ee_required, &self.meta.drops))
                 .collect(),
             events: self.events.clone(),
+            lease: Some(Lease::new(self.meta.instance, SystemTime::now())),
         }
     }
 }
@@ -1029,6 +1032,7 @@ mod tests {
             let base = Instant::now();
             let meta = RecordingMeta {
                 id: RecordingId::random(),
+                instance: Uuid::nil(),
                 room_id: "room".into(),
                 started: base,
                 started_utc: SystemTime::UNIX_EPOCH,

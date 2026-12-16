@@ -17,10 +17,11 @@ const TOKEN_KEY = 'seameet-auth-token'
  * This stub returns the token given in a `#token=...` URL fragment (see
  * `rememberTokenFromUrl`), which is how the example server's
  * `SEAMEET_AUTH_TOKEN` or `SEAMEET_HOST_TOKEN` reaches it. Without one it
- * returns a random placeholder, enough for a server in open mode.
+ * returns an empty string: no token is sent, which a server in open mode
+ * admits as a member.
  */
 export async function getAuthToken(): Promise<string> {
-  return sessionStorage.getItem(TOKEN_KEY) ?? `seameet-dev-${crypto.randomUUID()}`
+  return sessionStorage.getItem(TOKEN_KEY) ?? ''
 }
 
 /**

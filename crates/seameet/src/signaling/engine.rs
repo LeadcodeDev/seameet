@@ -19,7 +19,7 @@ use crate::signaling::message::{ParticipantStatus, SdpMessage};
 use crate::signaling::recording::{RecordingAction, RecordingRequest, RoomRecordingState};
 #[cfg(test)]
 use crate::signaling::transport::OUTBOUND_QUEUE_CAP;
-use crate::signaling::transport::{Close, IncomingConnection};
+use crate::signaling::transport::{Close, ConnectionContext, IncomingConnection};
 use serde::{Deserialize, Serialize};
 
 pub use crate::signaling::transport::WsSink;
@@ -43,8 +43,29 @@ const CLOSE_CODE_BASE: u16 = 4000;
 /// Messages a connection may send before its join is admitted.
 const MAX_MESSAGES_BEFORE_JOIN: u32 = 8;
 
-/// Maximum size in bytes of a chat message's content.
+/// Maximum size in bytes of a chat message's content, once escaped as a
+/// JSON string.
 pub const MAX_CHAT_CONTENT_BYTES: usize = 8 * 1024;
+
+const TOO_MANY_ROOMS: &str = "too many rooms";
+
+/// Signaling protocol version this server speaks, sent in `ready`. A `join`
+/// that names another version is refused with error 426.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+fn supports_protocol(version: u32) -> bool {
+    version == PROTOCOL_VERSION
+}
+
+fn json_escaped_len(text: &str) -> usize {
+    text.bytes()
+        .map(|byte| match byte {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
+            0x00..=0x1f => 6,
+            _ => 1,
+        })
+        .sum()
+}
 
 // ── Domain types ────────────────────────────────────────────────────────
 
@@ -331,9 +352,18 @@ pub struct SignalingState {
     /// the SFU is going to kick non-E2EE peers. Set once at boot via
     /// `set_e2ee_required`.
     e2ee_required: bool,
+    max_rooms: Option<usize>,
     /// Where host recording requests go. `None` when the server does not record.
     pub(super) recording_requests: Option<mpsc::Sender<RecordingRequest>>,
+    room_status_queue: Option<RoomStatusQueue>,
 }
+
+pub(crate) struct RoomStatusQueue {
+    pending: std::sync::Mutex<std::collections::HashSet<String>>,
+    tx: mpsc::UnboundedSender<String>,
+}
+
+pub(crate) const ROOM_STATUS_WINDOW: std::time::Duration = std::time::Duration::from_millis(50);
 
 impl SignalingState {
     /// Creates empty state.
@@ -343,12 +373,25 @@ impl SignalingState {
             connections: HashMap::new(),
             connection_gens: HashMap::new(),
             e2ee_required: false,
+            max_rooms: None,
             recording_requests: None,
+            room_status_queue: None,
         }
     }
 
     /// Toggle the global E2EE-required flag. Callers should set this once
     /// at boot before accepting connections.
+    /// Caps the number of rooms: a join that would create one more is
+    /// refused. `None` leaves the count bounded by the open connections.
+    pub fn set_max_rooms(&mut self, max: Option<usize>) {
+        self.max_rooms = max;
+    }
+
+    fn room_limit_reached(&self, room_id: &str) -> bool {
+        self.max_rooms
+            .is_some_and(|max| !self.rooms.contains_key(room_id) && self.rooms.len() >= max)
+    }
+
     pub fn set_e2ee_required(&mut self, required: bool) {
         self.e2ee_required = required;
     }
@@ -540,14 +583,18 @@ impl Default for SignalingState {
     }
 }
 
+/// Token-bucket limit on the messages a participant may send.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RateLimit {
+    /// Bucket capacity: messages accepted in a burst.
     pub burst: u32,
+    /// Tokens refilled per second.
     pub per_second: u32,
 }
 
 impl RateLimit {
+    /// A limit with the given burst capacity and per-second refill.
     pub const fn new(burst: u32, per_second: u32) -> Self {
         Self { burst, per_second }
     }
@@ -676,6 +723,7 @@ pub trait SignalingHooks: Send + Sync + 'static {
         _claimed: ParticipantId,
         _room_id: &str,
         _token: Option<&str>,
+        _context: &ConnectionContext,
     ) -> impl Future<Output = Result<Admission, String>> + Send {
         async { Ok(Admission::anonymous()) }
     }
@@ -766,14 +814,14 @@ impl SignalingHooks for NoopHooks {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tungstenite"))]
 /// `NoopHooks` variant that enforces an E2EE handshake deadline.
 /// Used by [`RoomServer::require_e2ee`](crate::signaling::room_server::RoomServer::require_e2ee).
 pub struct E2eeNoopHooks {
     pub timeout: std::time::Duration,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tungstenite"))]
 impl SignalingHooks for E2eeNoopHooks {
     async fn on_message(
         &self,
@@ -808,6 +856,26 @@ impl SignalingHooks for E2eeNoopHooks {
 /// Broadcasts a `room_status` snapshot to ALL members of the room (including the sender).
 /// Requires a write lock already held on `SignalingState`.
 pub fn broadcast_room_status(state: &SignalingState, room_id: &str) {
+    let Some(queue) = &state.room_status_queue else {
+        send_room_status_now(state, room_id);
+        return;
+    };
+    let newly_pending = queue
+        .pending
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(room_id.to_owned());
+    if newly_pending && queue.tx.send(room_id.to_owned()).is_err() {
+        queue
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(room_id);
+        send_room_status_now(state, room_id);
+    }
+}
+
+fn send_room_status_now(state: &SignalingState, room_id: &str) {
     if let Some(room) = state.room(room_id) {
         let msg = SdpMessage::RoomStatus {
             room_id: room_id.to_owned(),
@@ -820,6 +888,45 @@ pub fn broadcast_room_status(state: &SignalingState, room_id: &str) {
             room.broadcast_all(&json);
         }
     }
+}
+
+/// Installs a coalescer: status changes within `window` of the first one
+/// produce a single snapshot. The task holds only a weak reference to the
+/// state, so it ends when the state is dropped and the channel closes.
+/// Must be called while nothing else holds the state lock.
+pub(crate) fn spawn_room_status_coalescer(
+    state: &Arc<RwLock<SignalingState>>,
+    window: std::time::Duration,
+) -> tokio::task::JoinHandle<()> {
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    state
+        .try_write()
+        .expect("state is not locked while the coalescer is installed")
+        .room_status_queue = Some(RoomStatusQueue {
+        pending: std::sync::Mutex::new(std::collections::HashSet::new()),
+        tx,
+    });
+    let weak = Arc::downgrade(state);
+    tokio::spawn(async move {
+        while let Some(room_id) = rx.recv().await {
+            let weak = weak.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(window).await;
+                let Some(state) = weak.upgrade() else {
+                    return;
+                };
+                let st = state.read().await;
+                if let Some(queue) = &st.room_status_queue {
+                    queue
+                        .pending
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&room_id);
+                }
+                send_room_status_now(&st, &room_id);
+            });
+        }
+    })
 }
 
 /// Drops control characters and keeps at most `max_chars` characters.
@@ -843,6 +950,9 @@ fn is_p256_public_key(key: &str) -> bool {
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || *b == b'+' || *b == b'/')
 }
+
+/// Most sources one `video_subscription` may pause.
+const MAX_PAUSED_SOURCES: usize = 256;
 
 /// Longest `identity_key`, `signature` or `encrypted_key` accepted, in
 /// bytes. The values clients send are base64 strings of 80 to 96 characters.
@@ -1006,6 +1116,11 @@ pub async fn dispatch(
                 send_error(self_tx, 409, ID_TAKEN);
                 return None;
             }
+            if st.room_limit_reached(room_id) {
+                warn!(participant = %participant, room = %room_id, "room limit reached");
+                send_error(self_tx, 503, TOO_MANY_ROOMS);
+                return None;
+            }
             if full {
                 warn!(participant = %participant, room = %room_id, "room full (atomic re-check)");
                 let err = SdpMessage::Error {
@@ -1044,6 +1159,7 @@ pub async fn dispatch(
                 initiator,
                 peers: existing_peers,
                 display_names: existing_display_names,
+                protocol: PROTOCOL_VERSION,
             };
             if let Ok(json) = serde_json::to_string(&ready) {
                 let _ = self_tx.send(json);
@@ -1428,7 +1544,7 @@ async fn disconnect<H: SignalingHooks>(
 ///
 /// This is the core loop: read → parse → hooks → dispatch → cleanup.
 /// It is transport-agnostic — the caller provides an [`IncomingConnection`]
-/// obtained from any [`TransportListener`](crate::signaling::transport::TransportListener).
+/// obtained from any transport listener.
 pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
     conn: IncomingConnection,
     state: Arc<RwLock<SignalingState>>,
@@ -1440,6 +1556,7 @@ pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
         mut reader,
         writer: tx,
         writer_handle,
+        context,
     } = conn;
 
     let mut participant_id: Option<ParticipantId> = None;
@@ -1527,6 +1644,7 @@ pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
                 room_id,
                 display_name,
                 token,
+                protocol,
             } = &sdp
             {
                 // ── Validate room ID ───────────────────────────────────
@@ -1547,12 +1665,27 @@ pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
                     continue;
                 }
 
+                if !protocol.is_none_or(supports_protocol) {
+                    warn!(participant = %participant, ?protocol, "unsupported protocol version");
+                    send_error(
+                        &tx,
+                        426,
+                        format!(
+                            "unsupported protocol version, this server speaks {PROTOCOL_VERSION}"
+                        ),
+                    );
+                    break Some(Closing::JoinRefused);
+                }
+
                 // ── Authenticate ───────────────────────────────────────
-                let auth = tokio::select! {
-                    biased;
-                    _ = &mut stop => break Some(Closing::Shutdown),
-                    _ = tx.closed() => break None,
-                    auth = hooks.on_authenticate(*participant, room_id, token.as_deref()) => auth,
+                let auth = match &context.admission {
+                    Some(admission) => Ok(admission.clone()),
+                    None => tokio::select! {
+                        biased;
+                        _ = &mut stop => break Some(Closing::Shutdown),
+                        _ = tx.closed() => break None,
+                        auth = hooks.on_authenticate(*participant, room_id, token.as_deref(), &context) => auth,
+                    },
                 };
                 let auth = match auth {
                     Ok(admission) => match admission.identity {
@@ -1625,7 +1758,8 @@ pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
                     participant: *participant,
                     room_id: room_id.clone(),
                     display_name: sanitized_name,
-                    token: None, // strip token from forwarding
+                    token: None,
+                    protocol: *protocol,
                 };
                 let sanitized_raw =
                     serde_json::to_string(&sanitized_sdp).unwrap_or_else(|_| msg.clone());
@@ -1702,9 +1836,17 @@ pub async fn run_connection<H: SignalingHooks, F: Future<Output = ()>>(
         }
 
         if let SdpMessage::ChatMessage { content, .. } = &sdp {
-            if content.len() > MAX_CHAT_CONTENT_BYTES {
+            if json_escaped_len(content) > MAX_CHAT_CONTENT_BYTES {
                 warn!(participant = %pid, "dropped: chat message too long");
                 send_error(&tx, 413, "chat message too long");
+                continue;
+            }
+        }
+
+        if let SdpMessage::VideoSubscription { paused, .. } = &sdp {
+            if paused.len() > MAX_PAUSED_SOURCES {
+                warn!(participant = %pid, "dropped: video_subscription too long");
+                send_error(&tx, 400, "malformed video_subscription");
                 continue;
             }
         }
@@ -1770,6 +1912,62 @@ pub(crate) mod tests {
     use tokio::sync::mpsc;
 
     #[test]
+    fn escaped_length_matches_serde_json() {
+        let all_ascii: String = (0u8..128).map(char::from).collect();
+        for text in [
+            String::new(),
+            "plain".to_owned(),
+            all_ascii,
+            "é\u{2028}😀\"\\".to_owned(),
+            "\u{1}".repeat(8),
+        ] {
+            let serialized = serde_json::to_string(&text).unwrap();
+            assert_eq!(json_escaped_len(&text), serialized.len() - 2, "{text:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_join_beyond_max_rooms_is_refused_and_existing_rooms_stay_open() {
+        let state = Arc::new(RwLock::new(SignalingState::new()));
+        state.write().await.set_max_rooms(Some(1));
+        let join = |pid: ParticipantId, room: &str| {
+            let sdp = SdpMessage::Join {
+                participant: pid,
+                room_id: room.to_owned(),
+                display_name: None,
+                token: None,
+                protocol: None,
+            };
+            let raw = serde_json::to_string(&sdp).unwrap();
+            (sdp, raw)
+        };
+        let (a, b, c) = (
+            ParticipantId::random(),
+            ParticipantId::random(),
+            ParticipantId::random(),
+        );
+        let (a_tx, _a_rx) = WsSink::channel(OUTBOUND_QUEUE_CAP);
+        let (b_tx, mut b_rx) = WsSink::channel(OUTBOUND_QUEUE_CAP);
+        let (c_tx, _c_rx) = WsSink::channel(OUTBOUND_QUEUE_CAP);
+
+        let (sdp, raw) = join(a, "first");
+        assert!(dispatch(&sdp, &raw, a, Role::Member, &a_tx, &state, 10, 10)
+            .await
+            .is_some());
+        let (sdp, raw) = join(b, "second");
+        assert!(dispatch(&sdp, &raw, b, Role::Member, &b_tx, &state, 10, 10)
+            .await
+            .is_none());
+        let refused: SdpMessage = serde_json::from_str(&b_rx.recv().await.unwrap()).unwrap();
+        assert!(matches!(refused, SdpMessage::Error { code: 503, .. }));
+        let (sdp, raw) = join(c, "first");
+        assert!(dispatch(&sdp, &raw, c, Role::Member, &c_tx, &state, 10, 10)
+            .await
+            .is_some());
+        assert!(state.read().await.room("second").is_none());
+    }
+
+    #[test]
     fn chat_history_keeps_the_newest_entries() {
         let mut room = Room::new();
         for n in 0..5 {
@@ -1832,6 +2030,7 @@ pub(crate) mod tests {
                 room_id: room_id.to_owned(),
                 display_name: None,
                 token: None,
+                protocol: None,
             };
             let raw = serde_json::to_string(&join_msg).unwrap();
             dispatch(
@@ -1865,6 +2064,7 @@ pub(crate) mod tests {
             room_id: room_id.to_owned(),
             display_name: None,
             token: None,
+            protocol: None,
         };
         let overflow_raw = serde_json::to_string(&overflow_join).unwrap();
         dispatch(
@@ -1904,6 +2104,110 @@ pub(crate) mod tests {
         assert!(got_403, "overflow joiner must receive a 403 error");
     }
 
+    fn drain_statuses(out: &mut mpsc::Receiver<String>) -> Vec<(String, Vec<ParticipantStatus>)> {
+        let mut found = Vec::new();
+        while let Ok(raw) = out.try_recv() {
+            if let Ok(SdpMessage::RoomStatus {
+                room_id,
+                participants,
+                ..
+            }) = serde_json::from_str(&raw)
+            {
+                found.push((room_id, participants));
+            }
+        }
+        found
+    }
+
+    fn join_member(st: &mut SignalingState, room: &str) -> (ParticipantId, mpsc::Receiver<String>) {
+        let pid = ParticipantId::random();
+        let (sink, out) = WsSink::channel(OUTBOUND_QUEUE_CAP);
+        st.join(pid, room, sink, None, Role::Member);
+        (pid, out)
+    }
+
+    const TEST_WINDOW: std::time::Duration = std::time::Duration::from_millis(50);
+
+    #[tokio::test(start_paused = true)]
+    async fn a_burst_of_changes_produces_one_room_status_with_the_final_state() {
+        let state = Arc::new(RwLock::new(SignalingState::new()));
+        let _task = spawn_room_status_coalescer(&state, TEST_WINDOW);
+        let (pid, mut out) = {
+            let mut st = state.write().await;
+            join_member(&mut st, "r")
+        };
+        for i in 0..10 {
+            let mut st = state.write().await;
+            if let Some(room) = st.room_mut("r") {
+                room.set_audio_muted(&pid, i % 2 == 0);
+            }
+            broadcast_room_status(&st, "r");
+        }
+        {
+            let mut st = state.write().await;
+            if let Some(room) = st.room_mut("r") {
+                room.set_audio_muted(&pid, true);
+            }
+            broadcast_room_status(&st, "r");
+        }
+        assert!(drain_statuses(&mut out).is_empty());
+        tokio::time::sleep(TEST_WINDOW * 2).await;
+        let statuses = drain_statuses(&mut out);
+        assert_eq!(statuses.len(), 1);
+        assert!(entry(&statuses[0].1, pid).audio_muted);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rooms_flush_independently() {
+        let state = Arc::new(RwLock::new(SignalingState::new()));
+        let _task = spawn_room_status_coalescer(&state, TEST_WINDOW);
+        let (mut out_a, mut out_b) = {
+            let mut st = state.write().await;
+            let (_, out_a) = join_member(&mut st, "a");
+            let (_, out_b) = join_member(&mut st, "b");
+            for _ in 0..3 {
+                broadcast_room_status(&st, "a");
+                broadcast_room_status(&st, "b");
+            }
+            (out_a, out_b)
+        };
+        tokio::time::sleep(TEST_WINDOW * 2).await;
+        let a = drain_statuses(&mut out_a);
+        let b = drain_statuses(&mut out_b);
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].0, "a");
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].0, "b");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_change_after_the_flush_schedules_a_second_broadcast() {
+        let state = Arc::new(RwLock::new(SignalingState::new()));
+        let _task = spawn_room_status_coalescer(&state, TEST_WINDOW);
+        let (_, mut out) = {
+            let mut st = state.write().await;
+            let member = join_member(&mut st, "r");
+            broadcast_room_status(&st, "r");
+            member
+        };
+        tokio::time::sleep(TEST_WINDOW * 2).await;
+        assert_eq!(drain_statuses(&mut out).len(), 1);
+        broadcast_room_status(&*state.read().await, "r");
+        broadcast_room_status(&*state.read().await, "r");
+        tokio::time::sleep(TEST_WINDOW * 2).await;
+        assert_eq!(drain_statuses(&mut out).len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_a_coalescer_every_call_is_immediate() {
+        let mut st = SignalingState::new();
+        let (_, mut out) = join_member(&mut st, "r");
+        for _ in 0..3 {
+            broadcast_room_status(&st, "r");
+        }
+        assert_eq!(drain_statuses(&mut out).len(), 3);
+    }
+
     struct ChannelReader(mpsc::UnboundedReceiver<String>);
 
     impl ConnectionReader for ChannelReader {
@@ -1939,6 +2243,7 @@ pub(crate) mod tests {
             _claimed: ParticipantId,
             _room_id: &str,
             _token: Option<&str>,
+            _context: &crate::signaling::transport::ConnectionContext,
         ) -> Result<Admission, String> {
             Ok(self.0.clone())
         }
@@ -1968,6 +2273,7 @@ pub(crate) mod tests {
                 reader: Box::new(ChannelReader(rx)),
                 writer,
                 writer_handle: None,
+                context: crate::signaling::transport::ConnectionContext::new(),
             };
             let task = tokio::spawn(run_connection(
                 conn,
@@ -1994,6 +2300,7 @@ pub(crate) mod tests {
                 room_id: "room".to_owned(),
                 display_name: display_name.map(str::to_owned),
                 token: None,
+                protocol: None,
             };
             self.input
                 .send(serde_json::to_string(&join).unwrap())
@@ -2056,6 +2363,7 @@ pub(crate) mod tests {
             claimed: ParticipantId,
             _room_id: &str,
             _token: Option<&str>,
+            _context: &crate::signaling::transport::ConnectionContext,
         ) -> Result<Admission, String> {
             Ok(Admission::identified(claimed))
         }
@@ -2222,6 +2530,45 @@ pub(crate) mod tests {
         })
         .await
         .is_ok()
+    }
+
+    fn join_speaking(client: &Client, pid: ParticipantId, protocol: Option<u32>) {
+        let join = SdpMessage::Join {
+            participant: pid,
+            room_id: "room".to_owned(),
+            display_name: None,
+            token: None,
+            protocol,
+        };
+        client
+            .input
+            .send(serde_json::to_string(&join).unwrap())
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_join_with_another_protocol_version_is_refused_with_426() {
+        let state = Arc::new(RwLock::new(SignalingState::new()));
+        let mut client = Client::connect(&state, NoopHooks);
+        join_speaking(&client, ParticipantId::random(), Some(PROTOCOL_VERSION + 1));
+        assert_eq!(error_code(&mut client).await, 426);
+        assert!(closed(&mut client).await);
+        assert!(state.read().await.room("room").is_none());
+    }
+
+    #[tokio::test]
+    async fn ready_names_the_protocol_version_for_current_and_unversioned_clients() {
+        let state = Arc::new(RwLock::new(SignalingState::new()));
+        for protocol in [None, Some(PROTOCOL_VERSION)] {
+            let mut client = Client::connect(&state, NoopHooks);
+            join_speaking(&client, ParticipantId::random(), protocol);
+            let ready = loop {
+                if let SdpMessage::Ready { protocol, .. } = client.next().await {
+                    break protocol;
+                }
+            };
+            assert_eq!(ready, PROTOCOL_VERSION);
+        }
     }
 
     #[tokio::test]
@@ -2454,6 +2801,42 @@ pub(crate) mod tests {
         assert!(relayed.iter().all(|m| !m.kind().starts_with("e2ee_")));
     }
 
+    #[tokio::test]
+    async fn video_subscription_is_bound_to_the_connection_and_bounded() {
+        let state = Arc::new(RwLock::new(SignalingState::new()));
+        let (a, b) = (ParticipantId::random(), ParticipantId::random());
+        let mut sender = Client::connect(&state, NoopHooks);
+        sender.join(a, None);
+        sender.room_status().await;
+        let mut other = Client::connect(&state, NoopHooks);
+        other.join(b, None);
+        other.ready().await;
+
+        let spoofed = SdpMessage::VideoSubscription {
+            from: b,
+            room_id: "room".to_owned(),
+            paused: vec![],
+        };
+        sender
+            .input
+            .send(serde_json::to_string(&spoofed).unwrap())
+            .unwrap();
+        let oversized = SdpMessage::VideoSubscription {
+            from: a,
+            room_id: "room".to_owned(),
+            paused: (0..=MAX_PAUSED_SOURCES)
+                .map(|_| ParticipantId::random())
+                .collect(),
+        };
+        sender
+            .input
+            .send(serde_json::to_string(&oversized).unwrap())
+            .unwrap();
+        assert_eq!(error_code(&mut sender).await, 400);
+        let relayed = drain(&mut other, std::time::Duration::from_millis(100)).await;
+        assert!(relayed.iter().all(|m| m.kind() != "video_subscription"));
+    }
+
     struct StalledRateCheck;
 
     impl SignalingHooks for StalledRateCheck {
@@ -2531,6 +2914,7 @@ pub(crate) mod tests {
             room_id: "room".to_owned(),
             display_name: None,
             token: None,
+            protocol: None,
         };
         let raw = serde_json::to_string(&join).unwrap();
         {
@@ -2692,6 +3076,7 @@ pub(crate) mod tests {
             _claimed: ParticipantId,
             _room_id: &str,
             _token: Option<&str>,
+            _context: &crate::signaling::transport::ConnectionContext,
         ) -> Result<Admission, String> {
             Err("token rejected: InvalidSignature kid=internal-key-7".to_owned())
         }

@@ -7,6 +7,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, RwLock};
 use tokio::task::JoinHandle;
 use tokio::time::{interval_at, Instant, MissedTickBehavior};
 use tracing::warn;
+use uuid::Uuid;
 
 use super::controller::{Command, Reply};
 use super::finalize::finalize;
@@ -34,6 +35,7 @@ const FINALIZE_FAILED: &str = "recording: finalisation failed, recording kept";
 
 pub(crate) struct Context<S> {
     pub sink: Arc<S>,
+    pub instance: Uuid,
     pub state: Arc<RwLock<SignalingState>>,
     pub apps: SystemApps,
     pub taps: TapRegistry,
@@ -235,7 +237,7 @@ async fn supervise<S: RecordingSink>(ctx: Arc<Context<S>>, recording: Recording)
             let (failure, found) = match storage.await {
                 Ok(Ok(Some(mut manifest))) => {
                     manifest.stop_reason = Some(reason);
-                    match finalize(&*ctx.sink, manifest.clone(), false).await {
+                    match finalize(&*ctx.sink, ctx.instance, manifest.clone(), false).await {
                         Ok(_) => {
                             let _ = ctx.events.send(ServerEvent::RecordingFinished {
                                 recording_id: id,
@@ -325,6 +327,7 @@ async fn begin<S: RecordingSink>(
         decryptor,
         RecordingMeta {
             id,
+            instance: ctx.instance,
             room_id: room_id.to_owned(),
             started,
             started_utc,
@@ -438,6 +441,7 @@ async fn put_failed<S: RecordingSink>(
         return;
     };
     manifest.status = ManifestStatus::Failed;
+    manifest.lease = None;
     manifest.stop_reason = Some(reason);
     manifest.failure = Some(failure.to_owned());
     let key: ObjectKey = manifest_key(id);
@@ -543,6 +547,7 @@ mod tests {
             Plain,
             RecordingMeta {
                 id: RecordingId::random(),
+                instance: Uuid::nil(),
                 room_id: "r".into(),
                 started,
                 started_utc: SystemTime::UNIX_EPOCH,

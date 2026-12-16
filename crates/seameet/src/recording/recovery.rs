@@ -4,9 +4,10 @@ use std::time::{Duration, SystemTime};
 
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
+use uuid::Uuid;
 
 use super::controller::{list, Command};
-use super::finalize::parse_rfc3339_millis;
+use super::finalize::{parse_rfc3339_millis, FinalizeError};
 use super::ingest::MANIFEST_HEARTBEAT;
 use super::key::manifest_key;
 use super::manifest::{Manifest, ManifestStatus};
@@ -36,6 +37,13 @@ fn written_recently(manifest: &Manifest, now: SystemTime) -> bool {
     }
 }
 
+fn leased_elsewhere(manifest: &Manifest, instance: Uuid, now: SystemTime) -> bool {
+    manifest
+        .lease
+        .as_ref()
+        .is_some_and(|lease| lease.blocks(instance, now))
+}
+
 async fn finalise(commands: &mpsc::Sender<Command>, manifest: &Manifest) -> Option<Manifest> {
     let id = manifest.recording_id;
     let (reply, answer) = oneshot::channel();
@@ -49,6 +57,7 @@ async fn finalise(commands: &mpsc::Sender<Command>, manifest: &Manifest) -> Opti
         Err(
             error @ (RecordingError::AlreadyRecording(_)
             | RecordingError::Busy(_)
+            | RecordingError::Finalize(FinalizeError::Leased(_))
             | RecordingError::Stopped),
         ) => {
             debug!(%id, %error, "interrupted recording left alone");
@@ -63,9 +72,11 @@ async fn finalise(commands: &mpsc::Sender<Command>, manifest: &Manifest) -> Opti
 
 /// Finalises every recording left in `recording` state whose manifest is
 /// older than [`RECOVERY_QUIET`]. A recording that is live in this process
-/// is refused by the controller.
+/// is refused by the controller; one leased by another live process is left
+/// alone.
 pub(crate) async fn pass<S: RecordingSink>(
     sink: &S,
+    instance: Uuid,
     commands: &mpsc::Sender<Command>,
     now: SystemTime,
 ) -> Result<Pass, SinkError> {
@@ -74,7 +85,7 @@ pub(crate) async fn pass<S: RecordingSink>(
         if manifest.status != ManifestStatus::Recording {
             continue;
         }
-        if written_recently(&manifest, now) {
+        if leased_elsewhere(&manifest, instance, now) || written_recently(&manifest, now) {
             pass.recent.push(manifest);
         } else {
             pass.finalised.extend(finalise(commands, &manifest).await);

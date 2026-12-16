@@ -13,9 +13,10 @@ keywords    = ["webrtc", "audio", "video", "real-time", "tokio"]
 categories  = ["multimedia", "network-programming", "asynchronous"]
 
 [features]
-default     = ["tungstenite"]
+default     = ["tungstenite", "vendored-openssl"]
+vendored-openssl = ["str0m?/vendored"]
 tungstenite = ["dep:tokio-tungstenite", "dep:futures-util"]
-sfu         = ["tungstenite", "dep:dashmap", "dep:str0m", "dep:bytes", "dep:socket2"]
+sfu         = ["dep:dashmap", "dep:str0m", "dep:bytes", "dep:socket2"]
 # Unstable: in-process `Room` with its own media pipeline. It does not carry
 # media to remote browsers yet; use `SeaMeetServer` (feature `sfu`). Its items
 # are hidden from the docs and outside the semver contract: they can change or
@@ -25,7 +26,7 @@ room        = ["dep:str0m", "dep:rand", "dep:bytes", "dep:tokio-stream"]
 opus-ffi    = ["room", "dep:audiopus"]
 system-apps = ["sfu", "dep:p256", "dep:hkdf", "dep:sha2", "dep:aes-gcm", "dep:base64", "dep:zeroize"]
 recording   = ["system-apps", "dep:ogg", "tokio/fs"]
-recording-s3 = ["recording", "dep:object_store"]
+recording-s3 = ["recording", "dep:object_store", "dep:futures-util"]
 
 [dependencies]
 tokio             = { version = "1", features = ["rt", "net", "sync", "time", "macros"] }
@@ -56,3 +57,12 @@ object_store      = { version = "0.14.2", default-features = false, features = [
 tokio        = { workspace = true, features = ["test-util"] }
 tokio-stream = { workspace = true }
 tempfile     = "3"
+axum         = { version = "0.8", features = ["ws"] }
+
+[[example]]
+name              = "axum"
+required-features = ["sfu", "tungstenite"]
+test              = true
+
+[package.metadata.docs.rs]
+features = ["sfu", "recording-s3"]

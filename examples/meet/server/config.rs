@@ -11,6 +11,7 @@ const OIDC_AUDIENCE: &str = "SEAMEET_OIDC_AUDIENCE";
 const AUTH_TOKEN: &str = "SEAMEET_AUTH_TOKEN";
 const HOST_TOKEN: &str = "SEAMEET_HOST_TOKEN";
 const ALLOW_UNAUTHENTICATED: &str = "SEAMEET_ALLOW_UNAUTHENTICATED";
+pub const MIN_SECRET_LEN: usize = 32;
 
 /// How joins are authenticated, as configured by the environment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +30,8 @@ pub enum AuthConfig {
 pub enum ConfigError {
     #[error("incomplete JWKS configuration: {} must be set", .0.join(", "))]
     IncompleteJwks(Vec<&'static str>),
+    #[error("SEAMEET_JWKS_URL must be an https:// URL")]
+    InsecureJwksUrl,
     #[error(
         "no authentication configured: set SEAMEET_AUTH_TOKEN, or SEAMEET_JWKS_URL with \
          SEAMEET_OIDC_ISSUER and SEAMEET_OIDC_AUDIENCE, or SEAMEET_ALLOW_UNAUTHENTICATED=true \
@@ -48,6 +51,10 @@ pub enum ConfigError {
         "SEAMEET_HOST_TOKEN must differ from SEAMEET_AUTH_TOKEN, or every participant is host"
     )]
     HostTokenIsAuthToken,
+    #[error(
+        "{0} must be at least {MIN_SECRET_LEN} characters: generate it with `openssl rand -hex 32`"
+    )]
+    WeakSecret(&'static str),
     #[error("{name} must be a whole number of seconds, got {value:?}")]
     InvalidSeconds { name: &'static str, value: String },
 
@@ -122,7 +129,7 @@ pub fn auth_config(env: impl Fn(&str) -> Option<String>) -> Result<AuthConfig, C
             [(_, Some(jwks_url)), (_, Some(issuer)), (_, Some(audience))] => Some(JwksConfig {
                 issuer,
                 audience,
-                jwks_url,
+                jwks_url: https_url(jwks_url)?,
                 pid_namespace: get("SEAMEET_PID_NAMESPACE")
                     .and_then(|s| Uuid::from_str(s.trim()).ok())
                     .unwrap_or(DEFAULT_PID_NAMESPACE),
@@ -141,6 +148,14 @@ pub fn auth_config(env: impl Fn(&str) -> Option<String>) -> Result<AuthConfig, C
 
     let token = get(AUTH_TOKEN);
     let host_token = get(HOST_TOKEN);
+    for (name, secret) in [(AUTH_TOKEN, &token), (HOST_TOKEN, &host_token)] {
+        if secret
+            .as_ref()
+            .is_some_and(|s| s.chars().count() < MIN_SECRET_LEN)
+        {
+            return Err(ConfigError::WeakSecret(name));
+        }
+    }
     let open = flag(get(ALLOW_UNAUTHENTICATED), ALLOW_UNAUTHENTICATED)?;
     match (jwks, token, open) {
         (Some(_), _, true) => Err(ConfigError::OpenWithAuthentication(JWKS_URL)),
@@ -153,6 +168,34 @@ pub fn auth_config(env: impl Fn(&str) -> Option<String>) -> Result<AuthConfig, C
         (None, Some(token), false) => Ok(AuthConfig::SharedSecret { token, host_token }),
         (None, None, true) => Ok(AuthConfig::Open { host_token }),
         (None, None, false) => Err(ConfigError::NoAuthentication),
+    }
+}
+
+pub const WS_ADDR: &str = "SEAMEET_WS_ADDR";
+pub const BEHIND_PROXY: &str = "SEAMEET_BEHIND_PROXY";
+pub const DEFAULT_WS_ADDR: &str = "0.0.0.0:3001";
+
+pub fn ws_addr(env: impl Fn(&str) -> Option<String>) -> String {
+    env(WS_ADDR)
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| DEFAULT_WS_ADDR.to_owned())
+}
+
+pub fn behind_proxy(env: impl Fn(&str) -> Option<String>) -> Result<bool, ConfigError> {
+    flag(
+        env(BEHIND_PROXY).filter(|v| !v.trim().is_empty()),
+        BEHIND_PROXY,
+    )
+}
+
+fn https_url(url: String) -> Result<String, ConfigError> {
+    let url = url.trim();
+    match url.get(..8) {
+        Some(scheme) if scheme.eq_ignore_ascii_case("https://") && url.len() > 8 => {
+            Ok(url.to_owned())
+        }
+        _ => Err(ConfigError::InsecureJwksUrl),
     }
 }
 
@@ -171,6 +214,9 @@ fn flag(value: Option<String>, name: &'static str) -> Result<bool, ConfigError> 
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    const SECRET: &str = "shared-secret-of-at-least-32-chars";
+    const HOST: &str = "host-secret-of-at-least-32-characters";
 
     fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
         let map: HashMap<String, String> = pairs
@@ -199,7 +245,7 @@ mod tests {
     #[test]
     fn partial_jwks_is_refused_even_with_another_mode_set() {
         let mut vars = vec![(JWKS_URL, "https://idp.example.com/jwks.json")];
-        vars.push((AUTH_TOKEN, "s3cret"));
+        vars.push((AUTH_TOKEN, SECRET));
         assert_eq!(
             auth_config(env(&vars)),
             Err(ConfigError::IncompleteJwks(vec![
@@ -227,7 +273,7 @@ mod tests {
     #[test]
     fn complete_jwks_wins_over_the_shared_secret() {
         let mut vars = JWKS.to_vec();
-        vars.push((AUTH_TOKEN, "s3cret"));
+        vars.push((AUTH_TOKEN, SECRET));
         let Ok(AuthConfig::Jwks(config)) = auth_config(env(&vars)) else {
             panic!("expected JWKS");
         };
@@ -235,6 +281,23 @@ mod tests {
         assert_eq!(config.issuer, "https://idp.example.com");
         assert_eq!(config.audience, "seameet");
         assert_eq!(config.pid_namespace, DEFAULT_PID_NAMESPACE);
+    }
+
+    #[test]
+    fn jwks_url_without_https_is_refused() {
+        for url in [
+            "http://idp.example.com/jwks.json",
+            "idp.example.com/jwks.json",
+            "https://",
+        ] {
+            let mut vars = JWKS.to_vec();
+            vars[0] = (JWKS_URL, url);
+            assert_eq!(
+                auth_config(env(&vars)),
+                Err(ConfigError::InsecureJwksUrl),
+                "{url}"
+            );
+        }
     }
 
     #[test]
@@ -251,11 +314,29 @@ mod tests {
     }
 
     #[test]
+    fn a_secret_shorter_than_32_characters_is_refused() {
+        let short = "x".repeat(MIN_SECRET_LEN - 1);
+        assert_eq!(
+            auth_config(env(&[(AUTH_TOKEN, &short)])),
+            Err(ConfigError::WeakSecret(AUTH_TOKEN))
+        );
+        assert_eq!(
+            auth_config(env(&[
+                (ALLOW_UNAUTHENTICATED, "true"),
+                (HOST_TOKEN, &short)
+            ])),
+            Err(ConfigError::WeakSecret(HOST_TOKEN))
+        );
+        let long = "x".repeat(MIN_SECRET_LEN);
+        assert!(auth_config(env(&[(AUTH_TOKEN, &long)])).is_ok());
+    }
+
+    #[test]
     fn shared_secret_is_used_when_set() {
         assert_eq!(
-            auth_config(env(&[(AUTH_TOKEN, "s3cret")])),
+            auth_config(env(&[(AUTH_TOKEN, SECRET)])),
             Ok(AuthConfig::SharedSecret {
-                token: "s3cret".to_owned(),
+                token: SECRET.to_owned(),
                 host_token: None
             })
         );
@@ -264,19 +345,16 @@ mod tests {
     #[test]
     fn host_token_is_kept_in_shared_secret_and_open_modes() {
         assert_eq!(
-            auth_config(env(&[(AUTH_TOKEN, "s3cret"), (HOST_TOKEN, "h0st")])),
+            auth_config(env(&[(AUTH_TOKEN, SECRET), (HOST_TOKEN, HOST)])),
             Ok(AuthConfig::SharedSecret {
-                token: "s3cret".to_owned(),
-                host_token: Some("h0st".to_owned())
+                token: SECRET.to_owned(),
+                host_token: Some(HOST.to_owned())
             })
         );
         assert_eq!(
-            auth_config(env(&[
-                (ALLOW_UNAUTHENTICATED, "true"),
-                (HOST_TOKEN, "h0st")
-            ])),
+            auth_config(env(&[(ALLOW_UNAUTHENTICATED, "true"), (HOST_TOKEN, HOST)])),
             Ok(AuthConfig::Open {
-                host_token: Some("h0st".to_owned())
+                host_token: Some(HOST.to_owned())
             })
         );
         assert_eq!(
@@ -288,7 +366,7 @@ mod tests {
     #[test]
     fn host_token_equal_to_the_shared_secret_is_refused() {
         assert_eq!(
-            auth_config(env(&[(AUTH_TOKEN, "s3cret"), (HOST_TOKEN, "s3cret")])),
+            auth_config(env(&[(AUTH_TOKEN, SECRET), (HOST_TOKEN, SECRET)])),
             Err(ConfigError::HostTokenIsAuthToken)
         );
     }
@@ -296,14 +374,14 @@ mod tests {
     #[test]
     fn host_token_is_refused_with_jwks() {
         let mut vars = JWKS.to_vec();
-        vars.push((HOST_TOKEN, "h0st"));
+        vars.push((HOST_TOKEN, HOST));
         assert_eq!(auth_config(env(&vars)), Err(ConfigError::HostTokenWithJwks));
     }
 
     #[test]
     fn host_token_alone_is_not_an_auth_mode() {
         assert_eq!(
-            auth_config(env(&[(HOST_TOKEN, "h0st")])),
+            auth_config(env(&[(HOST_TOKEN, HOST)])),
             Err(ConfigError::NoAuthentication)
         );
     }
@@ -378,10 +456,36 @@ mod tests {
     }
 
     #[test]
+    fn ws_addr_defaults_and_is_overridable() {
+        assert_eq!(ws_addr(env(&[])), "0.0.0.0:3001");
+        assert_eq!(ws_addr(env(&[(WS_ADDR, " ")])), "0.0.0.0:3001");
+        assert_eq!(
+            ws_addr(env(&[(WS_ADDR, "127.0.0.1:4001")])),
+            "127.0.0.1:4001"
+        );
+    }
+
+    #[test]
+    fn behind_proxy_is_an_explicit_flag() {
+        assert_eq!(behind_proxy(env(&[])), Ok(false));
+        assert_eq!(behind_proxy(env(&[(BEHIND_PROXY, "")])), Ok(false));
+        assert_eq!(behind_proxy(env(&[(BEHIND_PROXY, "false")])), Ok(false));
+        assert_eq!(behind_proxy(env(&[(BEHIND_PROXY, "true")])), Ok(true));
+        assert_eq!(behind_proxy(env(&[(BEHIND_PROXY, "1")])), Ok(true));
+        assert_eq!(
+            behind_proxy(env(&[(BEHIND_PROXY, "maybe")])),
+            Err(ConfigError::InvalidFlag {
+                name: BEHIND_PROXY,
+                value: "maybe".to_owned()
+            })
+        );
+    }
+
+    #[test]
     fn open_flag_conflicts_with_an_authenticated_mode() {
         assert_eq!(
             auth_config(env(&[
-                (AUTH_TOKEN, "s3cret"),
+                (AUTH_TOKEN, SECRET),
                 (ALLOW_UNAUTHENTICATED, "true")
             ])),
             Err(ConfigError::OpenWithAuthentication(AUTH_TOKEN))

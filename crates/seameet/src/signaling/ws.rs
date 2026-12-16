@@ -18,6 +18,7 @@ type SplitStream = futures_util::stream::SplitStream<WsStream>;
 
 /// Configuration for [`WsSignaling`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct WsSignalingConfig {
     /// Timeout for receiving a message. Defaults to 30 seconds.
     pub recv_timeout: Duration,

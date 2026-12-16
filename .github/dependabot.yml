@@ -26,3 +26,12 @@ updates:
       interval: weekly
     commit-message:
       prefix: ci
+
+  - package-ecosystem: docker
+    directories:
+      - /examples/meet/server
+      - /examples/meet/frontend
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore

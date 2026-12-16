@@ -161,6 +161,7 @@ mod tests {
                 room_id: ROOM.to_owned(),
                 display_name: None,
                 token: None,
+                protocol: None,
             },
         );
         loop {
@@ -335,6 +336,7 @@ mod tests {
                 room_id: ROOM.to_owned(),
                 display_name: None,
                 token: None,
+                protocol: None,
             },
         );
         let recording = recording_status(&mut b).await.expect("recording listed");
