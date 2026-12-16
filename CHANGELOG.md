@@ -102,6 +102,9 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- `room_status` is coalesced per room over 50 ms: a burst of changes sends
+  one snapshot with the final state. A joiner now gets its chat history
+  before its first `room_status`.
 - Raw packet events are no longer enabled on each participant's `Rtc`; they
   only fed a log line.
 - seameet is published as a single crate. The former `seameet-core`,
