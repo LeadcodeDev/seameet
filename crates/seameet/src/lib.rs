@@ -49,6 +49,8 @@
 //! not covered by semantic versioning: it can change or be removed in any
 //! release, including a patch release.
 
+#![warn(missing_docs)]
+
 #[cfg(feature = "system-apps")]
 pub mod apps;
 #[cfg(feature = "room")]

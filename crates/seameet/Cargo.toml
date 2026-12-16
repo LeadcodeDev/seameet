@@ -63,3 +63,6 @@ axum         = { version = "0.8", features = ["ws"] }
 name              = "axum"
 required-features = ["sfu", "tungstenite"]
 test              = true
+
+[package.metadata.docs.rs]
+features = ["sfu", "recording-s3"]

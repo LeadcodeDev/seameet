@@ -583,14 +583,18 @@ impl Default for SignalingState {
     }
 }
 
+/// Token-bucket limit on the messages a participant may send.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RateLimit {
+    /// Bucket capacity: messages accepted in a burst.
     pub burst: u32,
+    /// Tokens refilled per second.
     pub per_second: u32,
 }
 
 impl RateLimit {
+    /// A limit with the given burst capacity and per-second refill.
     pub const fn new(burst: u32, per_second: u32) -> Self {
         Self { burst, per_second }
     }

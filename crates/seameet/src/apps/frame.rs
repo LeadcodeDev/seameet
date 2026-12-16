@@ -57,18 +57,25 @@ pub struct FrameDecryptor {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum FrameError {
+    /// No sender key is known for the participant.
     #[error("no sender key for this participant")]
     NoKey,
+    /// The frame names a key id with no known key.
     #[error("unknown key id {0}")]
     UnknownKeyId(u8),
+    /// The frame is too short or otherwise not a valid E2EE frame.
     #[error("malformed frame")]
     Malformed,
+    /// The frame counter was already accepted.
     #[error("replayed frame")]
     Replayed,
+    /// The frame counter is older than the replay window.
     #[error("frame counter is behind the chain")]
     TooOld,
+    /// The frame counter is too far ahead of the last accepted one.
     #[error("frame counter is too far ahead")]
     TooFarAhead,
+    /// The authentication tag does not verify.
     #[error("frame does not authenticate")]
     Authentication,
 }

@@ -133,19 +133,24 @@ impl ConnectionHandler {
     }
 }
 
+/// A room and its participants at one instant.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct RoomInfo {
+    /// The room id.
     pub id: String,
+    /// The participants in the room.
     pub participants: Vec<ParticipantStatus>,
 }
 
+/// A cloneable handle to inspect and moderate rooms of a server.
 #[derive(Clone)]
 pub struct RoomControl {
     state: Arc<RwLock<SignalingState>>,
 }
 
 impl RoomControl {
+    /// Snapshots all open rooms.
     pub async fn rooms(&self) -> Vec<RoomInfo> {
         self.state
             .read()
@@ -158,6 +163,7 @@ impl RoomControl {
             .collect()
     }
 
+    /// Asks a participant to disconnect from a room; `false` if it is not connected there.
     pub async fn kick(&self, room_id: &str, participant: ParticipantId) -> bool {
         self.state
             .write()
@@ -165,6 +171,7 @@ impl RoomControl {
             .evict(&participant, room_id, Eviction::Kicked)
     }
 
+    /// Disconnects every participant of a room and returns how many were told to leave.
     pub async fn close_room(&self, room_id: &str) -> usize {
         self.state.write().await.close_room(room_id)
     }
@@ -357,6 +364,7 @@ impl<H: SignalingHooks> SignalingHooks for ClosureHooks<H> {
 
 // ── SeaMeetServerBuilder ─────────────────────────────────────────────
 
+/// Configures and builds a [`SeaMeetServer`].
 pub struct SeaMeetServerBuilder {
     #[cfg(feature = "tungstenite")]
     ws_addr: String,
@@ -452,6 +460,7 @@ impl SeaMeetServerBuilder {
 
     // ── Transport ────────────────────────────────────────────────────
 
+    /// Address of the WebSocket listener. Default: `0.0.0.0:3001`.
     #[cfg(feature = "tungstenite")]
     pub fn ws_addr(mut self, addr: impl Into<String>) -> Self {
         self.ws_addr = addr.into();
@@ -515,6 +524,7 @@ impl SeaMeetServerBuilder {
         self
     }
 
+    /// UDP port of the media socket. Default: 10000.
     pub fn udp_port(mut self, port: u16) -> Self {
         self.udp_port = port;
         self
@@ -560,16 +570,19 @@ impl SeaMeetServerBuilder {
         self
     }
 
+    /// Accepts remote ICE candidates in private address ranges. Default: off.
     pub fn allow_private_ice_candidates(mut self, allow: bool) -> Self {
         self.allow_private_ice_candidates = allow;
         self
     }
 
+    /// Requested size in bytes of the UDP socket receive buffer. Default: the OS value.
     pub fn udp_recv_buffer_size(mut self, bytes: usize) -> Self {
         self.udp_recv_buffer_size = Some(bytes);
         self
     }
 
+    /// Requested size in bytes of the UDP socket send buffer. Default: the OS value.
     pub fn udp_send_buffer_size(mut self, bytes: usize) -> Self {
         self.udp_send_buffer_size = Some(bytes);
         self
@@ -577,6 +590,7 @@ impl SeaMeetServerBuilder {
 
     // ── Limits ───────────────────────────────────────────────────────
 
+    /// Caps participants per room. Default: 25.
     pub fn max_room_members(mut self, n: usize) -> Self {
         self.max_room_members = Some(n);
         self
@@ -596,11 +610,13 @@ impl SeaMeetServerBuilder {
         self
     }
 
+    /// Caps the room id length in characters. Default: 64.
     pub fn max_room_id_len(mut self, n: usize) -> Self {
         self.max_room_id_len = Some(n);
         self
     }
 
+    /// Caps the display name length in characters. Default: 64.
     pub fn max_display_name_len(mut self, n: usize) -> Self {
         self.max_display_name_len = Some(n);
         self
@@ -632,6 +648,7 @@ impl SeaMeetServerBuilder {
         self
     }
 
+    /// How long [`Self::on_authenticate`] may take. Default: 5 seconds.
     pub fn auth_timeout(mut self, dur: std::time::Duration) -> Self {
         self.auth_timeout = dur;
         self
@@ -656,6 +673,7 @@ impl SeaMeetServerBuilder {
         self
     }
 
+    /// Per-participant message rate limit; `None` disables it. Default: 100 burst, 20 per second.
     pub fn rate_limit(mut self, limit: Option<RateLimit>) -> Self {
         self.rate_limit = limit;
         self
@@ -919,6 +937,7 @@ impl SeaMeetServerBuilder {
     }
 }
 
+/// A running SFU with its signaling and media endpoints.
 pub struct SeaMeetServer {
     #[cfg(feature = "tungstenite")]
     listener: Option<WsListener>,
@@ -940,6 +959,7 @@ pub struct SeaMeetServer {
 }
 
 impl SeaMeetServer {
+    /// Starts a [`SeaMeetServerBuilder`] with default settings.
     pub fn builder() -> SeaMeetServerBuilder {
         SeaMeetServerBuilder::new()
     }
@@ -977,6 +997,7 @@ impl SeaMeetServer {
         }
     }
 
+    /// A snapshot of the server counters and room occupancy.
     pub async fn stats(&self) -> ServerStats {
         self.stats_handle().stats().await
     }
@@ -994,6 +1015,7 @@ impl SeaMeetServer {
         }
     }
 
+    /// The UDP media port the server is bound to.
     pub fn udp_port(&self) -> u16 {
         self.udp_port
     }
@@ -1003,18 +1025,22 @@ impl SeaMeetServer {
         self.handler.clone()
     }
 
+    /// A handle to inspect and moderate rooms.
     pub fn room_control(&self) -> RoomControl {
         self.room_control.clone()
     }
 
+    /// Snapshots all open rooms.
     pub async fn rooms(&self) -> Vec<RoomInfo> {
         self.room_control.rooms().await
     }
 
+    /// Asks a participant to disconnect from a room; `false` if it is not connected there.
     pub async fn kick(&self, room_id: &str, participant: ParticipantId) -> bool {
         self.room_control.kick(room_id, participant).await
     }
 
+    /// Disconnects every participant of a room and returns how many were told to leave.
     pub async fn close_room(&self, room_id: &str) -> usize {
         self.room_control.close_room(room_id).await
     }

@@ -7,14 +7,21 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[non_exhaustive]
 pub struct ParticipantStatus {
+    /// The participant id.
     pub id: ParticipantId,
+    /// The name shown to other participants, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    /// Whether the microphone is muted.
     pub audio_muted: bool,
+    /// Whether the camera is off.
     pub video_muted: bool,
+    /// Whether a screen share is active.
     pub screen_sharing: bool,
+    /// Whether the participant announced an E2EE key.
     #[serde(default)]
     pub e2ee: bool,
+    /// The participant's role in the room.
     #[serde(default)]
     pub role: Role,
 }
@@ -22,15 +29,20 @@ pub struct ParticipantStatus {
 /// A connected app (a system identity) listed in `RoomStatus` snapshots.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AppStatus {
+    /// The app's participant id.
     pub id: ParticipantId,
+    /// The app's name.
     pub name: String,
+    /// What the app does in the room.
     pub purpose: String,
 }
 
 /// An active room recording, listed in `RoomStatus` snapshots.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RoomRecording {
+    /// The recording id.
     pub recording_id: RecordingId,
+    /// Milliseconds since the recording started.
     pub elapsed_ms: u64,
 }
 
@@ -383,6 +395,7 @@ pub enum SdpMessage {
         /// Estimated maximum bitrate, in bits per second.
         max_bitrate_bps: u64,
     },
+    /// Server to client: an error with a numeric code and a message.
     Error {
         /// Error code.
         code: u16,

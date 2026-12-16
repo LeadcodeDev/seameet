@@ -133,10 +133,12 @@ impl Recordings {
         self.request(|reply| Command::Finalize { key, reply }).await
     }
 
+    /// Lists the manifests of the recordings in the store.
     pub async fn list(&self) -> Result<Vec<Manifest>, RecordingError> {
         self.request(|reply| Command::List { reply }).await
     }
 
+    /// Deletes the recording with the given id from the store.
     pub async fn delete(&self, id: RecordingId) -> Result<(), RecordingError> {
         self.request(|reply| Command::Delete { id, reply }).await
     }

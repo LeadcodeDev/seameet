@@ -28,9 +28,11 @@ pub enum SeaMeetError {
     #[error("participant not found: {0}")]
     ParticipantNotFound(ParticipantId),
 
+    /// The server or builder configuration is invalid.
     #[error("invalid configuration: {0}")]
     Config(String),
 
+    /// A media pipeline or codec operation failed.
     #[error("media error: {0}")]
     Media(String),
 }
