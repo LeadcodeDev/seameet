@@ -133,15 +133,16 @@ fn s3_config(env: impl Fn(&str) -> Option<String>) -> Option<S3SinkConfig> {
     let allow_http = endpoint
         .as_deref()
         .is_some_and(|e| e.starts_with("http://"));
-    Some(S3SinkConfig {
+    let mut config = S3SinkConfig::new(
         bucket,
-        region: get("REGION").unwrap_or_else(|| "us-east-1".to_owned()),
-        endpoint,
+        get("REGION").unwrap_or_else(|| "us-east-1".to_owned()),
         access_key_id,
         secret_access_key,
-        allow_http,
-        prefix: get("PREFIX"),
-    })
+    );
+    config.endpoint = endpoint;
+    config.allow_http = allow_http;
+    config.prefix = get("PREFIX");
+    Some(config)
 }
 
 /// The address of the interface that routes to the internet, found by

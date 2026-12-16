@@ -208,7 +208,7 @@ let manifest = server.finalize_recording(&format!("{id}/manifest.json")).await?;
 - **Start and stop.** From Rust with `start_recording` / `stop_recording` (or the `recordings()` handle, usable after `run()`), or from a client with the host-only `start_recording` / `stop_recording` messages. A member gets a 403 and a server without a sink answers 501. A recording stops by itself when the last participant leaves.
 - **Clients.** All participants receive `recording_started` and `recording_stopped { reason: stopped | room_closed | failed }`; late joiners see `room_status.recording`. Hosts get `recording:` errors: 409 already recording, 404 not recording, 424 when a participant's audio cannot be decrypted after 10 s, 507 when storage fails.
 - **Events.** `ServerEvent::RecordingStarted`, `RecordingFinished` and `RecordingFailed` carry the recording id, the room and the manifest key.
-- **Storage.** Use `FsSink` (a directory), `S3Sink` (an S3-compatible bucket, feature `recording-s3`), or implement `RecordingSink` for another store. Keys are relative to the sink root:
+- **Storage.** Use `FsSink` (a directory), `S3Sink` (an S3-compatible bucket, feature `recording-s3`), or implement `RecordingSink` for another store: `put`, `get` and `create` are required; listing and deletion default to `SinkError::Unsupported`, which turns off recovery, listing and deletion of recordings for that sink. Keys are relative to the sink root:
 
   | Key | Content |
   | --- | --- |
@@ -219,15 +219,10 @@ let manifest = server.finalize_recording(&format!("{id}/manifest.json")).await?;
   ```rust,ignore
   use seameet::recording::{S3Sink, S3SinkConfig};
 
-  let sink = S3Sink::new(S3SinkConfig {
-      bucket: "seameet".into(),
-      region: "us-east-1".into(),
-      endpoint: Some("http://127.0.0.1:9000".into()),
-      access_key_id: "seameet".into(),
-      secret_access_key: "seameet-secret".into(),
-      allow_http: true,
-      prefix: None,
-  })?;
+  let mut config = S3SinkConfig::new("seameet", "us-east-1", "seameet", "seameet-secret");
+  config.endpoint = Some("http://127.0.0.1:9000".into());
+  config.allow_http = true;
+  let sink = S3Sink::new(config)?;
   let server = SeaMeetServer::builder().recording_sink(sink) /* ... */;
   ```
 

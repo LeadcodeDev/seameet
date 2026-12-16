@@ -121,11 +121,7 @@ impl Signaling {
     fn connect(handler: ConnectionHandler) -> Self {
         let (in_tx, in_rx) = mpsc::unbounded_channel();
         let (writer, out_rx) = WsSink::channel(OUTBOUND_QUEUE);
-        let conn = IncomingConnection {
-            reader: Box::new(ChannelReader(in_rx)),
-            writer,
-            writer_handle: None,
-        };
+        let conn = IncomingConnection::new(Box::new(ChannelReader(in_rx)), writer);
         tokio::spawn(async move { handler.handle(conn).await });
         Self {
             tx: in_tx,

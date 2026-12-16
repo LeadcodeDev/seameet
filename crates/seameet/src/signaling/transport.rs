@@ -165,6 +165,7 @@ pub trait ConnectionReader: Send + 'static {
 ///
 /// The `writer` channel is transport-agnostic — the adapter spawns its own
 /// task to pump messages from this channel into the real transport sink.
+#[non_exhaustive]
 pub struct IncomingConnection {
     /// Reader half of the connection.
     pub reader: Box<dyn ConnectionReader>,
@@ -174,6 +175,23 @@ pub struct IncomingConnection {
     /// closes ensures the channel receiver is dropped promptly, making
     /// `prune_stale` (which checks `sink.is_closed()`) reliable.
     pub writer_handle: Option<tokio::task::AbortHandle>,
+}
+
+impl IncomingConnection {
+    /// A connection read from `reader` and written through `writer`.
+    pub fn new(reader: Box<dyn ConnectionReader>, writer: WsSink) -> Self {
+        Self {
+            reader,
+            writer,
+            writer_handle: None,
+        }
+    }
+
+    /// Sets the writer task aborted when the read half closes.
+    pub fn with_writer_handle(mut self, handle: tokio::task::AbortHandle) -> Self {
+        self.writer_handle = Some(handle);
+        self
+    }
 }
 
 /// Accepts incoming connections from a specific transport.

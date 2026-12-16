@@ -16,6 +16,7 @@ const WRITER_CAPACITY: usize = 5 << 20;
 
 /// Connection settings of an [`S3Sink`].
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct S3SinkConfig {
     /// Bucket holding the recordings.
     pub bucket: String,
@@ -31,6 +32,27 @@ pub struct S3SinkConfig {
     pub allow_http: bool,
     /// Path prepended to every key.
     pub prefix: Option<String>,
+}
+
+impl S3SinkConfig {
+    /// Settings for `bucket` in `region` with these credentials, on AWS,
+    /// over https and without prefix. Set the other fields afterwards.
+    pub fn new(
+        bucket: impl Into<String>,
+        region: impl Into<String>,
+        access_key_id: impl Into<String>,
+        secret_access_key: impl Into<String>,
+    ) -> Self {
+        Self {
+            bucket: bucket.into(),
+            region: region.into(),
+            endpoint: None,
+            access_key_id: access_key_id.into(),
+            secret_access_key: secret_access_key.into(),
+            allow_http: false,
+            prefix: None,
+        }
+    }
 }
 
 impl fmt::Debug for S3SinkConfig {

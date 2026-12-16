@@ -41,6 +41,13 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Breaking
 
+- `#[non_exhaustive]` on `Manifest` and its related types, `ParticipantStatus`,
+  `Admission`, `S3SinkConfig`, `IncomingConnection` and `WsSignalingConfig`,
+  so a later field is not a breaking change. Build them with
+  `S3SinkConfig::new`, `IncomingConnection::new`, `Admission::anonymous` or
+  `identified`, and `WsSignalingConfig::default`, then set fields.
+- `RecordingSink::list_prefixes`, `list`, `delete` and `delete_prefix` have
+  default implementations returning the new `SinkError::Unsupported`.
 - `ServerEvent::AuthRejected` and `RateLimited` are sent on
   `SeaMeetServer::rejection_events()` instead of `events()`, so refused
   joins cannot push lifecycle and recording events out of a slow subscriber.

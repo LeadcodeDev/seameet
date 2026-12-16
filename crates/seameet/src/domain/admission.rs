@@ -15,6 +15,7 @@ pub enum Role {
 /// Outcome of a successful authentication: who the participant is and what they may do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
+#[non_exhaustive]
 pub struct Admission {
     /// Stable identity asserted by the auth hook, if any.
     pub identity: Option<ParticipantId>,

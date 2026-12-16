@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 /// Status of a single participant within a room, used in `RoomStatus` snapshots.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[non_exhaustive]
 pub struct ParticipantStatus {
     pub id: ParticipantId,
     #[serde(default, skip_serializing_if = "Option::is_none")]

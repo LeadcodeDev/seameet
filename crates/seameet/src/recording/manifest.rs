@@ -16,6 +16,7 @@ fn is_zero(v: &u64) -> bool {
 
 /// Recording manifest stored as `{rid}/manifest.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Manifest {
     /// Schema version, currently 1.
     pub version: u32,
@@ -56,6 +57,7 @@ pub struct Manifest {
 
 /// Identity of the recorder app.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct RecorderInfo {
     /// App participant id.
     pub app_id: ParticipantId,
@@ -65,6 +67,7 @@ pub struct RecorderInfo {
 
 /// A recorded participant.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Track {
     /// Participant id.
     pub participant_id: ParticipantId,
@@ -104,6 +107,7 @@ pub struct Track {
 
 /// An interval of presence in the room.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Presence {
     /// Start offset.
     pub from_ms: u64,
@@ -113,6 +117,7 @@ pub struct Presence {
 
 /// An interval of lost audio.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Gap {
     /// Offset of the first lost frame.
     pub from_ms: u64,
@@ -122,6 +127,7 @@ pub struct Gap {
 
 /// A contiguous run of uploaded chunks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Segment {
     /// Segment index from 0.
     pub index: u32,
@@ -133,6 +139,7 @@ pub struct Segment {
 
 /// An uploaded chunk.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Chunk {
     /// Object key of the chunk.
     pub key: ObjectKey,
@@ -142,6 +149,7 @@ pub struct Chunk {
 
 /// A room event.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Event {
     /// Offset from the recording start.
     pub t_ms: u64,
@@ -155,6 +163,7 @@ pub struct Event {
 /// Lifecycle status of a recording.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ManifestStatus {
     /// In progress.
     Recording,
@@ -167,6 +176,7 @@ pub enum ManifestStatus {
 /// Status of a track.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum TrackStatus {
     /// Audio was recorded.
     Ok,
@@ -180,6 +190,7 @@ pub enum TrackStatus {
 /// Kind of room event.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum EventKind {
     /// Participant joined.
     Join,
