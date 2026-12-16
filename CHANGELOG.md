@@ -134,6 +134,10 @@ adheres to [Semantic Versioning](https://semver.org/).
 - The 8 KiB chat limit applies to the content once escaped as JSON, so a
   message of control characters can no longer grow sixfold when stored and
   broadcast.
+- A join asks each video source for one keyframe and stops asking once it
+  arrived, instead of a five-step burst to every source; a renegotiation
+  only asks for new mids; a client's `request_keyframe` counts once per 2 s
+  per requester.
 - The recorder's frame decryptor allows a counter jump of 30,000 only before
   its first decrypted frame and 256 after, like the web client, so one
   participant cannot saturate the recording thread.

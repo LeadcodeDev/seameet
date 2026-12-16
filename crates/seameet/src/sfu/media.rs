@@ -21,6 +21,12 @@ use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot, RwLock};
 use tracing::{debug, info, warn};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyframeRequester {
+    Server(ParticipantId),
+    Client(ParticipantId),
+}
+
 pub enum PeerCmd {
     UdpPacket {
         data: Vec<u8>,
@@ -28,7 +34,9 @@ pub enum PeerCmd {
     },
     IceCandidate(Candidate),
     Media(ForwardedMedia),
-    RequestKeyframe,
+    RequestKeyframe {
+        from: KeyframeRequester,
+    },
     RenegotiationOffer {
         sdp: String,
         reply_tx: oneshot::Sender<String>,
@@ -649,7 +657,7 @@ fn request_slots(ws_tx: &WsSink, room_id: &str, needed_slots: u32) {
 const SAFETY_PLI_PERIOD: Duration = Duration::from_secs(30);
 const SOURCE_KEYFRAME_RETRY_PERIOD: Duration = Duration::from_millis(250);
 const SOURCE_KEYFRAME_RETRY_WINDOW: Duration = Duration::from_secs(3);
-const PLI_BURST_DELAYS_MS: [u64; 5] = [0, 200, 500, 1000, 2000];
+const CLIENT_KEYFRAME_INTERVAL: Duration = Duration::from_secs(2);
 
 const KEYFRAME_MIN_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -661,7 +669,60 @@ fn keyframe_due(last: &mut Option<Instant>, now: Instant) -> bool {
     true
 }
 
+#[derive(Default)]
+struct ClientKeyframeLimiter {
+    last: HashMap<ParticipantId, Instant>,
+}
+
+impl ClientKeyframeLimiter {
+    fn allow(&mut self, from: ParticipantId, now: Instant) -> bool {
+        if self
+            .last
+            .get(&from)
+            .is_some_and(|at| now.duration_since(*at) < CLIENT_KEYFRAME_INTERVAL)
+        {
+            return false;
+        }
+        self.last.insert(from, now);
+        true
+    }
+
+    fn forget(&mut self, pid: &ParticipantId) {
+        self.last.remove(pid);
+    }
+}
+
+fn is_vp8_keyframe_start(payload: &[u8]) -> bool {
+    let Some(&first) = payload.first() else {
+        return false;
+    };
+    if first & 0x10 == 0 || first & 0x07 != 0 {
+        return false;
+    }
+    let mut at = 1;
+    if first & 0x80 != 0 {
+        let Some(&ext) = payload.get(1) else {
+            return false;
+        };
+        at = 2;
+        if ext & 0x80 != 0 {
+            let Some(&pic) = payload.get(at) else {
+                return false;
+            };
+            at += if pic & 0x80 != 0 { 2 } else { 1 };
+        }
+        if ext & 0x40 != 0 {
+            at += 1;
+        }
+        if ext & 0x30 != 0 {
+            at += 1;
+        }
+    }
+    payload.get(at).is_some_and(|header| header & 0x01 == 0)
+}
+
 fn request_source_keyframe(
+    from: ParticipantId,
     peers: &HashMap<ParticipantId, SfuPeer>,
     slots: &HashMap<ParticipantId, SourceSlot>,
     mid: Mid,
@@ -671,7 +732,9 @@ fn request_source_keyframe(
         .find(|(_, slot)| slot.video_mid == mid || slot.screen_mid == Some(mid))
         .map(|(source, _)| source);
     if let Some(peer) = source.and_then(|source| peers.get(source)) {
-        let _ = peer.cmd_tx.send(PeerCmd::RequestKeyframe);
+        let _ = peer.cmd_tx.send(PeerCmd::RequestKeyframe {
+            from: KeyframeRequester::Server(from),
+        });
     }
 }
 
@@ -679,20 +742,6 @@ pub(crate) fn periodic(period: Duration) -> tokio::time::Interval {
     let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     interval
-}
-
-fn next_wake(
-    timeout: Option<Instant>,
-    burst_start: Option<Instant>,
-    burst_index: usize,
-    bursting: bool,
-) -> Option<Instant> {
-    let burst = burst_start.filter(|_| bursting).and_then(|t0| {
-        PLI_BURST_DELAYS_MS
-            .get(burst_index)
-            .map(|ms| t0 + Duration::from_millis(*ms))
-    });
-    timeout.into_iter().chain(burst).min()
 }
 
 async fn wake_at(deadline: Option<Instant>) {
@@ -928,8 +977,8 @@ pub async fn run_media(
         std::collections::HashSet::new();
     let mut media_started = false;
     let mut ice_connected = false;
-    let mut connected_at: Option<Instant> = None;
-    let mut post_connect_pli_count: u32 = 0;
+    let mut post_connect_pli_sent = false;
+    let mut client_keyframes = ClientKeyframeLimiter::default();
     let mut last_remote_keyframe: Option<Instant> = None;
     let mut keyframe_mids: Vec<Mid> = Vec::new();
 
@@ -1002,7 +1051,7 @@ pub async fn run_media(
         if !keyframe_mids.is_empty() {
             let p = peers.read().await;
             for mid in keyframe_mids.drain(..) {
-                request_source_keyframe(&p, &source_slots, mid);
+                request_source_keyframe(pid, &p, &source_slots, mid);
             }
         }
 
@@ -1033,42 +1082,21 @@ pub async fn run_media(
                     info!(participant = %pid, "requested initial keyframe (PLI)");
                 }
             }
-            {
-                let p = peers.read().await;
-                for (id, peer) in p.iter() {
-                    if *id != pid {
-                        let _ = peer.cmd_tx.send(PeerCmd::RequestKeyframe);
-                    }
-                }
-            }
         }
 
-        // Burst keyframe requests after connection — media written before DTLS
-        // was silently discarded, so we need fresh keyframes. Request multiple
-        // times (at 0ms, 200ms, 500ms, 1s, 2s) to cover the DTLS completion window.
-        if ice_connected && media_started {
-            if connected_at.is_none() {
-                connected_at = Some(Instant::now());
-            }
-            if let Some(t0) = connected_at {
-                let elapsed_ms = t0.elapsed().as_millis() as u64;
-                let idx = post_connect_pli_count as usize;
-                if idx < PLI_BURST_DELAYS_MS.len() && elapsed_ms >= PLI_BURST_DELAYS_MS[idx] {
-                    post_connect_pli_count += 1;
-                    info!(participant = %pid, burst = idx + 1, "post-connect keyframe burst");
-                    if let Some(mid) = own_video_mid {
-                        let mut api = rtc.direct_api();
-                        if let Some(rx) = api.stream_rx_by_mid(mid, None) {
-                            rx.request_keyframe(str0m::media::KeyframeRequestKind::Pli);
-                        }
-                    }
-                    let p = peers.read().await;
-                    for (id, peer) in p.iter() {
-                        if *id != pid {
-                            let _ = peer.cmd_tx.send(PeerCmd::RequestKeyframe);
-                        }
-                    }
+        if ice_connected && media_started && !post_connect_pli_sent {
+            post_connect_pli_sent = true;
+            info!(participant = %pid, "post-connect keyframe request");
+            if let Some(mid) = own_video_mid {
+                let mut api = rtc.direct_api();
+                if let Some(rx) = api.stream_rx_by_mid(mid, None) {
+                    rx.request_keyframe(str0m::media::KeyframeRequestKind::Pli);
                 }
+            }
+            let now = Instant::now();
+            let p = peers.read().await;
+            for id in p.keys().filter(|id| **id != pid) {
+                source_keyframe_pending.entry(*id).or_insert(now);
             }
         }
 
@@ -1084,15 +1112,7 @@ pub async fn run_media(
             break;
         }
 
-        let wake = next_wake(
-            timeout,
-            connected_at,
-            post_connect_pli_count as usize,
-            ice_connected && media_started,
-        )
-        .into_iter()
-        .chain(path.deadline())
-        .min();
+        let wake = timeout.into_iter().chain(path.deadline()).min();
 
         tokio::select! {
             cmd = cmd_rx.recv() => {
@@ -1182,7 +1202,11 @@ pub async fn run_media(
                             &all_mids, own_audio_mid, own_video_mid, own_screen_mid, own_audio_pt, own_video_pt,
                             &mid_seq_watermark,
                         );
+                        let written = matches!(outcome, Forwarded::Written);
                         forward_drops.record(&m, outcome, &counters);
+                        if written && !m.is_audio && is_vp8_keyframe_start(&m.payload) {
+                            source_keyframe_pending.remove(&m.source_pid);
+                        }
                         // Request keyframe when we first create a slot OR
                         // when screen_mid was just set (initial keyframe was likely missed).
                         let created_new = !had_slot && source_slots.contains_key(&m.source_pid);
@@ -1200,9 +1224,10 @@ pub async fn run_media(
                             );
                             let p = peers.read().await;
                             if let Some(peer) = p.get(&m.source_pid) {
-                                let _ = peer.cmd_tx.send(PeerCmd::RequestKeyframe);
+                                let _ = peer.cmd_tx.send(PeerCmd::RequestKeyframe {
+                                    from: KeyframeRequester::Server(pid),
+                                });
                             }
-                            // Track per-source keyframe burst
                             source_keyframe_pending.insert(m.source_pid, Instant::now());
 
                             // Notify this receiver of the exact mid carrying the sharer's
@@ -1224,8 +1249,14 @@ pub async fn run_media(
                             }
                         }
                     }
-                    Some(PeerCmd::RequestKeyframe) => {
-                        if !keyframe_due(&mut last_remote_keyframe, Instant::now()) {
+                    Some(PeerCmd::RequestKeyframe { from }) => {
+                        let now = Instant::now();
+                        if let KeyframeRequester::Client(requester) = from {
+                            if !client_keyframes.allow(requester, now) {
+                                continue;
+                            }
+                        }
+                        if !keyframe_due(&mut last_remote_keyframe, now) {
                             continue;
                         }
                         if let Some(mid) = own_video_mid {
@@ -1312,7 +1343,9 @@ pub async fn run_media(
                                         forward_drops.has_slot(source_pid);
                                         let p = peers.read().await;
                                         if let Some(peer) = p.get(&source_pid) {
-                                            let _ = peer.cmd_tx.send(PeerCmd::RequestKeyframe);
+                                            let _ = peer.cmd_tx.send(PeerCmd::RequestKeyframe {
+                                                from: KeyframeRequester::Server(pid),
+                                            });
                                         }
                                     }
                                 }
@@ -1326,17 +1359,12 @@ pub async fn run_media(
                             announce_slots(&source_slots, &mut announced_slots, &ws_tx, &room_id);
                         }
 
-                        // Request keyframes after renegotiation to avoid freeze.
-                        if let Some(mid) = own_video_mid {
-                            let mut api = rtc.direct_api();
-                            if let Some(rx) = api.stream_rx_by_mid(mid, None) {
-                                rx.request_keyframe(str0m::media::KeyframeRequestKind::Pli);
-                            }
-                        }
-                        let p = peers.read().await;
-                        for (id, peer) in p.iter() {
-                            if *id != pid {
-                                let _ = peer.cmd_tx.send(PeerCmd::RequestKeyframe);
+                        for mid in [own_video_mid, own_screen_mid].into_iter().flatten() {
+                            if new_mids.iter().any(|(new, _)| *new == mid) {
+                                let mut api = rtc.direct_api();
+                                if let Some(rx) = api.stream_rx_by_mid(mid, None) {
+                                    rx.request_keyframe(str0m::media::KeyframeRequestKind::Pli);
+                                }
                             }
                         }
                     }
@@ -1388,6 +1416,7 @@ pub async fn run_media(
                         announced_slots.remove(&left_pid);
                         muted_peers.remove(&left_pid);
                         source_keyframe_pending.remove(&left_pid);
+                        client_keyframes.forget(&left_pid);
                     }
                     Some(PeerCmd::SourceScreenStopped { pid: source_pid }) => {
                         if let Some(slot) = source_slots.get_mut(&source_pid) {
@@ -1417,7 +1446,10 @@ pub async fn run_media(
                         // its WebRTC is connected (so the resulting keyframe is dropped),
                         // and source_keyframe_pending only retries for 3 s. Without this,
                         // the first joiner's video can stay invisible to a late joiner.
-                        if remote_peer_count > last_remote_peer_count && media_started {
+                        if remote_peer_count > last_remote_peer_count
+                            && media_started
+                            && keyframe_due(&mut last_remote_keyframe, Instant::now())
+                        {
                             if let Some(mid) = own_video_mid {
                                 let mut api = rtc.direct_api();
                                 if let Some(rx) = api.stream_rx_by_mid(mid, None) {
@@ -1458,7 +1490,9 @@ pub async fn run_media(
                 source_keyframe_pending.retain(|source_pid, since| {
                     if since.elapsed() < SOURCE_KEYFRAME_RETRY_WINDOW {
                         if let Some(peer) = p.get(source_pid) {
-                            let _ = peer.cmd_tx.send(PeerCmd::RequestKeyframe);
+                            let _ = peer.cmd_tx.send(PeerCmd::RequestKeyframe {
+                                from: KeyframeRequester::Server(pid),
+                            });
                         }
                         true
                     } else {
@@ -2250,9 +2284,9 @@ mod tests {
         let (b, mut b_rx) = test_peer();
         let peers = HashMap::from([(pid(1), own), (pid(2), a), (pid(3), b)]);
 
-        request_source_keyframe(&peers, &slots, slots[&pid(3)].video_mid);
-        request_source_keyframe(&peers, &slots, slots[&pid(3)].audio_mid);
-        request_source_keyframe(&peers, &slots, mid("9"));
+        request_source_keyframe(pid(1), &peers, &slots, slots[&pid(3)].video_mid);
+        request_source_keyframe(pid(1), &peers, &slots, slots[&pid(3)].audio_mid);
+        request_source_keyframe(pid(1), &peers, &slots, mid("9"));
 
         assert_eq!(keyframe_requests(&mut own_rx), 0);
         assert_eq!(keyframe_requests(&mut a_rx), 0);
@@ -4723,7 +4757,7 @@ a=mid:3\r\n";
     fn keyframe_requests(rx: &mut mpsc::UnboundedReceiver<PeerCmd>) -> usize {
         let mut count = 0;
         while let Ok(cmd) = rx.try_recv() {
-            if matches!(cmd, PeerCmd::RequestKeyframe) {
+            if matches!(cmd, PeerCmd::RequestKeyframe { .. }) {
                 count += 1;
             }
         }
@@ -4742,33 +4776,86 @@ a=mid:3\r\n";
         assert!(requests >= 4, "{requests}");
     }
 
-    #[test]
-    fn idle_wake_follows_rtc_timeout_without_cap() {
-        let timeout = Instant::now() + Duration::from_secs(10);
-        assert_eq!(next_wake(Some(timeout), None, 0, false), Some(timeout));
-        assert_eq!(next_wake(None, None, 0, false), None);
+    fn keyframe_from(source: ParticipantId) -> PeerCmd {
+        PeerCmd::Media(ForwardedMedia {
+            payload: Bytes::from(vec![0x10, 0x00, 0x00, 0x00]),
+            ..match video_from(source) {
+                PeerCmd::Media(media) => media,
+                _ => unreachable!(),
+            }
+        })
+    }
+
+    async fn quiesce(media: &mut MediaLoop) {
+        media.cmd_tx.send(keyframe_from(pid(2))).unwrap();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        keyframe_requests(&mut media.source_rx);
     }
 
     #[test]
-    fn stalled_burst_does_not_wake_in_the_past() {
-        let t0 = Instant::now() - Duration::from_secs(1);
-        let timeout = t0 + Duration::from_secs(10);
-        assert_eq!(next_wake(Some(timeout), Some(t0), 2, false), Some(timeout));
-        assert_eq!(next_wake(None, Some(t0), 2, false), None);
+    fn vp8_keyframe_start_detection() {
+        assert!(is_vp8_keyframe_start(&[0x10, 0x00, 0x00]));
+        assert!(!is_vp8_keyframe_start(&[0x10, 0x01, 0x00]));
+        assert!(!is_vp8_keyframe_start(&[0x00, 0x00, 0x00]));
+        assert!(!is_vp8_keyframe_start(&[0x11, 0x00, 0x00]));
+        assert!(is_vp8_keyframe_start(&[0x90, 0x80, 0x12, 0x00]));
+        assert!(is_vp8_keyframe_start(&[0x90, 0x80, 0x92, 0x34, 0x00]));
+        assert!(!is_vp8_keyframe_start(&[0x90, 0x80, 0x92, 0x34, 0x01]));
+        assert!(is_vp8_keyframe_start(&[
+            0x90, 0xF0, 0x92, 0x34, 0x01, 0x02, 0x00
+        ]));
+        assert!(!is_vp8_keyframe_start(&[]));
+        assert!(!is_vp8_keyframe_start(&[0x10]));
+        assert!(!is_vp8_keyframe_start(&[0x90]));
+        assert!(!is_vp8_keyframe_start(&[0x90, 0x80, 0x92]));
+        assert!(!is_vp8_keyframe_start(&[
+            0x90, 0xF0, 0x92, 0x34, 0x01, 0x02
+        ]));
     }
 
     #[test]
-    fn active_burst_wakes_at_next_step() {
+    fn client_keyframe_requests_are_limited_per_requester() {
+        let mut limiter = ClientKeyframeLimiter::default();
         let t0 = Instant::now();
-        let timeout = t0 + Duration::from_secs(10);
-        assert_eq!(
-            next_wake(Some(timeout), Some(t0), 2, true),
-            Some(t0 + Duration::from_millis(500))
-        );
-        assert_eq!(
-            next_wake(Some(timeout), Some(t0), PLI_BURST_DELAYS_MS.len(), true),
-            Some(timeout)
-        );
+        let accepted = (0..5)
+            .filter(|i| limiter.allow(pid(7), t0 + Duration::from_millis(*i * 400)))
+            .count();
+        assert_eq!(accepted, 1);
+        assert!(limiter.allow(pid(8), t0));
+        assert!(limiter.allow(pid(7), t0 + CLIENT_KEYFRAME_INTERVAL));
+        limiter.forget(&pid(7));
+        assert!(limiter.allow(pid(7), t0 + CLIENT_KEYFRAME_INTERVAL));
+        limiter.forget(&pid(8));
+        assert_eq!(limiter.last.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn source_keyframe_retry_stops_after_a_keyframe_is_forwarded() {
+        let mut media = spawn_media_loop().await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert!(keyframe_requests(&mut media.source_rx) >= 1);
+        media.cmd_tx.send(keyframe_from(pid(2))).unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        keyframe_requests(&mut media.source_rx);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(keyframe_requests(&mut media.source_rx), 0);
+    }
+
+    #[tokio::test]
+    async fn renegotiation_without_new_mids_requests_no_keyframes() {
+        let mut media = spawn_media_loop().await;
+        quiesce(&mut media).await;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        media
+            .cmd_tx
+            .send(PeerCmd::RenegotiationOffer {
+                sdp: String::new(),
+                reply_tx,
+            })
+            .unwrap();
+        reply_rx.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(keyframe_requests(&mut media.source_rx), 0);
     }
 
     #[tokio::test]
